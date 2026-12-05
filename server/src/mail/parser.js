@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 import { simpleParser } from 'mailparser';
-import sanitizeHtml from 'sanitize-html';
 import { query, transaction } from '../db.js';
 import { eventBus } from '../events.js';
 import { sanitizeMailHtml, htmlToText } from './html.js';
@@ -11,7 +10,9 @@ const MAIL_HTML_LAYOUT_VERSION = 2;
 
 function addressList(value) {
   if (!value) return [];
-  return value.value.map((item) => ({ name: item.name || '', address: String(item.address || '').toLowerCase() })).filter((x) => x.address);
+  return Array.isArray(value) ? value.flatMap(addressList) : (value.value || []).flatMap((item) => item.group
+    ? addressList({ value: item.group })
+    : item.address ? [{ name: item.name || '', address: String(item.address).toLowerCase() }] : []);
 }
 
 function serializableHeaderValue(value) {
@@ -165,14 +166,17 @@ export async function resolveMailbox(address) {
   return null;
 }
 
-export async function parseAndStoreMail(rawBuffer, recipients, envelope = {}) {
-  const parsed = await simpleParser(rawBuffer, { skipHtmlToText: false, skipTextToHtml: true, skipImageLinks: true });
+export async function parseMailMime(rawBuffer) {
+  return simpleParser(rawBuffer, { skipHtmlToText: false, skipTextToHtml: true, skipImageLinks: true });
+}
+
+function prepareReceivedMail(parsed, envelope, fallbackMessageId = '') {
   const html = cleanHtml(parsed.html || null);
   const text = String(parsed.text || '').slice(0, MAX_TEXT);
   const subject = String(parsed.subject || '(无主题)').slice(0, 500);
   const fromAddress = String(parsed.from?.value?.[0]?.address || envelope.mailFrom || '').toLowerCase();
   const fromName = parsed.from?.value?.[0]?.name || '';
-  const messageId = String(parsed.messageId || '').slice(0, 998) || null;
+  const messageId = String(parsed.messageId || fallbackMessageId).slice(0, 998) || null;
   const references = Array.isArray(parsed.references) ? parsed.references : [parsed.references].filter(Boolean);
   const threadId = String(references[0] || messageId || '').slice(0, 998) || null;
   const code = extractVerificationCode(subject, text || htmlToText(html));
@@ -180,35 +184,51 @@ export async function parseAndStoreMail(rawBuffer, recipients, envelope = {}) {
   const preview = String(text || htmlToText(html)).replace(/\s+/g, ' ').trim().slice(0, 240);
   const headerObj = parsedHeaderObject(parsed.headers);
   const spam = /^(yes|true|spam)$/i.test(String(parsed.headers?.get?.('x-spam-status') || '')) || /\[(?:spam|广告|垃圾邮件)\]/i.test(subject);
+  const toAddresses = addressList(parsed.to);
+  if (envelope.rcptTo?.length) toAddresses.push(...envelope.rcptTo.map((x) => ({ name: '', address: String(x.address || '').toLowerCase() })));
+  return { subject, fromAddress, fromName, messageId, threadId, preview, text, html, code, magicLink,
+    headerObj, spam, toAddresses, ccAddresses: addressList(parsed.cc), attachments: parsed.attachments, date: parsed.date };
+}
+
+async function insertReceivedMail(rawBuffer, mail, mailbox, address, archive = null) {
+  const id = crypto.randomUUID();
+  const from = mail.fromAddress;
+  const inserted = await transaction(async (client) => {
+    const result = await client.query(
+      `INSERT INTO messages (id, mailbox_id, message_id, thread_id, from_address, from_name, to_addresses, cc_addresses, subject, preview, text_body, html_body, raw, headers, verification_code, magic_link, folder, is_unread, size_bytes, received_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11,$12,$13,$14::jsonb,$15,$16,$17,$18,$19,$20)
+       ON CONFLICT (mailbox_id, message_id) WHERE message_id IS NOT NULL DO NOTHING RETURNING id`,
+      [id, mailbox.id, mail.messageId, mail.threadId, from, mail.fromName, JSON.stringify(mail.toAddresses), JSON.stringify(mail.ccAddresses), mail.subject, mail.preview, mail.text, mail.html, rawBuffer.toString('utf8').replaceAll('\0', ''), JSON.stringify({ ...mail.headerObj, deliveredTo: address, mailHtmlLayoutVersion: MAIL_HTML_LAYOUT_VERSION, ...archive?.headers }), mail.code, mail.magicLink, mail.spam ? 'spam' : 'inbox', archive?.isUnread ?? true, rawBuffer.length, archive?.receivedAt || mail.date || new Date()]
+    );
+    if (!result.rows.length) return false;
+    for (const attachment of mail.attachments || []) {
+      if (!attachment.content || attachment.content.length > 20 * 1024 * 1024) continue;
+      await client.query(
+        'INSERT INTO attachments (message_id, filename, content_type, content_id, size_bytes, data) VALUES ($1,$2,$3,$4,$5,$6)',
+        [id, String(attachment.filename || 'attachment.bin').slice(0, 255), String(attachment.contentType || 'application/octet-stream'), attachment.cid || null, attachment.content.length, attachment.content]
+      );
+    }
+    return true;
+  });
+  return inserted ? { id, mailboxId: mailbox.id, address: mailbox.address, subject: mail.subject, fromAddress: from, preview: mail.preview, code: mail.code, magicLink: mail.magicLink } : null;
+}
+
+// The admin importer supplies the exact destination mailbox. Historical mail must
+// not follow SMTP aliases, live delivery policies, or new-mail notifications.
+export async function storeReceivedArchive(rawBuffer, parsed, mailbox, archive) {
+  return insertReceivedMail(rawBuffer, prepareReceivedMail(parsed, { mailFrom: archive.mailFrom }, archive.fallbackMessageId), mailbox, mailbox.address, archive);
+}
+
+export async function parseAndStoreMail(rawBuffer, recipients, envelope = {}) {
+  const mail = prepareReceivedMail(await parseMailMime(rawBuffer), envelope);
   const stored = [];
   const seen = new Set();
   for (const recipient of recipients) {
     const resolved = await resolveMailbox(recipient);
     if (!resolved || seen.has(resolved.mailbox.id)) continue;
     seen.add(resolved.mailbox.id);
-    const id = crypto.randomUUID();
-    const toAddresses = addressList(parsed.to);
-    if (envelope.rcptTo?.length) toAddresses.push(...envelope.rcptTo.map((x) => ({ name: '', address: String(x.address || '').toLowerCase() })));
-    try {
-      await transaction(async (client) => {
-        await client.query(
-          `INSERT INTO messages (id, mailbox_id, message_id, thread_id, from_address, from_name, to_addresses, cc_addresses, subject, preview, text_body, html_body, raw, headers, verification_code, magic_link, folder, is_unread, size_bytes, received_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11,$12,$13,$14::jsonb,$15,$16,$17,true,$18,$19)`,
-          [id, resolved.mailbox.id, messageId, threadId, fromAddress, fromName, JSON.stringify(toAddresses), JSON.stringify(addressList(parsed.cc)), subject, preview, text, html, rawBuffer.toString('utf8'), JSON.stringify({ ...headerObj, deliveredTo: resolved.originalAddress, mailHtmlLayoutVersion: MAIL_HTML_LAYOUT_VERSION }), code, magicLink, spam ? 'spam' : 'inbox', rawBuffer.length, parsed.date || new Date()]
-        );
-        for (const attachment of parsed.attachments || []) {
-          if (!attachment.content || attachment.content.length > 20 * 1024 * 1024) continue;
-          await client.query(
-            'INSERT INTO attachments (message_id, filename, content_type, content_id, size_bytes, data) VALUES ($1,$2,$3,$4,$5,$6)',
-            [id, String(attachment.filename || 'attachment.bin').slice(0, 255), String(attachment.contentType || 'application/octet-stream'), attachment.cid || null, attachment.content.length, attachment.content]
-          );
-        }
-      });
-      stored.push({ id, mailboxId: resolved.mailbox.id, address: resolved.mailbox.address, subject, fromAddress, preview, code, magicLink });
-    } catch (error) {
-      if (error.code === '23505') continue;
-      throw error;
-    }
+    const item = await insertReceivedMail(rawBuffer, mail, resolved.mailbox, resolved.originalAddress);
+    if (item) stored.push(item);
   }
   for (const item of stored) eventBus.emit('message:new', item);
   return stored;

@@ -19,7 +19,7 @@ import {
   readLocalBackup, restoreBackupPath, restoreLocalBackup, restoreRemoteBackup,
   testWebdavConnection, isPublicUrl, deleteBackups, safeBackupName, MAX_RESTORE_BYTES, LOCAL_BACKUP_RETENTION_DAYS
 } from '../backup/service.js';
-import { migrateCloudflareBackup } from '../migration/cloudflare.js';
+import { CloudflareSourceError, migrateCloudflareBackup } from '../migration/cloudflare.js';
 import { renderMailHtml, sendInlineImage } from '../mail/html.js';
 import { remoteImagePath } from '../mail/remote-images.js';
 import { extractStoredVerificationCode, recoverMailHtml } from '../mail/parser.js';
@@ -1119,29 +1119,23 @@ async function saveMigrationJob(req, report, status, error = null) {
   return rows[0].id;
 }
 
-router.post('/migration/analyze', upload.single('file'), asyncRoute(async (req, res) => {
+const cloudflareMigrationHandler = (dryRun) => asyncRoute(async (req, res) => {
   if (!req.file?.path) throw new ApiError(400, '请选择 Cloudflare Temp Email 导出文件', 'file_required');
   try {
-    const report = await migrateCloudflareBackup(req.file.path, { fileName: req.file.originalname, dryRun: true });
-    const id = await saveMigrationJob(req, report, 'analyzed');
-    await audit(req, 'admin.migration.analyze', { targetType: 'migration_job', targetId: id, metadata: { fileName: req.file.originalname } });
+    const report = await migrateCloudflareBackup(req.file.path, { fileName: req.file.originalname, dryRun });
+    const id = await saveMigrationJob(req, report, dryRun ? 'analyzed' : 'completed');
+    await audit(req, dryRun ? 'admin.migration.analyze' : 'admin.migration.import', { targetType: 'migration_job', targetId: id, metadata: { fileName: req.file.originalname, hasFailures: report.hasFailures } });
     sendData(res, { id, report });
+  } catch (error) {
+    if (error instanceof CloudflareSourceError) throw new ApiError(400, error.message, 'invalid_cloudflare_export');
+    throw error;
   } finally {
     await removeUploadedFile(req.file);
   }
-}));
+});
 
-router.post('/migration/import', upload.single('file'), asyncRoute(async (req, res) => {
-  if (!req.file?.path) throw new ApiError(400, '请选择 Cloudflare Temp Email 导出文件', 'file_required');
-  try {
-    const report = await migrateCloudflareBackup(req.file.path, { fileName: req.file.originalname, dryRun: false });
-    const id = await saveMigrationJob(req, report, 'completed');
-    await audit(req, 'admin.migration.import', { targetType: 'migration_job', targetId: id, metadata: { fileName: req.file.originalname } });
-    sendData(res, { id, report });
-  } finally {
-    await removeUploadedFile(req.file);
-  }
-}));
+router.post('/migration/analyze', upload.single('file'), cloudflareMigrationHandler(true));
+router.post('/migration/import', upload.single('file'), cloudflareMigrationHandler(false));
 
 router.get('/migration/jobs', asyncRoute(async (req, res) => {
   const { rows } = await query('SELECT id,source,filename,status,report,created_at,completed_at FROM migration_jobs ORDER BY created_at DESC LIMIT 30');

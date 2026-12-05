@@ -1,17 +1,23 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
+import { gunzip } from 'node:zlib';
 import { DatabaseSync, constants as sqliteConstants } from 'node:sqlite';
-import { simpleParser } from 'mailparser';
-import { query } from '../db.js';
+import { query, transaction } from '../db.js';
 import { config } from '../config.js';
 import { normalizeDomain, generateDkim, encryptedDkim } from '../domains.js';
-import { hashAddressPassword, hashUserPassword } from '../security.js';
-import { parseAndStoreMail } from '../mail/parser.js';
+import { hashAddressPassword } from '../security.js';
+import { getDefaultMailboxPermissions } from '../mailbox-permissions.js';
+import { parseMailMime, storeReceivedArchive, cleanHtml } from '../mail/parser.js';
+import { htmlToText } from '../mail/html.js';
 
 const MAX_SOURCE_BYTES = Math.max(1, Number(process.env.MAX_MIGRATION_MB || 256)) * 1024 * 1024;
 const MAX_SQL_CHARS = MAX_SOURCE_BYTES;
-const SOURCE_TABLES = ['users', 'address', 'users_address', 'user_roles', 'raw_mails', 'sendbox', 'settings', 'redeem_codes', 'auto_reply_mails', 'address_sender'];
+const SOURCE_TABLES = ['address', 'raw_mails', 'sendbox'];
+const MAX_MAIL_BYTES = 32 * 1024 * 1024;
+const decompress = promisify(gunzip);
+export class CloudflareSourceError extends Error {}
 const SQLITE_DENIED_ACTIONS = new Set([
   sqliteConstants.SQLITE_ATTACH,
   sqliteConstants.SQLITE_DETACH,
@@ -106,29 +112,13 @@ export function hardenSqliteDatabase(db) {
   return db;
 }
 
-function asArray(value) {
-  return Array.isArray(value) ? value : [];
-}
-
-function parseDate(value, fallback = new Date()) {
+function parseDate(value, fallback) {
   if (!value) return fallback;
-  const date = new Date(value);
+  if (typeof value === 'bigint') value = Number(value);
+  // D1's CURRENT_TIMESTAMP uses UTC without a timezone suffix.
+  const date = new Date(typeof value === 'string' && /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?$/.test(value)
+    ? `${value.replace(' ', 'T')}Z` : value);
   return Number.isNaN(date.getTime()) ? fallback : date;
-}
-
-function jsonObject(value) {
-  if (!value) return {};
-  if (typeof value === 'object') return value;
-  try { return JSON.parse(String(value)); } catch { return {}; }
-}
-
-function countBy(rows, keyFn) {
-  const map = new Map();
-  for (const row of rows) {
-    const key = keyFn(row);
-    if (key) map.set(key, (map.get(key) || 0) + 1);
-  }
-  return [...map.entries()].map(([key, count]) => ({ key, count })).sort((a, b) => b.count - a.count);
 }
 
 function createSqliteSource(kind, fileName, db, tempDir) {
@@ -136,10 +126,14 @@ function createSqliteSource(kind, fileName, db, tempDir) {
   return {
     kind,
     fileName,
+    has(table) {
+      return SOURCE_TABLES.includes(table) && Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table));
+    },
     rows(table) {
-      if (!SOURCE_TABLES.includes(table)) return [];
-      const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
-      return exists ? db.prepare(`SELECT * FROM "${table}"`).all() : [];
+      if (!this.has(table)) return [];
+      const statement = db.prepare(`SELECT * FROM "${table}"`);
+      statement.setReadBigInts(true);
+      return statement.iterate();
     },
     async close() {
       if (closed) return;
@@ -165,8 +159,8 @@ async function openSource(input, fileName) {
   const sourcePath = isPath ? path.resolve(input) : null;
   const stat = sourcePath ? await fs.stat(sourcePath) : null;
   const size = sourcePath ? stat.size : input?.length;
-  if (!size) throw new Error('迁移文件为空');
-  if (size > MAX_SOURCE_BYTES) throw new Error(`迁移文件不能超过 ${Math.round(MAX_SOURCE_BYTES / 1024 / 1024)}MB`);
+  if (!size) throw new CloudflareSourceError('迁移文件为空');
+  if (size > MAX_SOURCE_BYTES) throw new CloudflareSourceError(`迁移文件不能超过 ${Math.round(MAX_SOURCE_BYTES / 1024 / 1024)}MB`);
   const headBuffer = sourcePath
     ? await (async () => {
       const handle = await fs.open(sourcePath, 'r');
@@ -180,19 +174,21 @@ async function openSource(input, fileName) {
     })()
     : input.subarray(0, Math.min(input.length, 512));
   const head = headBuffer.toString('utf8').replace(/^\uFEFF/, '').trimStart();
-  if (head.startsWith('{') || head.startsWith('[')) {
+  if (head.startsWith('{') || head.startsWith('[') || /\.json$/i.test(fileName)) {
     let parsed;
     try {
       const jsonText = sourcePath ? await fs.readFile(sourcePath, 'utf8') : input.toString('utf8');
       parsed = JSON.parse(jsonText.replace(/^\uFEFF/, ''));
-    } catch (error) { throw new Error(`JSON 格式无效: ${error.message}`); }
-    const root = Array.isArray(parsed) ? { data: parsed } : (parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed);
-    const arrays = {};
-    for (const name of SOURCE_TABLES) arrays[name] = asArray(root[name]);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      throw new CloudflareSourceError('JSON 格式无效');
+    }
+    const root = parsed?.data ?? parsed;
     return {
       kind: 'json',
       fileName,
-      rows(table) { return arrays[table] || []; },
+      has(table) { return SOURCE_TABLES.includes(table) && Array.isArray(root?.[table]); },
+      rows(table) { return this.has(table) ? root[table] : []; },
       close: async () => {}
     };
   }
@@ -201,6 +197,7 @@ async function openSource(input, fileName) {
   const tempDir = await fs.mkdtemp(path.join(config.migrationDir, 'migrate-'));
   const dbPath = path.join(tempDir, 'source.sqlite');
   const isSqlite = headBuffer.subarray(0, 16).toString('binary') === 'SQLite format 3\u0000';
+  let db;
   try {
     if (isSqlite) {
       if (sourcePath) await fs.copyFile(sourcePath, dbPath);
@@ -208,305 +205,261 @@ async function openSource(input, fileName) {
     } else {
       const text = sourcePath ? await fs.readFile(sourcePath, 'utf8') : input.toString('utf8');
       const normalizedText = text.replace(/^\uFEFF/, '');
-      if (!/CREATE\s+TABLE/i.test(normalizedText)) throw new Error('仅支持 Cloudflare Temp Email 的 SQLite 数据库、SQL 导出或 JSON 导出；Cloudflare Dashboard 导出请在 Export 中选择“Schema + Data”后重新下载');
+      if (!/CREATE\s+TABLE/i.test(normalizedText)) throw new CloudflareSourceError('仅支持 Cloudflare Temp Email 的 SQLite 数据库、SQL 导出或 JSON 导出；Cloudflare Dashboard 导出请在 Export 中选择“Schema + Data”后重新下载');
       const unsafe = unsafeSqliteSqlReason(normalizedText);
-      if (unsafe) throw new Error(`SQL 安全检查失败: ${unsafe}`);
-      const db = hardenSqliteDatabase(new DatabaseSync(':memory:', { allowExtension: false }));
-      try { db.exec(normalizedText); } catch (error) { throw new Error(`SQL 导出解析失败: ${error.message}`); }
+      if (unsafe) throw new CloudflareSourceError(`SQL 安全检查失败: ${unsafe}`);
+      db = new DatabaseSync(':memory:', { allowExtension: false });
+      hardenSqliteDatabase(db);
+      try { db.exec(normalizedText); } catch { throw new CloudflareSourceError('SQL 导出解析失败，请检查是否为完整的 D1 或 SQLite 导出'); }
       // Cloudflare Dashboard 和 wrangler 的 D1 导出都会先写入这个 PRAGMA。
       const isCloudflareD1Export = /^\s*PRAGMA\s+defer_foreign_keys\s*=\s*(?:TRUE|ON)\s*;\s*$/im.test(normalizedText);
       return createSqliteSource(isCloudflareD1Export ? 'cloudflare-d1-sql' : 'sql', fileName, db, tempDir);
     }
-    const db = hardenSqliteDatabase(new DatabaseSync(dbPath, { readOnly: true, allowExtension: false }));
+    db = new DatabaseSync(dbPath, { readOnly: true, allowExtension: false });
+    hardenSqliteDatabase(db);
     return createSqliteSource('sqlite', fileName, db, tempDir);
   } catch (error) {
-    await fs.rm(tempDir, { recursive: true, force: true });
+    try { db?.close(); }
+    finally { await fs.rm(tempDir, { recursive: true, force: true }); }
     throw error;
   }
 }
 
-function sourceSummary(source) {
-  const users = source.rows('users');
-  const addresses = source.rows('address');
-  const rawMails = source.rows('raw_mails');
-  const sendbox = source.rows('sendbox');
-  const roleMap = new Map(source.rows('user_roles').map((row) => [String(row.user_id), String(row.role_text || '').toLowerCase()]));
-  const userIds = new Set(users.map((row) => String(row.id)));
-  const addressIds = new Set(addresses.map((row) => String(row.id)));
-  const owners = source.rows('users_address');
-  const domains = countBy(addresses, (row) => String(row.name || '').split('@').pop()?.toLowerCase());
-  const warnings = [];
-
-  if (!users.length && !addresses.length) warnings.push('未发现 users 或 address 数据，请确认导出文件是否完整。');
-  if (source.rows('redeem_codes').length) warnings.push('兑换码未自动迁移，请在新后台重新生成。');
-  if (source.rows('auto_reply_mails').length) warnings.push('Cloudflare 自动回复规则未自动迁移。');
-  if (source.rows('address_sender').length) warnings.push('Cloudflare 发件余额记录未迁移，发件开关已导入，本系统使用每日发件额度。');
-  if (source.rows('settings').some((row) => /admin|password|jwt|secret/i.test(String(row.key || '')))) warnings.push('源站密钥、管理员密码等敏感设置已跳过，不会导入。');
-  const unmappedOwners = owners.filter((row) => !userIds.has(String(row.user_id)) || !addressIds.has(String(row.address_id))).length;
-  if (unmappedOwners) warnings.push(`${unmappedOwners} 条邮箱归属关系引用了不存在的用户或邮箱，将按无主邮箱导入。`);
-  const unknownRaw = rawMails.filter((row) => !addresses.some((address) => String(address.name || '').toLowerCase() === String(row.address || '').toLowerCase())).length;
-  if (unknownRaw) warnings.push(`${unknownRaw} 封邮件对应的邮箱不在 address 表中，将自动创建对应邮箱。`);
-
-  return {
-    sourceType: source.kind,
-    fileName: source.fileName,
-    counts: {
-      users: users.length,
-      admins: users.filter((row) => /admin/.test(roleMap.get(String(row.id)) || '')).length,
-      addresses: addresses.length,
-      rawMails: rawMails.length,
-      sentMessages: sendbox.length,
-      domains: [...new Set(domains.map((item) => item.key))].length,
-      redeemCodes: source.rows('redeem_codes').length
-    },
-    domains,
-    warnings
-  };
+function splitAddress(value) {
+  if (typeof value !== 'string') return null;
+  const address = value.trim().toLowerCase();
+  const at = address.lastIndexOf('@');
+  if (at <= 0 || at === address.length - 1) return null;
+  const local = address.slice(0, at);
+  if (!/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}$/.test(local) || local.startsWith('.') || local.endsWith('.') || local.includes('..')) return null;
+  try {
+    const domain = normalizeDomain(address.slice(at + 1));
+    return { address: `${local}@${domain}`, local, domain };
+  } catch { return null; }
 }
 
 async function ensureDomain(name) {
-  const domainName = normalizeDomain(name);
-  const existing = await query('SELECT * FROM domains WHERE lower(name)=lower($1)', [domainName]);
-  if (existing.rows[0]) return existing.rows[0];
+  const { rows: [existing] } = await query('SELECT id FROM domains WHERE name=$1', [name]);
+  if (existing) return existing;
   const keys = generateDkim();
-  const inserted = await query(
-    `INSERT INTO domains (name,status,dkim_selector,dkim_private_key_enc,dkim_public_key,dns_verified_at)
-     VALUES($1,'pending','tempmail',$2,$3,NULL)
-     ON CONFLICT(name) DO UPDATE SET updated_at=now() RETURNING *`,
-    [domainName, encryptedDkim(keys), keys.publicKey]
+  const { rows: [created] } = await query(
+    `INSERT INTO domains (name,status,dkim_selector,dkim_private_key_enc,dkim_public_key)
+     VALUES($1,'pending','tempmail',$2,$3) ON CONFLICT(name) DO NOTHING RETURNING id`,
+    [name, encryptedDkim(keys), keys.publicKey]
   );
-  return inserted.rows[0];
+  return created || (await query('SELECT id FROM domains WHERE name=$1', [name])).rows[0];
 }
 
-function splitAddress(rawAddress) {
-  const address = String(rawAddress || '').trim().toLowerCase();
-  const at = address.lastIndexOf('@');
-  if (at < 1 || at === address.length - 1 || address.length > 320) return null;
-  const local = address.slice(0, at);
-  const domain = address.slice(at + 1);
-  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(local)) return null;
-  try { normalizeDomain(domain); } catch { return null; }
-  return { address, local, domain };
-}
-
-function normalizeImportedBoolean(value, fallback = true) {
-  if (value === undefined || value === null || value === '') return fallback;
-  if (typeof value === 'boolean') return value;
-  if (typeof value === 'number') return value !== 0;
-  const normalized = String(value).trim().toLowerCase();
-  if (['1', 'true', 'yes', 'on', 'enabled'].includes(normalized)) return true;
-  if (['0', 'false', 'no', 'off', 'disabled'].includes(normalized)) return false;
-  return fallback;
-}
-
-async function ensureMailbox(rawAddress, {
-  password = '',
-  ownerUserId = null,
-  expiresAt = null,
-  sourceId = null,
-  canSend = true,
-  canReceive = true
-} = {}) {
-  const parts = splitAddress(rawAddress);
-  if (!parts) return null;
-  const existing = await query(
-    'SELECT * FROM mailboxes WHERE lower(address)=lower($1) AND deleted_at IS NULL LIMIT 1',
-    [parts.address]
-  );
-  if (existing.rows[0]) return existing.rows[0];
-  const domain = await ensureDomain(parts.domain);
-  const generated = crypto.randomBytes(9).toString('base64url');
-  const inserted = await query(
-    `INSERT INTO mailboxes(address,local_part,domain_id,owner_user_id,password_hash,label,expires_at,can_send,can_receive,created_at)
-     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,now()) RETURNING *`,
-    [
-      parts.address,
-      parts.local,
-      domain.id,
-      ownerUserId,
-      await hashAddressPassword(password || generated),
-      'Cloudflare 迁移',
-      expiresAt,
-      canSend,
-      canReceive
-    ]
-  );
-  if (sourceId !== null) inserted.rows[0]._sourceId = sourceId;
-  return inserted.rows[0];
-}
-
-async function importUsers(source, report) {
-  const users = source.rows('users');
-  const roles = new Map(source.rows('user_roles').map((row) => [String(row.user_id), String(row.role_text || '').toLowerCase()]));
-  const mapping = new Map();
-  for (const row of users) {
-    const email = String(row.user_email || row.email || '').trim().toLowerCase();
-    if (!email || !email.includes('@')) { report.skipped.users += 1; continue; }
-    const role = /admin|super/.test(roles.get(String(row.id)) || '') ? 'admin' : 'user';
-    const info = jsonObject(row.user_info);
-    const existing = await query('SELECT id,email,role FROM users WHERE lower(email)=lower($1)', [email]);
-    if (existing.rows[0]) {
-      mapping.set(String(row.id), existing.rows[0].id);
-      if (role === 'admin' && existing.rows[0].role !== 'admin') {
-        await query("UPDATE users SET role='admin',updated_at=now() WHERE id=$1", [existing.rows[0].id]);
-      }
-      report.skipped.users += 1;
-      continue;
-    }
-    const supplied = String(row.password || '');
-    const passwordHash = /^[a-f0-9]{64}$/i.test(supplied) ? supplied.toLowerCase() : await hashUserPassword(supplied || crypto.randomBytes(18).toString('base64url'));
-    const inserted = await query(
-      `INSERT INTO users(email,password_hash,role,display_name,created_at,updated_at)
-       VALUES($1,$2,$3,$4,$5,now()) RETURNING id`,
-      [email, passwordHash, role, String(info.name || info.nickname || '').slice(0, 80), parseDate(row.created_at)]
+function mailboxImporter(report) {
+  const mailboxes = new Map();
+  const domains = new Map();
+  let permissions;
+  async function find(parts, fromHistory) {
+    const { rows: [existing] } = await query(
+      'SELECT id,address FROM mailboxes WHERE lower(address)=$1 AND deleted_at IS NULL', [parts.address]
     );
-    mapping.set(String(row.id), inserted.rows[0].id);
-    report.imported.users += 1;
-    if (role === 'admin') report.imported.admins += 1;
-  }
-  return mapping;
-}
-
-async function importAddresses(source, report, userMapping) {
-  const usersAddress = source.rows('users_address');
-  const ownerByAddressId = new Map(usersAddress.map((row) => [String(row.address_id), String(row.user_id)]));
-  const senderRows = source.rows('address_sender');
-  const senderByAddress = new Map(
-    senderRows
-      .filter((row) => row.address)
-      .map((row) => [String(row.address).trim().toLowerCase(), row])
-  );
-  const senderByAddressId = new Map(
-    senderRows
-      .filter((row) => row.address_id !== undefined && row.address_id !== null)
-      .map((row) => [String(row.address_id), row])
-  );
-  const mapping = new Map();
-  for (const row of source.rows('address')) {
-    const parts = splitAddress(row.name);
-    if (!parts) { report.skipped.addresses += 1; continue; }
-    const ownerKey = ownerByAddressId.get(String(row.id));
-    const ownerUserId = ownerKey ? userMapping.get(ownerKey) || null : null;
-    const sender = senderByAddress.get(parts.address) || senderByAddressId.get(String(row.id));
-    const mailbox = await ensureMailbox(parts.address, {
-      password: String(row.password || ''),
-      ownerUserId,
-      expiresAt: row.expires_at ? parseDate(row.expires_at) : null,
-      sourceId: row.id,
-      canSend: normalizeImportedBoolean(sender?.enabled, true),
-      canReceive: true
-    }).catch((error) => {
-      report.warnings.push(`邮箱 ${parts.address} 导入失败: ${error.message}`);
-      return null;
-    });
-    if (!mailbox) { report.skipped.addresses += 1; continue; }
-    mapping.set(String(row.id), mailbox.id);
-    report.imported.addresses += 1;
-  }
-  return mapping;
-}
-
-async function mailboxByAddress(address) {
-  const { rows } = await query('SELECT * FROM mailboxes WHERE lower(address)=lower($1) AND deleted_at IS NULL LIMIT 1', [address]);
-  return rows[0] || null;
-}
-
-async function importRawMails(source, report) {
-  const rawMails = source.rows('raw_mails').sort((a, b) => parseDate(a.created_at).getTime() - parseDate(b.created_at).getTime());
-  for (const row of rawMails) {
-    const address = String(row.address || '').toLowerCase();
-    let mailbox = await mailboxByAddress(address);
-    if (!mailbox) {
-      mailbox = await ensureMailbox(address, { password: '', expiresAt: null, sourceId: row.address, canReceive: true });
-      if (mailbox) report.imported.autoMailboxes += 1;
+    if (existing) { report.existingMailboxes++; return existing; }
+    if (!domains.has(parts.domain)) domains.set(parts.domain, ensureDomain(parts.domain));
+    const domain = await domains.get(parts.domain);
+    permissions ??= await getDefaultMailboxPermissions();
+    const { rows: [created] } = await query(
+      `INSERT INTO mailboxes(address,local_part,domain_id,password_hash,label,can_send,can_receive)
+       VALUES($1,$2,$3,$4,'Cloudflare 迁移',$5,$6)
+       ON CONFLICT (lower(address)) WHERE deleted_at IS NULL DO NOTHING RETURNING id,address`,
+      [parts.address, parts.local, domain.id, await hashAddressPassword(crypto.randomBytes(24).toString('base64url')), permissions.canSend, permissions.canReceive]
+    );
+    if (created) {
+      report.imported[fromHistory ? 'autoMailboxes' : 'addresses']++;
+      return created;
     }
-    if (!mailbox) { report.skipped.rawMails += 1; continue; }
-    let raw;
-    if (row.raw_blob) raw = Buffer.from(row.raw_blob);
-    else if (row.raw) raw = Buffer.isBuffer(row.raw) ? row.raw : Buffer.from(String(row.raw));
-    if (!raw?.length) { report.skipped.rawMails += 1; continue; }
+    const { rows: [concurrent] } = await query('SELECT id,address FROM mailboxes WHERE lower(address)=$1 AND deleted_at IS NULL', [parts.address]);
+    if (!concurrent) throw new Error('Destination mailbox unavailable');
+    report.existingMailboxes++;
+    return concurrent;
+  }
+  return (parts, fromHistory = false) => {
+    if (!mailboxes.has(parts.address)) mailboxes.set(parts.address, find(parts, fromHistory));
+    return mailboxes.get(parts.address);
+  };
+}
+
+class InvalidMigrationRow extends Error {}
+
+function asBlob(value) {
+  if (value instanceof Uint8Array) return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  const bytes = Array.isArray(value) ? value : value?.type === 'Buffer' ? value.data : null;
+  if (Array.isArray(bytes) && bytes.length <= MAX_MAIL_BYTES && bytes.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)) return Buffer.from(bytes);
+  return null;
+}
+
+async function decodeMail(row) {
+  if (row.raw_blob != null && row.raw_blob !== '') {
     try {
-      const stored = await parseAndStoreMail(raw, [address], { mailFrom: String(row.source || '') });
-      if (!stored.length) {
-        report.skipped.duplicateMessages += 1;
-        continue;
-      }
-      for (const item of stored) {
-        await query(
-          'UPDATE messages SET received_at=$2,is_unread=$3,headers=headers||$4::jsonb WHERE id=$1',
-          [item.id, parseDate(row.created_at), row.is_unread === undefined ? true : Boolean(row.is_unread), JSON.stringify({ migratedFrom: 'cloudflare_temp_email', sourceId: String(row.id) })]
-        );
-      }
-      report.imported.rawMails += 1;
-    } catch (error) {
-      report.skipped.rawMails += 1;
-      if (report.errors.length < 20) report.errors.push(`邮件 ${row.id}: ${error.message}`);
+      const blob = asBlob(row.raw_blob);
+      if (!blob?.length || blob.length > MAX_MAIL_BYTES) throw new Error('invalid blob');
+      const raw = await decompress(blob, { maxOutputLength: MAX_MAIL_BYTES });
+      if (!raw.length) throw new Error('empty blob');
+      return raw;
+    } catch {
+      if (!row.raw) throw new InvalidMigrationRow('压缩邮件损坏、格式不支持或解压后超过 32 MiB');
     }
   }
+  const raw = typeof row.raw === 'string' ? Buffer.from(row.raw) : asBlob(row.raw);
+  if (!raw?.length) throw new InvalidMigrationRow('缺少原始邮件内容');
+  if (raw.length > MAX_MAIL_BYTES) throw new InvalidMigrationRow('单封邮件超过 32 MiB');
+  return raw;
 }
 
-async function importSentMessages(source, report) {
-  for (const row of source.rows('sendbox')) {
-    const address = String(row.address || '').toLowerCase();
-    const mailbox = await mailboxByAddress(address);
-    if (!mailbox || !row.raw) { report.skipped.sentMessages += 1; continue; }
-    try {
-      const parsed = await simpleParser(Buffer.from(String(row.raw)), { skipImageLinks: true });
-      const messageId = String(parsed.messageId || '');
-      if (messageId) {
-        const duplicate = await query('SELECT 1 FROM sent_messages WHERE mailbox_id=$1 AND message_id=$2', [mailbox.id, messageId]);
-        if (duplicate.rows[0]) { report.skipped.duplicateSent += 1; continue; }
-      }
-      const to = (parsed.to?.value || []).map((item) => String(item.address || '').toLowerCase()).filter(Boolean);
-      const cc = (parsed.cc?.value || []).map((item) => String(item.address || '').toLowerCase()).filter(Boolean);
-      const inserted = await query(
-        `INSERT INTO sent_messages(mailbox_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,text_body,html_body,status,message_id,created_at,updated_at,sent_at)
-         VALUES($1,$2,$3::jsonb,$4::jsonb,'[]'::jsonb,$5,$6,$7,'sent',$8,$9,now(),$9) RETURNING id`,
-        [mailbox.id, address, JSON.stringify(to), JSON.stringify(cc), String(parsed.subject || '').slice(0, 500), String(parsed.text || ''), parsed.html || null, messageId || null, parseDate(row.created_at)]
+function hasMailHeaders(raw) {
+  return /^(?:from|to|subject|date|message-id|mime-version|content-type|received|return-path):/im.test(raw.subarray(0, 65536).toString('utf8').split(/\r?\n\r?\n/, 1)[0]);
+}
+
+const strings = (values) => [...new Set(values.flatMap((value) => typeof value === 'string'
+  ? value.split(/[,;]/).map((item) => item.trim().toLowerCase()).filter(Boolean) : []))];
+const safeText = (value) => typeof value === 'string' ? value.replaceAll('\0', '') : '';
+
+async function prepareMail(row, sent) {
+  const raw = await decodeMail(row);
+  if (sent && raw.subarray(0, 128).toString('utf8').trimStart().startsWith('{')) {
+    let data;
+    try { data = JSON.parse(raw.toString('utf8')); }
+    catch { throw new InvalidMigrationRow('发件记录的 JSON 无法解析'); }
+    const recipients = (field) => strings((Array.isArray(data.personalizations) ? data.personalizations : [])
+      .flatMap((person) => Array.isArray(person?.[field]) ? person[field].map((item) => item?.email) : []));
+    const content = Array.isArray(data.content) ? data.content : [];
+    const html = cleanHtml(safeText(data.is_html === true ? data.content : content.find((item) => item?.type === 'text/html')?.value));
+    const text = safeText(data.is_html !== true && typeof data.content === 'string' ? data.content
+      : content.find((item) => item?.type === 'text/plain')?.value) || htmlToText(html);
+    const to = typeof data.to_mail === 'string' ? strings([data.to_mail]) : recipients('to');
+    if (!to.length || (!text && !html)) throw new InvalidMigrationRow('发件记录缺少收件人或正文');
+    return { raw, sentData: { to, cc: recipients('cc'), bcc: recipients('bcc'), subject: safeText(data.subject), text, html, attachments: [] } };
+  }
+  if (!hasMailHeaders(raw)) throw new InvalidMigrationRow('原始内容没有可识别的邮件头');
+  let parsed;
+  try { parsed = await parseMailMime(raw); }
+  catch { throw new InvalidMigrationRow('无法解析邮件 MIME 内容'); }
+  if (!sent) return { raw, parsed };
+  const addresses = (value) => (Array.isArray(value) ? value : [value]).flatMap((item) => item?.value || []);
+  const list = (value) => strings(addresses(value).flatMap((item) => item.group ? item.group.map((member) => member.address) : [item.address]));
+  return { raw, parsed, sentData: { to: list(parsed.to), cc: list(parsed.cc), bcc: list(parsed.bcc),
+    subject: safeText(parsed.subject), text: safeText(parsed.text), html: cleanHtml(parsed.html || null), attachments: parsed.attachments } };
+}
+
+function migrationMessageId(row, raw) {
+  return `<cf-history-${crypto.createHash('sha256').update(String(row.id ?? '')).update('\0').update(raw).digest('hex')}@tempmail.invalid>`;
+}
+
+async function storeSentArchive(mailbox, { sentData, parsed, raw }, row, date) {
+  const { to, cc, bcc, subject, text, html, attachments } = sentData;
+  const messageId = safeText(parsed?.messageId).slice(0, 998) || migrationMessageId(row, raw);
+  return transaction(async (client) => {
+    // Serialize history inserts for this mailbox so simultaneous retries don't duplicate them.
+    await client.query('SELECT id FROM mailboxes WHERE id=$1 FOR UPDATE', [mailbox.id]);
+    const { rows: [existing] } = await client.query('SELECT 1 FROM sent_messages WHERE mailbox_id=$1 AND message_id=$2', [mailbox.id, messageId]);
+    if (existing) return false;
+    const { rows: [inserted] } = await client.query(
+      `INSERT INTO sent_messages(mailbox_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,text_body,html_body,status,message_id,created_at,updated_at,sent_at)
+       VALUES($1,$2,$3::jsonb,$4::jsonb,$5::jsonb,$6,$7,$8,'sent',$9,$10,now(),$10) RETURNING id`,
+      [mailbox.id, mailbox.address, JSON.stringify(to), JSON.stringify(cc), JSON.stringify(bcc), subject.slice(0, 500), text.slice(0, 2_000_000), html, messageId, date]
+    );
+    for (const attachment of attachments || []) {
+      if (!attachment.content || attachment.content.length > 20 * 1024 * 1024) continue;
+      await client.query(
+        'INSERT INTO attachments(sent_message_id,filename,content_type,content_id,size_bytes,data) VALUES($1,$2,$3,$4,$5,$6)',
+        [inserted.id, safeText(attachment.filename || 'attachment.bin').slice(0, 255), safeText(attachment.contentType || 'application/octet-stream'), safeText(attachment.cid) || null, attachment.content.length, attachment.content]
       );
-      for (const attachment of parsed.attachments || []) {
-        if (!attachment.content || attachment.content.length > 20 * 1024 * 1024) continue;
-        await query(
-          'INSERT INTO attachments(sent_message_id,filename,content_type,content_id,size_bytes,data) VALUES($1,$2,$3,$4,$5,$6)',
-          [inserted.rows[0].id, String(attachment.filename || 'attachment.bin').slice(0, 255), String(attachment.contentType || 'application/octet-stream'), attachment.cid || null, attachment.content.length, attachment.content]
-        );
-      }
-      report.imported.sentMessages += 1;
-    } catch (error) {
-      report.skipped.sentMessages += 1;
-      if (report.errors.length < 20) report.errors.push(`发件 ${row.id}: ${error.message}`);
     }
-  }
+    return true;
+  });
 }
 
 export async function migrateCloudflareBackup(input, { fileName = 'cloudflare-export.db', dryRun = false } = {}) {
-  const source = await openSource(input, fileName);
+  let source;
+  try { source = await openSource(input, fileName); }
+  catch (error) {
+    if (error.code?.startsWith('ERR_SQLITE')) throw new CloudflareSourceError('无法读取源数据库，请检查文件是否完整');
+    throw error;
+  }
   const report = {
-    sourceType: source.kind,
-    fileName,
-    dryRun: Boolean(dryRun),
-    startedAt: new Date().toISOString(),
-    completedAt: null,
-    counts: {},
-    imported: { users: 0, admins: 0, addresses: 0, autoMailboxes: 0, rawMails: 0, sentMessages: 0 },
-    skipped: { users: 0, addresses: 0, rawMails: 0, sentMessages: 0, duplicateMessages: 0, duplicateSent: 0 },
-    warnings: [],
-    errors: [],
-    domains: []
+    sourceType: source.kind, fileName, dryRun: Boolean(dryRun), startedAt: new Date().toISOString(), completedAt: null,
+    counts: { addresses: 0, rawMails: 0, sentMessages: 0, domains: 0 },
+    ready: { addresses: 0, rawMails: 0, sentMessages: 0 },
+    imported: { addresses: 0, autoMailboxes: 0, rawMails: 0, sentMessages: 0 },
+    skipped: { addresses: 0, rawMails: 0, sentMessages: 0, duplicateMessages: 0, duplicateSent: 0 },
+    existingMailboxes: 0, missingMailboxes: 0, oversizedAttachments: 0, hasFailures: false,
+    warnings: [], errors: [], domains: []
   };
+  const knownAddresses = new Set();
+  const missingAddresses = new Set();
+  const domainCounts = new Map();
+  const register = ({ address, domain }) => {
+    if (knownAddresses.has(address)) return false;
+    knownAddresses.add(address);
+    domainCounts.set(domain, (domainCounts.get(domain) || 0) + 1);
+    return true;
+  };
+  function skip(key, row, error) {
+    report.skipped[key]++;
+    report.hasFailures = true;
+    if (report.errors.length >= 20) return;
+    const label = { addresses: '邮箱', rawMails: '收件', sentMessages: '发件' }[key];
+    // Never echo raw DB error details or source contents to migration job history.
+    const id = /^\d{1,20}$/.test(String(row?.id)) ? ` #${row.id}` : '';
+    const reason = error instanceof InvalidMigrationRow ? error.message : '写入目标数据库失败';
+    report.errors.push(`${label}${id}：${reason}`);
+  }
+  const getMailbox = mailboxImporter(report);
   try {
-    Object.assign(report, sourceSummary(source));
-    report.dryRun = Boolean(dryRun);
-    if (dryRun) return report;
-    const userMapping = await importUsers(source, report);
-    const addressMapping = await importAddresses(source, report, userMapping);
-    report.mappedAddresses = addressMapping.size;
-    await importRawMails(source, report);
-    await importSentMessages(source, report);
-    const domainRows = await query("SELECT name,status,dns_verified_at FROM domains WHERE name = ANY($1::text[]) ORDER BY name", [report.domains.map((item) => item.key)]);
-    report.domains = domainRows.rows;
+    if (!SOURCE_TABLES.some((table) => source.has(table))) {
+      throw new CloudflareSourceError('没有找到 address、raw_mails 或 sendbox 表，请选择 Cloudflare Temp Email 的完整导出');
+    }
+    for (const row of source.rows('address')) {
+      report.counts.addresses++;
+      const parts = splitAddress(row?.name);
+      if (!parts) { skip('addresses', row, new InvalidMigrationRow('邮箱地址无效')); continue; }
+      report.ready.addresses++;
+      if (!register(parts) || dryRun) continue;
+      try { await getMailbox(parts); }
+      catch (error) { skip('addresses', row, error); }
+    }
+    for (const [table, key, duplicateKey] of [
+      ['raw_mails', 'rawMails', 'duplicateMessages'], ['sendbox', 'sentMessages', 'duplicateSent']
+    ]) {
+      if (!source.has(table)) report.warnings.push(`导出缺少 ${table} 表，没有对应的${table === 'sendbox' ? '发件' : '收件'}可导入。`);
+      const sent = table === 'sendbox';
+      for (const row of source.rows(table)) {
+        report.counts[key]++;
+        try {
+          const parts = splitAddress(row?.address);
+          if (!parts) throw new InvalidMigrationRow('邮件对应的邮箱地址无效');
+          const mail = await prepareMail(row, sent);
+          report.oversizedAttachments += (mail.parsed?.attachments || []).filter((item) => item.content?.length > 20 * 1024 * 1024).length;
+          if (register(parts)) missingAddresses.add(parts.address);
+          report.ready[key]++;
+          if (dryRun) continue;
+          const mailbox = await getMailbox(parts, missingAddresses.has(parts.address));
+          const date = parseDate(row.created_at, mail.parsed?.date || new Date());
+          const result = sent ? await storeSentArchive(mailbox, mail, row, date)
+            : await storeReceivedArchive(mail.raw, mail.parsed, mailbox, {
+              mailFrom: safeText(row.source), receivedAt: date, isUnread: ![false, 0, 0n, '0', 'false'].includes(row.is_unread),
+              fallbackMessageId: migrationMessageId(row, mail.raw), headers: { migratedFrom: 'cloudflare_temp_email', sourceId: safeText(String(row.id ?? '')) }
+            });
+          if (result) report.imported[key]++;
+          else report.skipped[duplicateKey]++;
+        } catch (error) { skip(key, row, error); }
+      }
+    }
+    report.missingMailboxes = missingAddresses.size;
+    if (report.missingMailboxes) report.warnings.push(`${report.missingMailboxes} 个地址只在历史邮件中出现，目标没有对应邮箱时会自动创建。`);
+    if (report.oversizedAttachments) report.warnings.push(`${report.oversizedAttachments} 个附件超过 20 MiB，无法单独下载；收件的原始 .eml 仍会保留。`);
+    if (!report.counts.rawMails && !report.counts.sentMessages) report.warnings.push('导出文件没有任何邮件记录。若旧站有邮件，请检查是否选对 D1 数据库，并且导出了表数据。');
+    report.domains = [...domainCounts].map(([key, count]) => ({ key, count })).sort((a, b) => a.key.localeCompare(b.key));
+    report.counts.domains = report.domains.length;
     report.completedAt = new Date().toISOString();
     return report;
+  } catch (error) {
+    if (error.code?.startsWith('ERR_SQLITE')) throw new CloudflareSourceError('无法读取源数据表，请检查导出是否完整');
+    throw error;
   } finally {
     await source.close();
   }

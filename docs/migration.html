@@ -24,7 +24,7 @@
     <h1>从 Cloudflare 迁移</h1>
     <p class="lead">不用手写 SQL。Temp Mail 可以识别 Cloudflare Dashboard 导出的 D1“Schema + Data”SQL，也支持 Wrangler SQL、SQLite 数据库和结构化 JSON。</p>
 
-    <div class="note"><div><strong>先预检，再导入。</strong>迁移页会统计用户、邮箱、收件、发件、跳过项和警告。不要直接在生产实例上首次尝试未知导出文件。</div></div>
+    <div class="note"><div><strong>先预检，再导入。</strong>迁移页会分别显示邮箱地址、收件和已发邮件的源数据量、可导入数量，以及无法导入的原因。</div></div>
 
     <h2>1. 支持的文件</h2>
     <div class="table-wrap"><table>
@@ -33,7 +33,7 @@
         <tr><td>Cloudflare 网页导出</td><td><code>.sql</code></td><td>D1 Export 选择 <strong>Schema + Data</strong>。</td></tr>
         <tr><td>Wrangler 导出</td><td><code>.sql</code></td><td>由 <code>wrangler d1 export</code> 生成。</td></tr>
         <tr><td>D1 / SQLite 文件</td><td><code>.sqlite</code> / <code>.db</code></td><td>以只读副本打开并在临时目录处理。</td></tr>
-        <tr><td>JSON 导出</td><td><code>.json</code></td><td>顶层需包含可识别的 <code>users</code>、<code>address</code>、<code>raw_mails</code>、<code>sendbox</code> 等数组。</td></tr>
+        <tr><td>JSON 导出</td><td><code>.json</code></td><td>顶层或 <code>data</code> 下包含 <code>address</code>、<code>raw_mails</code>、<code>sendbox</code> 等表数组。</td></tr>
       </tbody>
     </table></div>
     <p>当前单文件最大 256 MB，不自动解包 <code>.zip</code> 或 <code>.gz</code>。请先解压，不要把压缩包改后缀直接上传。</p>
@@ -60,7 +60,7 @@ INSERT INTO ...</code></pre>
     <h2>4. 导入前准备</h2>
     <ol class="steps">
       <li>停止向旧项目写入，或选择低峰期。</li>
-      <li>在 Temp Mail 后台先添加原邮箱域名。</li>
+      <li>原邮箱域名不必事先添加或启用；缺少的域名会以「待配置」状态创建。</li>
       <li>为导出文件保存校验值和独立副本。</li>
       <li>先执行预检，确认可映射字段和跳过项。</li>
       <li>在导入前创建一份当前 Temp Mail 备份。</li>
@@ -68,22 +68,22 @@ INSERT INTO ...</code></pre>
 
     <h2>5. 会迁移什么</h2>
     <ul>
-      <li>用户和邮箱地址。</li>
-      <li>邮箱所有者关系、可识别成员权限。</li>
-      <li>收件、发件、时间、已读状态及可识别附件元数据。</li>
-      <li>迁移报告中的警告和跳过项。</li>
+      <li>邮箱地址，不迁移旧用户、角色、邮箱归属或旧配置。</li>
+      <li>历史收件与已发邮件，包括可解析的正文、时间、收件已读状态和附件。不触发重新投递或 Telegram 转发。</li>
+      <li>收件支持 <code>raw</code> 和 gzip 压缩的 <code>raw_blob</code>；发件支持新版及旧版 JSON 与 MIME。</li>
     </ul>
-    <p>源站管理员密码、JWT、平台密钥和部分 Cloudflare 专属设置不会直接导入。DKIM 私钥应在 Temp Mail 中重新生成；旧实例若仍在线，不要同时保留相同 MX。</p>
+    <p>新邮箱默认永久，使用目标站默认权限；系统生成随机密码，管理员可在「邮箱」中重设。新域名会生成 DKIM 密钥，已有邮箱和域名的密码、密钥及配置保持不变。</p>
 
     <h2>6. 预检与导入</h2>
     <ol class="steps">
       <li>以管理员登录 Temp Mail。</li>
       <li>打开“Cloudflare 迁移”。</li>
       <li>上传文件并选择“预检”。</li>
-      <li>核对用户、邮箱、收件、发件、跳过项和错误。</li>
+      <li>核对源文件的邮箱、收件、已发邮件数量，以及可导入和无法导入的数量。</li>
       <li>确认警告后再执行导入。</li>
-      <li>打开用户、邮箱、收件箱和发件箱抽样核对。</li>
+      <li>在「邮件管控」或对应邮箱的收件箱和已发邮件中抽样核对。</li>
     </ol>
+    <div class="note"><div><strong>之前只导入了邮箱？</strong>可以用原文件重新预检和导入，不必删除已有邮箱。如果预检仍显示 0 封邮件，请确认选择的是旧站实际使用的 D1 数据库，并导出了 <code>raw_mails</code> 和 <code>sendbox</code> 的数据。</div></div>
     <div class="warning"><div><strong>不要忽略表结构警告。</strong>字段映射错误可能导致邮件归属、时间或附件信息不完整。出现未知表或大量跳过项时，先保留导出文件并检查版本差异。</div></div>
 
     <h2>7. 安全边界</h2>

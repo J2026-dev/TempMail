@@ -21,7 +21,7 @@ test('Cloudflare SQL text migration removes its temporary directory', async () =
     ].join('\n')), { fileName: 'cloudflare.sql', dryRun: true });
 
     assert.equal(report.sourceType, 'sql');
-    assert.equal(report.counts.users, 1);
+    assert.equal('users' in report.counts, false);
     assert.equal(report.counts.addresses, 1);
     assert.deepEqual(await fs.readdir(migrationDir), []);
   } finally {

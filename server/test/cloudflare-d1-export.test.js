@@ -32,7 +32,7 @@ test('Cloudflare Dashboard D1 Schema + Data export is recognized and summarized'
   });
 
   assert.equal(report.sourceType, 'cloudflare-d1-sql');
-  assert.equal(report.counts.users, 1);
+  assert.equal('users' in report.counts, false);
   assert.equal(report.counts.addresses, 1);
   assert.equal(report.counts.domains, 1);
   assert.deepEqual(await fs.readdir(migrationDir), []);

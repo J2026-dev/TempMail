@@ -70,6 +70,8 @@ const createBusy = computed(() => busy.value === 'create-admin-record');
 const migrationJobs = ref([]);
 const migrationFile = ref(null);
 const migrationReport = ref(null);
+const migrationBusy = ref('');
+const migrationReady = computed(() => Object.values(migrationReport.value?.ready || {}).some((count) => count > 0));
 const recommendation = ref('');
 const selectedUser = ref(null);
 const privateSite = reactive({ enabled: false, password: '', configured: false });
@@ -873,26 +875,31 @@ function pickBackupFile(event) {
 }
 function pickMigrationFile(event) { migrationFile.value = event.target.files?.[0] || null; migrationReport.value = null; }
 async function analyzeMigration(importNow = false) {
+  if (migrationBusy.value || (importNow && (!migrationReport.value?.dryRun || !migrationReady.value))) return;
   if (!migrationFile.value) return toast('请先选择 Cloudflare Temp Email 导出文件', 'error');
-  busy.value = importNow ? 'migration-import' : 'migration-analyze';
+  migrationBusy.value = importNow ? 'import' : 'analyze';
   try {
     const data = new FormData(); data.append('file', migrationFile.value);
     const result = await api(importNow ? '/api/admin/migration/import' : '/api/admin/migration/analyze', { method: 'POST', body: data });
     migrationReport.value = result.report;
-    toast(importNow ? '迁移导入完成' : '迁移预检完成', 'success', 6000);
+    const failedRows = result.report.hasFailures;
+    toast(importNow ? (failedRows ? '导入有未完成项，请查看报告' : '迁移导入完成') : (failedRows ? '预检发现无法导入的数据，请查看报告' : '迁移预检完成'), failedRows ? 'error' : 'success', 6000);
     await loadMigration();
   } catch (error) { toastError(error); }
-  finally { busy.value = ''; }
+  finally { migrationBusy.value = ''; }
 }
 function migrationSummary(report) {
   if (!report) return [];
-  return [
-    ['用户', report.imported?.users, report.skipped?.users],
-    ['邮箱地址', report.imported?.addresses, report.skipped?.addresses],
-    ['原始邮件', report.imported?.rawMails, report.skipped?.rawMails],
-    ['自动创建邮箱', report.imported?.autoMailboxes, null],
-    ['管理员', report.imported?.admins, null]
-  ].filter((row) => row[1] !== undefined || row[2] !== undefined);
+  return [['邮箱地址', 'addresses'], ['收件', 'rawMails', 'duplicateMessages'], ['已发邮件', 'sentMessages', 'duplicateSent']]
+    .map(([label, key, dupKey]) => {
+      const count = report.counts[key];
+      const failed = report.skipped[key];
+      const existing = dupKey ? report.skipped[dupKey] : report.existingMailboxes;
+      const done = report.dryRun ? report.ready[key] : report.imported[key] + (key === 'addresses' ? report.imported.autoMailboxes : 0);
+      const sourceOnly = key === 'addresses' && report.missingMailboxes ? `（另有 ${report.missingMailboxes} 个地址仅见于邮件记录）` : '';
+      const detail = report.dryRun ? `可导入 ${done} · 无法导入 ${failed}` : `新增 ${done} · 已存在 ${existing} · 未导入 ${failed}`;
+      return { label, count, detail, sourceOnly };
+    });
 }
 watch(() => route.params.tab, loadCurrent);
 watch(activeTab, revealActiveTab);
@@ -961,7 +968,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
               <button type="button" class="quick-action" @click="go('domains')"><Globe2 :size="20" /><span><strong>配置邮件域名</strong><small>MX、SPF、DKIM、DMARC 与 PTR</small></span></button>
               <button type="button" class="quick-action" @click="go('telegram')"><Bot :size="20" /><span><strong>联动 Telegram</strong><small>验证码提醒与 Bot 命令</small></span></button>
               <button type="button" class="quick-action" @click="go('backup')"><DatabaseBackup :size="20" /><span><strong>设置自动备份</strong><small>本地或 WebDAV 加密存档</small></span></button>
-              <button type="button" class="quick-action" @click="go('migration')"><ArrowLeftRight :size="20" /><span><strong>从 Cloudflare 迁移</strong><small>预检、导入用户与历史邮件</small></span></button>
+              <button type="button" class="quick-action" @click="go('migration')"><ArrowLeftRight :size="20" /><span><strong>从 Cloudflare 迁移</strong><small>预检并导入邮箱地址与历史邮件</small></span></button>
             </div>
             <div class="admin-note"><CheckCircle2 :size="16" /><p>HTTPS 由 Caddy 自动申请和续期。网页或邮箱域名变更后，请同时检查 DNS、防火墙与反向代理配置。</p></div>
           </section>
@@ -1407,7 +1414,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 
       <section v-else-if="activeTab === 'migration'" class="stack">
         <div class="migration-hero card">
-          <div><span class="eyebrow">IMPORT ASSISTANT</span><h2>从 Cloudflare Temp Email 迁移</h2><p>支持 SQLite 数据库、SQL/JSON 导出，以及 Cloudflare Dashboard 的 D1 网页导出。先执行预检，确认数据量与警告后再导入。管理员密码、源站密钥、兑换码和自动回复规则不会迁移。</p></div>
+          <div><span class="eyebrow">IMPORT ASSISTANT</span><h2>从 Cloudflare Temp Email 迁移</h2><p>只迁移邮箱地址、历史收件和已发邮件。旧站的用户、账号权限、密码、密钥与配置不会导入，也不会改动这里已有邮箱的密码。</p></div>
           <div class="migration-logos"><span><Cloud :size="26" /></span><ArrowLeftRight :size="22" /><span><Mail :size="26" /></span></div>
         </div>
         <div class="migration-layout">
@@ -1415,32 +1422,33 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
             <div class="panel-head"><div><span class="eyebrow">SOURCE FILE</span><h2>选择迁移文件</h2></div><Upload :size="19" /></div>
             <div class="form-stack">
               <div class="alert migration-guide">
-                <strong>Cloudflare 网页导出：</strong>打开 Dashboard → D1 → 选择数据库 → Export，导出格式必须选择“Schema + Data”，下载 <code>.sql</code> 后直接上传。只导出 Data 会缺少表结构，无法预检。
+                <p><strong>Cloudflare 网页导出</strong></p>
+                <p>打开 Dashboard → D1 → 选择原站数据库 → Export，选择 <strong>Schema + Data</strong> 后下载 <code>.sql</code>。请确保导出包含 <code>address</code>、<code>raw_mails</code> 和 <code>sendbox</code> 表。</p>
               </div>
               <label class="file-drop">
                 <Upload :size="26" />
                 <strong>{{ migrationFile ? migrationFile.name : '选择 Cloudflare Temp Email 导出文件' }}</strong>
                 <span>支持 .sqlite、.sql、.db、.json（含 Cloudflare D1 网页导出），最大 256 MB</span>
-                <input type="file" accept=".sqlite,.sql,.db,.json,application/json,application/octet-stream" hidden @change="pickMigrationFile">
+                <input type="file" accept=".sqlite,.sql,.db,.json,application/json,application/octet-stream" hidden :disabled="Boolean(migrationBusy)" @change="pickMigrationFile">
               </label>
-              <div class="actions"><button class="btn primary" type="button" :disabled="!migrationFile || busy === 'migration-analyze'" @click="analyzeMigration(false)"><LoaderCircle v-if="busy === 'migration-analyze'" class="spin" :size="15" /><ShieldCheck v-else :size="15" />预检文件</button><button class="btn danger" type="button" :disabled="!migrationReport || busy === 'migration-import'" @click="analyzeMigration(true)"><LoaderCircle v-if="busy === 'migration-import'" class="spin" :size="15" /><ArrowLeftRight v-else :size="15" />确认导入</button></div>
-              <div class="alert warn">导入会写入用户、邮箱、历史邮件与发件箱。请先备份当前数据库；重复执行时会尽量跳过已有数据，但不要把它当作事务回滚工具。</div>
+              <div class="actions"><button class="btn primary" type="button" :disabled="!migrationFile || Boolean(migrationBusy)" @click="analyzeMigration(false)"><LoaderCircle v-if="migrationBusy === 'analyze'" class="spin" :size="15" /><ShieldCheck v-else :size="15" />预检文件</button><button class="btn danger" type="button" :disabled="!migrationReport?.dryRun || !migrationReady || Boolean(migrationBusy)" @click="analyzeMigration(true)"><LoaderCircle v-if="migrationBusy === 'import'" class="spin" :size="15" /><ArrowLeftRight v-else :size="15" />确认导入</button></div>
+              <div class="alert warn">请先备份当前数据库。新邮箱生成随机密码，管理员可在「邮箱」中重设；新域名会生成 DKIM 密钥，并保持待配置状态。导入不会重发邮件或推送 Telegram 通知。</div>
             </div>
           </section>
           <section class="card report-card">
-            <div class="panel-head"><div><span class="eyebrow">PREFLIGHT</span><h2>迁移预检报告</h2></div><CheckCircle2 :size="19" /></div>
+            <div class="panel-head"><div><span class="eyebrow">MIGRATION REPORT</span><h2>迁移报告</h2></div><CheckCircle2 :size="19" /></div>
             <template v-if="migrationReport">
-              <div class="report-summary"><div><span>文件类型</span><strong>{{ migrationSourceLabel(migrationReport.sourceType) }}</strong></div><div><span>模式</span><strong>{{ migrationReport.dryRun ? '仅预检' : '已导入' }}</strong></div><div><span>识别域名</span><strong>{{ migrationReport.domains?.length || migrationReport.counts?.domains || 0 }}</strong></div></div>
-              <div class="migration-counts"><div v-for="row in migrationSummary(migrationReport)" :key="row[0]"><span>{{ row[0] }}</span><strong>{{ row[1] ?? 0 }}</strong><small v-if="row[2] !== null">跳过 {{ row[2] ?? 0 }}</small></div></div>
+              <div class="report-summary"><div><span>文件类型</span><strong>{{ migrationSourceLabel(migrationReport.sourceType) }}</strong></div><div><span>结果</span><strong>{{ migrationReport.dryRun ? '仅预检' : migrationReport.hasFailures ? '有未完成项' : '处理完成' }}</strong></div><div><span>识别域名</span><strong>{{ migrationReport.counts.domains }}</strong></div></div>
+              <div class="migration-counts"><div v-for="row in migrationSummary(migrationReport)" :key="row.label"><span>源文件 · {{ row.label }}</span><strong>{{ row.count }}</strong><small>{{ row.detail }}</small><small v-if="row.sourceOnly">{{ row.sourceOnly }}</small></div></div>
               <div v-if="migrationReport.warnings?.length" class="report-list"><h3>需要注意</h3><p v-for="item in migrationReport.warnings" :key="item"><CircleAlert :size="14" />{{ item }}</p></div>
               <div v-if="migrationReport.errors?.length" class="report-list errors"><h3>错误</h3><p v-for="item in migrationReport.errors" :key="item"><X :size="14" />{{ item }}</p></div>
             </template>
-            <EmptyState v-else title="尚未分析文件" text="选择源文件并运行预检，系统会统计用户、邮箱、邮件及兼容性警告。" />
+            <EmptyState v-else title="尚未分析文件" text="上传后先执行预检，确认识别到邮箱地址、收件及已发邮件，再开始导入。" />
           </section>
         </div>
         <section class="card table-card">
           <div class="panel-head"><div><span class="eyebrow">HISTORY</span><h2>最近迁移任务</h2></div></div>
-          <div class="table-scroll"><table class="data-table"><thead><tr><th>状态</th><th>文件</th><th>来源</th><th>创建时间</th><th>完成时间</th></tr></thead><tbody><tr v-for="job in migrationJobs" :key="job.id"><td><span class="pill" :class="statusClass(job.status)">{{ statusLabel(job.status) }}</span></td><td class="mono">{{ job.filename }}</td><td>{{ job.source }}</td><td class="muted">{{ formatDate(job.created_at) }}</td><td class="muted">{{ job.completed_at ? formatDate(job.completed_at) : '—' }}</td></tr></tbody></table></div>
+          <div class="table-scroll"><table class="data-table"><thead><tr><th>状态</th><th>文件</th><th>来源</th><th>创建时间</th><th>完成时间</th></tr></thead><tbody><tr v-for="job in migrationJobs" :key="job.id"><td><span class="pill" :class="job.report?.hasFailures ? 'amber' : statusClass(job.status)">{{ job.report?.hasFailures && job.status === 'completed' ? '有未完成项' : statusLabel(job.status) }}</span></td><td class="mono">{{ job.filename }}</td><td>{{ job.source }}</td><td class="muted">{{ formatDate(job.created_at) }}</td><td class="muted">{{ job.completed_at ? formatDate(job.completed_at) : '—' }}</td></tr></tbody></table></div>
           <EmptyState v-if="!migrationJobs.length && !loading" title="还没有迁移记录" text="完成一次预检或导入后，记录会显示在这里。" />
         </section>
       </section>
@@ -1796,6 +1804,8 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .migration-hero { display: flex; align-items: center; justify-content: space-between; gap: 20px; border-left: 3px solid var(--primary); }
 .migration-hero h2 { margin: 3px 0 7px; font-family: var(--serif); font-size: 27px; font-weight: 400; }
 .migration-hero p { max-width: 820px; margin: 0; color: var(--muted); font-size: 12px; }
+.migration-guide p { margin: 0; }
+.migration-guide p + p { margin-top: 4px; }
 .migration-logos { display: flex; align-items: center; gap: 10px; color: var(--primary); }
 .migration-logos span { width: 48px; height: 48px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); }
 .file-drop { display: grid; place-items: center; gap: 5px; padding: 30px 16px; border: 1px dashed var(--line); border-radius: 10px; background: var(--surface-2); color: var(--muted); text-align: center; cursor: pointer; }
@@ -1809,7 +1819,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .report-summary span, .report-summary strong { display: block; }
 .report-summary span { color: var(--muted); font-size: 9px; }
 .report-summary strong { margin-top: 3px; font-size: 12px; overflow-wrap: anywhere; }
-.migration-counts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 10px 20px 0; }
+.migration-counts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 10px 20px 16px; }
 .migration-counts > div { padding: 10px; border-bottom: 2px solid var(--primary); background: var(--surface-2); }
 .migration-counts span, .migration-counts strong, .migration-counts small { display: block; }
 .migration-counts span { color: var(--muted); font-size: 9px; }
