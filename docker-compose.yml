@@ -79,6 +79,7 @@ services:
       SMTP_HOSTNAME: ${SMTP_HOSTNAME:?请在 .env 设置 SMTP_HOSTNAME}
       ACME_EMAIL: ${ACME_EMAIL:?请在 .env 设置 ACME_EMAIL}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-30}
+      MAX_RESTORE_MB: ${MAX_RESTORE_MB:-2048}
     depends_on:
       tempmail-app:
         condition: service_healthy

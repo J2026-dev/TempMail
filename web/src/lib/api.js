@@ -1,6 +1,5 @@
-let counter = 0;
-export async function api(path, { method = 'GET', body, headers = {} } = {}) {
-  const options = { method, credentials: 'include', headers: { Accept: 'application/json', ...headers } };
+async function request(path, { method = 'GET', body, headers = {}, accept = 'application/json' } = {}) {
+  const options = { method, credentials: 'include', headers: { Accept: accept, ...headers } };
   if (body instanceof FormData) options.body = body;
   else if (body !== undefined) {
     options.headers['Content-Type'] = 'application/json';
@@ -9,7 +8,10 @@ export async function api(path, { method = 'GET', body, headers = {} } = {}) {
   const csrf = localStorage.getItem('tm_csrf');
   if (csrf && !['GET', 'HEAD'].includes(method)) options.headers['X-CSRF-Token'] = csrf;
   const response = await fetch(path, options);
-  const payload = await response.json().catch(() => ({}));
+  return fetch(path, options);
+}
+
+function checkResponse(response, payload = {}) {
   if (!response.ok || payload.ok === false) {
     const error = new Error(payload.error?.message || `请求失败 (${response.status})`);
     error.code = payload.error?.code || 'request_failed';
@@ -21,11 +23,32 @@ export async function api(path, { method = 'GET', body, headers = {} } = {}) {
     }
     throw error;
   }
+}
+
+export async function api(path, options) {
+  const response = await request(path, options);
+  const payload = await response.json().catch(() => ({}));
+  checkResponse(response, payload);
   return payload.data;
 }
 
-export async function apiBlob(path) {
-  const response = await fetch(path, { credentials: 'include' });
-  if (!response.ok) throw new Error('下载失败');
+export async function apiBlob(path, options = {}) {
+  const response = await request(path, { accept: '*/*', ...options });
+  if (!response.ok) checkResponse(response, await response.json().catch(() => ({})));
   return response.blob();
+}
+
+export function saveDownload(href, filename) {
+  const link = document.createElement('a');
+  link.href = href;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
+export async function downloadBlob(path, filename, options) {
+  const url = URL.createObjectURL(await apiBlob(path, options));
+  try { saveDownload(url, filename); }
+  finally { setTimeout(() => URL.revokeObjectURL(url), 10_000); }
 }

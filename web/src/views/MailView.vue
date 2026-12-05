@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router';
 import {
   Archive, ArrowLeft, Check, ChevronLeft, ChevronRight, CircleAlert, Clock3, Copy,
-  ExternalLink, FileText, Inbox, LoaderCircle, Mail, MailOpen, Plus, RefreshCw,
+  Download, ExternalLink, FileText, Inbox, LoaderCircle, Mail, MailOpen, Plus, RefreshCw,
   Reply, Search, Send, Settings2, ShieldAlert, Sparkles, Star, Trash2,
   WandSparkles
 } from 'lucide-vue-next';
@@ -11,7 +11,7 @@ import ComposeModal from '../components/ComposeModal.vue';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import EmptyState from '../components/EmptyState.vue';
 import MailHtmlBody from '../components/MailHtmlBody.vue';
-import { api } from '../lib/api.js';
+import { api, downloadBlob } from '../lib/api.js';
 import { appState, loadAppState } from '../lib/store.js';
 import { toast, toastError } from '../lib/toast.js';
 import { bytes, formatDate, formatRecipients, relativeTime } from '../lib/format.js';
@@ -31,6 +31,7 @@ const messages = ref([]);
 const sentRows = ref([]);
 const selected = ref(null);
 const selectedKind = ref('mail');
+const downloadingMail = ref(false);
 const selectedIds = ref([]);
 const total = ref(0);
 const page = ref(1);
@@ -308,6 +309,18 @@ async function continueAfterCreate() {
   const found = appState.mailboxes.find((item) => item.id === box.id);
   if (found) await router.push(`/mail/${found.id}`);
 }
+async function downloadSelectedMail() {
+  const id = selected.value?.id;
+  const mailboxId = activeMailbox.value?.id;
+  if (!id || !mailboxId || downloadingMail.value) return;
+  downloadingMail.value = true;
+  try {
+    const collection = selectedKind.value === 'sent' ? 'sent' : 'messages';
+    await downloadBlob(`/api/${mailboxId}/${collection}/${id}/download`, `mail-${id}.eml`);
+  } catch (error) { toastError(error); }
+  finally { downloadingMail.value = false; }
+}
+
 async function downloadAttachment(attachment) {
   try {
     const collection = selectedKind.value === 'sent' ? 'sent-attachments' : 'attachments';
@@ -480,6 +493,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
               <button class="btn primary sm" type="button" @click="openReply"><Reply :size="15" />回复</button>
               <button class="btn sm" type="button" @click="openForward"><ArrowLeft :size="15" class="flip" />转发</button>
             </template>
+            <button class="btn sm" type="button" title="下载邮件（.eml）" :disabled="downloadingMail" @click="downloadSelectedMail"><LoaderCircle v-if="downloadingMail" :size="14" class="spin" /><Download v-else :size="14" />下载</button>
           </div>
           <div class="reader-actions">
             <template v-if="canModify && selectedKind === 'mail'">

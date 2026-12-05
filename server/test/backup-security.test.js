@@ -9,9 +9,12 @@ import {
   isManagedExtensionStatement, sanitizeRestoreSqlFile, sanitizeCustomDumpRestoreList,
   PG_DUMP_ARGS, PG_DUMP_STDIO, PG_RESTORE_ARGS, PG_VALIDATE_ARGS,
   canonicalJson, validateBackupEnvelopeHeader, backupEnvelopeSignature,
-  readBackupEnvelopeHeader, writeBackupEnvelope, extractBackupEnvelopePayload, parseRemoteBackupXml
+  readBackupEnvelopeHeader, writeBackupEnvelope, extractBackupEnvelopePayload, parseRemoteBackupXml,
+  listLocalBackups, deleteBackups, retireLocalBackups, localBackupsPastRetention, webdavResponseIsFile
 } from '../src/backup/service.js';
 import { backupManifestSignature } from '../src/security.js';
+import { pool } from '../src/db.js';
+import { config } from '../src/config.js';
 
 test('remote backup listing parses WebDAV metadata and filenames', () => {
   const xml = `<?xml version="1.0" encoding="utf-8"?>
@@ -84,7 +87,62 @@ test('backup filenames are restricted to generated names', () => {
   );
   assert.throws(() => safeBackupName('/tmp/tempmail-20261202T120000Z.tmbackup'));
   assert.throws(() => safeBackupName('../tempmail-20261202T120000Z.tmbackup'));
+  assert.throws(() => safeBackupName('..\\tempmail-20261202T120000Z.tmbackup'));
   assert.throws(() => safeBackupName('dump.sql'));
+  const currentName = 'tempmail-20261202T120000Z-deadbeef12345678.tmbackup';
+  assert.equal(safeBackupName(currentName), currentName);
+  assert.equal(parseRemoteBackupXml(`<response><href>/dav/${currentName}</href></response>`)[0].modifiedAt, '2026-12-02T12:00:00.000Z');
+});
+
+test('local retention accepts exactly 1, 3 or 7 days and leaves files untouched when disabled', () => {
+  const now = Date.parse('2026-12-05T12:00:00Z');
+  const items = [0, 1, 3, 7].map((age) => ({ filename: `age-${age}`, modifiedAt: new Date(now - age * 86400000).toISOString() }));
+  assert.deepEqual(localBackupsPastRetention(items, 0, now), []);
+  assert.deepEqual(localBackupsPastRetention(items, 2, now), []);
+  assert.deepEqual(localBackupsPastRetention(items, 1, now), ['age-1', 'age-3', 'age-7']);
+  assert.deepEqual(localBackupsPastRetention(items, 3, now), ['age-3', 'age-7']);
+  assert.deepEqual(localBackupsPastRetention(items, 7, now), ['age-7']);
+});
+
+test('WebDAV cleanup distinguishes ordinary files from collections and unverified resources', () => {
+  const fixture = (resourceType, status = 200) => `<d:multistatus xmlns:d="DAV:"><d:response>
+    <d:href>/dav/tempmail-20261205T120000Z.tmbackup</d:href><d:propstat><d:prop>${resourceType}</d:prop>
+    <d:status>HTTP/1.1 ${status}</d:status></d:propstat></d:response></d:multistatus>`;
+  assert.equal(webdavResponseIsFile(fixture('<d:resourcetype/>')), true);
+  assert.equal(webdavResponseIsFile(fixture('<d:resourcetype></d:resourcetype>')), true);
+  const folder = fixture('<d:resourcetype><d:collection/></d:resourcetype>');
+  assert.equal(webdavResponseIsFile(folder), false);
+  assert.deepEqual(parseRemoteBackupXml(folder), []);
+  assert.equal(webdavResponseIsFile(fixture('<d:resourcetype/>', 404)), false);
+  assert.equal(webdavResponseIsFile(fixture('')), false);
+});
+
+test('local retention runs without scheduled backups, deleting only expired backup pairs', async (t) => {
+  const directory = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'tempmail-retention-test-'));
+  t.mock.property(config, 'backupDir', directory);
+  t.after(async () => {
+    for (const filename of await fsPromises.readdir(directory)) await fsPromises.unlink(path.join(directory, filename));
+    await fsPromises.rmdir(directory);
+  });
+  t.mock.method(pool, 'query', async (sql, args) => {
+    assert.deepEqual(args, ['backup_local_retention_days']);
+    return { rows: [{ value: 3 }] };
+  });
+  const old = 'tempmail-20261202T120000Z.tmbackup';
+  const recent = 'tempmail-20261202T120000Z-1234567890abcdef.tmbackup';
+  const unrelated = ['.restore-staging', 'update-rollback.dump'];
+  for (const filename of [old, `${old}.json`, recent, `${recent}.json`, ...unrelated]) {
+    await fsPromises.writeFile(path.join(directory, filename), '{}');
+  }
+  const past = new Date(Date.now() - 4 * 86400000);
+  await fsPromises.utimes(path.join(directory, old), past, past);
+  assert.equal((await listLocalBackups()).length, 2);
+  await assert.rejects(deleteBackups('local', [recent, '../escape.tmbackup']), /备份文件名无效/);
+  assert.equal((await listLocalBackups()).length, 2);
+  await retireLocalBackups();
+  assert.deepEqual((await fsPromises.readdir(directory)).sort(), [recent, `${recent}.json`, ...unrelated].sort());
+  assert.deepEqual(await deleteBackups('local', [recent, recent]), { deleted: [recent], failed: [] });
+  assert.deepEqual((await fsPromises.readdir(directory)).sort(), unrelated.sort());
 });
 
 test('SQL restore scanner rejects dangerous commands', () => {

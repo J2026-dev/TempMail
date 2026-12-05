@@ -73,13 +73,14 @@
       <li>是否启用定时备份。</li>
       <li>每天执行时间。</li>
       <li>本地或 WebDAV 目的地。</li>
-      <li>保留天数。</li>
+      <li>本地自动清理可关闭（默认），或保留 1、3、7 天；WebDAV 保留天数单独设置。</li>
       <li>可选加密密码。</li>
     </ul>
-    <p>保留策略按文件名时间判断，会清理超过期限的本地或 WebDAV 备份及其旧版 JSON 清单。</p>
+    <p>本地清理独立于定时备份，按文件修改时间清理过期副本及其 JSON 清单，包括手动备份、导出留存和恢复前快照。备份目标为 WebDAV 时，远端清理在成功备份后按文件名时间执行。</p>
     <div class="note"><div><strong>验证状态（2026-12-05）：</strong>加密备份已完成真实创建与一键恢复；WebDAV 保留策略已用隔离测试文件实跑，确认备份与 <code>.json</code> 清单一并被清理，近期备份不受影响。</div></div>
 
     <h2>6. 手动备份</h2>
+    <p>后台「立即导出备份」会创建并下载新的 <code>.tmbackup</code>，同时保留服务器上的本地副本。本地和 WebDAV 列表都可多选清理（每次最多 100 个），确认后永久删除。</p>
     <pre><code>cd /opt/tempmail
 ./scripts/manage.sh backup create local
 ./scripts/manage.sh backup create webdav
@@ -88,7 +89,7 @@
     <p>也可以直接运行 <code>tempmail</code> 打开 root 运维菜单。命令行会在终端安全提示输入备份密码，不通过容器环境变量传递密码。</p>
 
     <h2>7. 一键恢复</h2>
-    <p>管理后台“备份与恢复”可上传 V2 文件，或从已列出的本地/WebDAV 备份直接恢复。命令行示例：</p>
+    <p>管理后台可点击「上传备份并恢复」，选择相同 <code>MASTER_KEY</code> 签名的 V2 文件并确认覆盖；也可选取服务器上的本地或 WebDAV 备份。上传上限由 <code>MAX_RESTORE_MB</code> 控制（默认 2048 MiB）。命令行示例：</p>
     <pre><code>cd /opt/tempmail
 ./scripts/manage.sh backup restore tempmail-20261202T030000Z.tmbackup
 ./scripts/manage.sh backup restore tempmail-20261202T030000Z.tmbackup --remote</code></pre>

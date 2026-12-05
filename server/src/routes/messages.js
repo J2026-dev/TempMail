@@ -13,6 +13,7 @@ import { assertMailboxCanSend } from '../mailbox-permissions.js';
 import { renderMailHtml, sanitizeOutboundHtml, sendInlineImage } from '../mail/html.js';
 import { remoteImagePath } from '../mail/remote-images.js';
 import { extractStoredVerificationCode, recoverMailHtml } from '../mail/parser.js';
+import { emlFilename, loadEml, sendMailDownload, withMailExport } from '../mail/export.js';
 
 const router = express.Router();
 const MAX_ATTACHMENTS = 10;
@@ -100,6 +101,17 @@ router.get('/:mailboxId/messages', asyncRoute(async (req, res) => {
   );
   sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page, limit: input.limit, mailbox: { id: mailbox.id, address: mailbox.address } });
 }));
+
+for (const [collection, sent] of [['messages', false], ['sent', true]]) {
+  router.get(`/:mailboxId/${collection}/:messageId/download`, asyncRoute(async (req, res) => {
+    const mailbox = await mailboxForRequest(req);
+    const id = z.uuid().parse(req.params.messageId);
+    await withMailExport(async () => {
+      const eml = await loadEml(id, { mailboxId: mailbox.id, sent });
+      await sendMailDownload(res, emlFilename(id), [eml], eml.length);
+    });
+  }));
+}
 
 router.get('/:mailboxId/messages/:messageId', asyncRoute(async (req, res) => {
   const mailbox = await mailboxForRequest(req);

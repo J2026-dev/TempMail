@@ -5,6 +5,7 @@ set -eu
 : "${SMTP_HOSTNAME:?SMTP_HOSTNAME is required}"
 : "${ACME_EMAIL:?ACME_EMAIL is required}"
 MAX_UPLOAD_MB="${MAX_UPLOAD_MB:-30}"
+MAX_RESTORE_MB="${MAX_RESTORE_MB:-2048}"
 
 valid_domain() {
   printf '%s' "$1" | grep -Eq '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$'
@@ -22,7 +23,13 @@ if [ "$MAX_UPLOAD_MB" -lt 1 ] || [ "$MAX_UPLOAD_MB" -gt 1024 ]; then
   echo "[tempmail-caddy] MAX_UPLOAD_MB 必须在 1 到 1024 之间" >&2
   exit 1
 fi
-MAX_REQUEST_BODY_MB=$((MAX_UPLOAD_MB + 2))
+MAX_REQUEST_BODY_BYTES=$(((MAX_UPLOAD_MB + 2) * 1024 * 1024))
+printf '%s' "$MAX_RESTORE_MB" | grep -Eq '^[1-9][0-9]{0,4}$' || { echo "[tempmail-caddy] MAX_RESTORE_MB 格式无效" >&2; exit 1; }
+if [ "$MAX_RESTORE_MB" -gt 16384 ]; then
+  echo "[tempmail-caddy] MAX_RESTORE_MB 必须在 1 到 16384 之间" >&2
+  exit 1
+fi
+MAX_RESTORE_BODY_BYTES=$(((MAX_RESTORE_MB + 2) * 1024 * 1024))
 
 if [ "$WEB_DOMAIN" = "$SMTP_HOSTNAME" ]; then
   site_addresses="$WEB_DOMAIN"
@@ -41,16 +48,28 @@ cat > /tmp/Caddyfile <<EOF
 
 $site_addresses {
 	encode zstd gzip
-	request_body {
-		max_size ${MAX_REQUEST_BODY_MB}MB
-	}
 	header {
 		-Server
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
 		Referrer-Policy "strict-origin-when-cross-origin"
 	}
-	reverse_proxy tempmail-app:3000
+	@backup_upload {
+		method POST
+		path /api/admin/backups/restore
+	}
+	handle @backup_upload {
+		request_body {
+			max_size $MAX_RESTORE_BODY_BYTES
+		}
+		reverse_proxy tempmail-app:3000
+	}
+	handle {
+		request_body {
+			max_size $MAX_REQUEST_BODY_BYTES
+		}
+		reverse_proxy tempmail-app:3000
+	}
 }
 EOF
 

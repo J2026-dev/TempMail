@@ -11,9 +11,9 @@
 - 邮件：收件箱、搜索、星标、附件、回复、转发、草稿、发件箱和本地/外部投递。
 - 邮局：自有 SMTP 出站投递、DKIM 签名、STARTTLS、SPF/DMARC 指引、入站 25 端口。
 - Telegram：绑定邮箱、新建临时/永久邮箱、查看收件箱和验证码、发送邮件、AI 邮件摘要、管理员全局转发与去重。
-- 管理后台：域名、DNS 检查、用户、邮箱收发信与发件权限、队列、审计日志、系统设置、OpenAI 兼容 AI 配置和私密站点门禁。
+- 管理后台：域名、DNS 检查、创建用户和邮箱、收发权限、邮件总览与批量 ZIP 下载、队列、审计日志、AI 配置和私密站点门禁。邮箱内可单封下载 `.eml`。
 - 安全性：scrypt 密码哈希、CSRF/Origin 校验、限流、CSP、上传限制、审计日志、邮件 HTML 清洗和 AI/WebDAV 出站地址校验。
-- 备份：本地或 WebDAV、自动计划、AES-256-GCM 加密、SHA-256 清单校验、一键恢复。
+- 备份：本地或 WebDAV、定时备份、网页导出与上传恢复、批量清理、本地保留 1 / 3 / 7 天、可选 AES-256-GCM 加密。
 - 迁移：支持 Cloudflare Temp Email 的 SQLite、SQL 和 JSON 导出，包括 Dashboard 的 D1“Schema + Data”网页导出；先预检再导入。
 - 部署：Docker Compose、PostgreSQL、Caddy 自动 HTTPS、UFW 检测、`tempmail-*` 资源前缀。
 

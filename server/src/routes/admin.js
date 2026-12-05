@@ -8,21 +8,22 @@ import { config } from '../config.js';
 import { asyncRoute, sendData, ApiError } from '../http.js';
 import { requireAdmin } from '../auth.js';
 import { getSetting, getSettings, setSetting, setSettings } from '../settings.js';
-import { normalizeDomain, generateDkim, encryptedDkim, dnsRecords, isUsableCatchAllMailbox } from '../domains.js';
-import { encryptSecret, decryptSecret, hashUserPassword, hashAddressPassword } from '../security.js';
+import { normalizeDomain, normalizeMailboxLocalPart, generateDkim, encryptedDkim, dnsRecords, isUsableCatchAllMailbox } from '../domains.js';
+import { encryptSecret, decryptSecret, hashUserPassword, hashAddressPassword, randomToken } from '../security.js';
 import { audit } from '../audit.js';
-import { assertMailboxCanSend } from '../mailbox-permissions.js';
+import { assertMailboxCanSend, getDefaultMailboxPermissions } from '../mailbox-permissions.js';
 import { listAiModels, testAiConnection, validateAiBaseUrl } from '../ai.js';
 import { TELEGRAM_COMMANDS, normalizeTelegramUserIds } from '../telegram-policy.js';
 import {
   backupStatus, createBackup, listLocalBackups, listRemoteBackups,
   readLocalBackup, restoreBackupPath, restoreLocalBackup, restoreRemoteBackup,
-  testWebdavConnection, isPublicUrl
+  testWebdavConnection, isPublicUrl, deleteBackups, safeBackupName, MAX_RESTORE_BYTES, LOCAL_BACKUP_RETENTION_DAYS
 } from '../backup/service.js';
 import { migrateCloudflareBackup } from '../migration/cloudflare.js';
 import { renderMailHtml, sendInlineImage } from '../mail/html.js';
 import { remoteImagePath } from '../mail/remote-images.js';
 import { extractStoredVerificationCode, recoverMailHtml } from '../mail/parser.js';
+import { MAX_MAIL_EXPORT_COUNT, MAX_MAIL_EXPORT_BYTES, emlFilename, loadEml, mailZip, sendMailDownload, withMailExport } from '../mail/export.js';
 
 const router = express.Router();
 router.use(requireAdmin);
@@ -42,10 +43,26 @@ const upload = multer({
   storage: uploadStorage,
   limits: { fileSize: Math.max(32, Number(process.env.MAX_MIGRATION_MB || 256)) * 1024 * 1024, files: 1 }
 });
+const backupName = z.string().max(80).refine((name) => {
+  try { return safeBackupName(name) === name; } catch { return false; }
+}, '备份文件名无效');
 const backupUpload = multer({
   storage: uploadStorage,
-  limits: { fileSize: Math.max(32, Number(process.env.MAX_RESTORE_MB || 2048)) * 1024 * 1024, files: 1 }
+  limits: { fileSize: MAX_RESTORE_BYTES, files: 1, fields: 1, fieldSize: 2048, parts: 3 }
 });
+
+let backupUploadInProgress = false;
+function receiveBackup(req, res, next) {
+  if (Number(req.get('content-length')) > MAX_RESTORE_BYTES + 2 * 1024 * 1024) {
+    return next(new ApiError(413, '上传文件超过备份恢复大小限制', 'file_too_large'));
+  }
+  if (backupUploadInProgress) return next(new ApiError(429, '已有备份上传或恢复任务正在进行', 'backup_busy'));
+  backupUploadInProgress = true;
+  backupUpload.single('backup')(req, res, (error) => {
+    if (error || !req.file?.path) backupUploadInProgress = false;
+    next(error);
+  });
+}
 
 async function removeUploadedFile(file) {
   if (file?.path) await fs.rm(file.path, { force: true }).catch(() => {});
@@ -149,6 +166,33 @@ router.get('/messages', asyncRoute(async (req, res) => {
   sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page, limit: input.limit });
 }));
 
+router.get('/messages/:id/download', asyncRoute(async (req, res) => {
+  const id = z.uuid().parse(req.params.id);
+  await withMailExport(async () => {
+    const eml = await loadEml(id);
+    await audit(req, 'admin.message.download', { targetType: 'message', targetId: id });
+    await sendMailDownload(res, emlFilename(id), [eml], eml.length);
+  });
+}));
+
+router.post('/messages/download', asyncRoute(async (req, res) => {
+  const { ids } = z.object({ ids: z.array(z.uuid()).min(1).max(MAX_MAIL_EXPORT_COUNT) }).parse(req.body);
+  await withMailExport(async () => {
+    let limit = MAX_MAIL_EXPORT_BYTES;
+    const entries = [];
+    for (const id of new Set(ids)) {
+      const data = await loadEml(id, { limit });
+      limit -= data.length;
+      entries.push({ id, data });
+    }
+    const zip = mailZip(entries);
+    await audit(req, 'admin.message.bulk_download', {
+      targetType: 'message', metadata: { ids: entries.map(({ id }) => id) }
+    });
+    await sendMailDownload(res, 'tempmail-messages.zip', zip.chunks, zip.length, 'application/zip');
+  });
+}));
+
 router.post('/messages/bulk', asyncRoute(async (req, res) => {
   const input = z.object({
     ids: z.array(z.string().uuid()).min(1).max(500),
@@ -194,6 +238,17 @@ router.get('/users', asyncRoute(async (req, res) => {
     params
   );
   sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page });
+}));
+
+router.post('/users', asyncRoute(async (req, res) => {
+  const input = z.object({ email: z.string().trim().max(254).email(), displayName: z.string().trim().max(80).default(''),
+    password: z.string().min(10).max(256) }).strict().parse(req.body);
+  const { rows: [user] } = await query(`INSERT INTO users(email,password_hash,display_name) VALUES($1,$2,$3)
+    ON CONFLICT (lower(email)) DO NOTHING RETURNING id,email,display_name,role,status,created_at`,
+  [input.email.toLowerCase(), await hashUserPassword(input.password), input.displayName]);
+  if (!user) throw new ApiError(409, '该登录邮箱已用于其他账户', 'user_exists');
+  await audit(req, 'admin.user.create', { targetType: 'user', targetId: user.id });
+  sendData(res, user, 201);
 }));
 
 router.patch('/users/:id', asyncRoute(async (req, res) => {
@@ -327,6 +382,48 @@ router.get('/mailboxes', asyncRoute(async (req, res) => {
     params
   );
   sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page });
+}));
+
+router.post('/mailboxes', asyncRoute(async (req, res) => {
+  const input = z.object({
+    prefix: z.string().trim().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/i, '邮箱前缀只能使用英文字母、数字、点、下划线或短横线，且须以字母或数字开头'),
+    domain: z.string().trim().max(253), ownerEmail: z.string().trim().max(254).email().optional(),
+    label: z.string().trim().max(80).default(''), password: z.string().min(4).max(128).optional(),
+    permanent: z.boolean().default(false), ttlHours: z.number().int().min(1).max(720).optional()
+  }).strict().parse(req.body);
+  let domain;
+  try { domain = normalizeDomain(input.domain); }
+  catch { throw new ApiError(400, '域名格式无效', 'invalid_domain'); }
+  const prefix = normalizeMailboxLocalPart(input.prefix);
+  const password = input.password || randomToken(15);
+  const passwordHash = await hashAddressPassword(password);
+  const permissions = await getDefaultMailboxPermissions();
+  const hours = input.permanent ? 0 : input.ttlHours ?? Number(await getSetting('temp_mailbox_ttl_hours', 24));
+  const expiresAt = input.permanent ? null : new Date(Date.now() + hours * 3600000);
+  const mailbox = await transaction(async (client) => {
+    const { rows: [domainRow] } = await client.query("SELECT id FROM domains WHERE name=$1 AND status='active' FOR SHARE", [domain]);
+    if (!domainRow) throw new ApiError(400, '请选择已启用的邮箱域名', 'domain_unavailable');
+    let owner = null;
+    if (input.ownerEmail) {
+      ({ rows: [owner] } = await client.query("SELECT id FROM users WHERE lower(email)=$1 AND status='active' FOR SHARE", [input.ownerEmail.toLowerCase()]));
+      if (!owner) throw new ApiError(400, '没有找到启用的邮箱所有者账户', 'owner_unavailable');
+    }
+    const { rows: [mailbox] } = await client.query(`INSERT INTO mailboxes(address,local_part,domain_id,owner_user_id,password_hash,label,expires_at,can_send,can_receive)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (lower(address)) WHERE deleted_at IS NULL DO NOTHING
+      RETURNING id,address,label,owner_user_id,expires_at,can_send,can_receive,created_at`,
+    [`${prefix}@${domain}`, prefix, domainRow.id, owner?.id || null, passwordHash, input.label, expiresAt, permissions.canSend, permissions.canReceive]);
+    if (!mailbox) throw new ApiError(409, '邮箱地址已存在', 'mailbox_exists');
+    return mailbox;
+  }).catch((error) => {
+    if (error.code === '23505' && error.constraint === 'address_claims_pkey') {
+      throw new ApiError(409, '邮箱地址已被另一个邮箱的别名占用', 'mailbox_exists');
+    }
+    throw error;
+  });
+  await audit(req, 'admin.mailbox.create', { targetType: 'mailbox', targetId: mailbox.id,
+    metadata: { address: mailbox.address, permanent: input.permanent, ownerUserId: mailbox.owner_user_id } });
+  res.set('Cache-Control', 'no-store');
+  sendData(res, { ...mailbox, ...(input.password ? {} : { password }) }, 201);
 }));
 
 router.get('/mailboxes/deleted', asyncRoute(async (req, res) => {
@@ -676,7 +773,7 @@ const settingKeys = [
   'default_mailbox_can_send', 'default_mailbox_can_receive', 'mail_auto_load_remote_images',
   'telegram_enabled', 'telegram_global_chat_id', 'telegram_privileged_user_ids', 'telegram_auto_summarize_long_mail', 'telegram_forward_remote_images',
   'telegram_default_mailbox_mode', 'telegram_default_ttl_hours', 'backup_enabled', 'backup_encryption_enabled',
-  'webdav_allow_http', 'backup_schedule', 'backup_location', 'backup_retention_days', 'web_domain', 'public_ip',
+  'webdav_allow_http', 'backup_schedule', 'backup_location', 'backup_retention_days', 'backup_local_retention_days', 'web_domain', 'public_ip',
   'private_site_enabled', 'ai_enabled', 'ai_base_url', 'ai_model', 'ai_system_prompt'
 ];
 
@@ -732,6 +829,7 @@ router.patch('/settings', asyncRoute(async (req, res) => {
     backup_schedule: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
     backup_location: z.enum(['local', 'webdav']).optional(),
     backup_retention_days: z.coerce.number().int().min(1).max(365).optional(),
+    backup_local_retention_days: z.literal(LOCAL_BACKUP_RETENTION_DAYS).optional(),
     private_site_enabled: z.boolean().optional(),
     private_site_password: z.string().max(256).optional(),
     ai_enabled: z.boolean().optional(),
@@ -926,17 +1024,29 @@ router.post('/backups', asyncRoute(async (req, res) => {
 }));
 
 router.get('/backups/local/:filename', asyncRoute(async (req, res) => {
-  const full = readLocalBackup(req.params.filename);
+  const full = readLocalBackup(backupName.parse(req.params.filename));
+  const stat = await fs.lstat(full).catch((error) => { if (error.code !== 'ENOENT') throw error; });
+  if (!stat?.isFile()) throw new ApiError(404, '备份文件不存在', 'not_found');
   await audit(req, 'admin.backup.download', { targetType: 'backup', metadata: { filename: req.params.filename } });
-  res.download(full, req.params.filename);
+  res.download(full, req.params.filename, { headers: { 'Cache-Control': 'private, no-store' } });
+}));
+
+async function deleteSelectedBackups(req, destination, filenames) {
+  const result = await deleteBackups(destination, filenames);
+  if (!result) throw new ApiError(409, '备份、清理或恢复任务正在运行，请稍后重试', 'backup_busy');
+  await audit(req, 'admin.backup.delete', { targetType: 'backup', metadata: { destination, ...result } });
+  return result;
+}
+
+router.post('/backups/bulk-delete', asyncRoute(async (req, res) => {
+  const { destination, filenames } = z.object({ destination: z.enum(['local', 'webdav']),
+    filenames: z.array(backupName).min(1).max(100) }).strict().parse(req.body);
+  sendData(res, await deleteSelectedBackups(req, destination, filenames));
 }));
 
 router.delete('/backups/local/:filename', asyncRoute(async (req, res) => {
-  const fs = await import('node:fs/promises');
-  const full = readLocalBackup(req.params.filename);
-  await fs.rm(full, { force: true });
-  await fs.rm(`${full}.json`, { force: true });
-  await audit(req, 'admin.backup.delete', { targetType: 'backup', metadata: { filename: req.params.filename } });
+  const result = await deleteSelectedBackups(req, 'local', [backupName.parse(req.params.filename)]);
+  if (result.failed.length) throw new ApiError(500, '备份删除失败', 'backup_delete_failed');
   sendData(res, { deleted: true });
 }));
 
@@ -965,10 +1075,10 @@ router.post('/backups/webdav/:filename/restore', asyncRoute(async (req, res) => 
     message: '恢复完成。当前会话可能已失效，请重新登录，并建议重启 tempmail-app。'
   });
 }));
-router.post('/backups/restore', backupUpload.single('backup'), asyncRoute(async (req, res) => {
+router.post('/backups/restore', receiveBackup, asyncRoute(async (req, res) => {
   if (!req.file?.path) throw new ApiError(400, '请选择备份文件', 'backup_required');
   try {
-    const password = String(req.body?.password || '');
+    const { password } = z.object({ password: z.string().max(500).default('') }).strict().parse(req.body || {});
     const result = await restoreBackupPath(req.file.path, { password, createdBy: req.session.userId });
     await audit(req, 'admin.backup.restore.upload', {
       targetType: 'database', metadata: { size: req.file.size, safetyBackup: result.safetyBackup }
@@ -979,6 +1089,7 @@ router.post('/backups/restore', backupUpload.single('backup'), asyncRoute(async 
     });
   } finally {
     await removeUploadedFile(req.file);
+    backupUploadInProgress = false;
   }
 }));
 

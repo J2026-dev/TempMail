@@ -16,16 +16,20 @@ import { query } from '../db.js';
 import { getSetting, setSetting } from '../settings.js';
 import { decryptSecret, backupManifestSignature, verifyBackupManifestSignature } from '../security.js';
 import { assertPublicIp } from '../net-utils.js';
+import { ApiError } from '../http.js';
 
 const MAGIC = 'TMBACKUP-ENC1\n';
 const ENVELOPE_MAGIC = 'TMBACKUP-V2\n';
 const MANIFEST_FORMAT = 'tempmail-backup-v2';
 const PAYLOAD_MANIFEST_FORMAT = 'tempmail-backup-payload-v2';
 const MAX_MANIFEST_BYTES = 64 * 1024;
-const MAX_RESTORE_BYTES = Math.max(1, Number(process.env.MAX_RESTORE_MB || 2048)) * 1024 * 1024;
+export const MAX_RESTORE_BYTES = Math.max(1, Math.min(16384, Number.parseInt(process.env.MAX_RESTORE_MB, 10) || 2048)) * 1024 * 1024;
+const BACKUP_NAME = /^tempmail-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z(?:-[a-f0-9]{16})?\.tmbackup$/;
 let schedulerTimer;
 let backupRunning = false;
 let restoreRunning = false;
+let cleanupRunning = false;
+let remoteRestoreRunning = false;
 
 function databaseEnv() {
   const url = new URL(config.databaseUrl);
@@ -53,7 +57,7 @@ export function safeBackupName(filename) {
   const raw = String(filename || '');
   const name = path.basename(raw);
   if (raw !== name) throw new Error('备份文件名无效');
-  if (!/^tempmail-\d{8}T\d{6}Z\.tmbackup$/.test(name)) throw new Error('备份文件名无效');
+  if (!BACKUP_NAME.test(name)) throw new Error('备份文件名无效');
   return name;
 }
 
@@ -780,6 +784,7 @@ export function parseRemoteBackupXml(text) {
   const responses = String(text || '').matchAll(/<(?:[a-z0-9_-]+:)?response\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?response>/gi);
   for (const response of responses) {
     const block = response[1] || response[0];
+    if (/<(?:[a-z0-9_-]+:)?collection\b/i.test(block)) continue;
     const hrefMatch = block.match(/<(?:[a-z0-9_-]+:)?href\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?href>/i);
     if (!hrefMatch) continue;
     let filename = '';
@@ -789,7 +794,7 @@ export function parseRemoteBackupXml(text) {
     } catch {
       continue;
     }
-    if (!/^tempmail-\d{8}T\d{6}Z\.tmbackup$/.test(filename)) continue;
+    if (!BACKUP_NAME.test(filename)) continue;
 
     const lengthMatch = block.match(/<(?:[a-z0-9_-]+:)?getcontentlength\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?getcontentlength>/i);
     const modifiedMatch = block.match(/<(?:[a-z0-9_-]+:)?getlastmodified\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?getlastmodified>/i);
@@ -811,37 +816,53 @@ export function parseRemoteBackupXml(text) {
   return [...entries.values()].sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
 }
 
-export async function listRemoteBackups() {
-  try {
-    const cfg = await webdavConfig();
-    const { response } = await webdavRequest(cfg, 'PROPFIND', '', null, {
-      depth: '1', 'content-type': 'application/xml'
-    });
-    const status = response.statusCode;
-    if (!isSuccessStatus(status) && status !== 207) {
-      await discardResponse(response);
-      throw new Error(`HTTP ${status}`);
-    }
-    const text = (await readResponseBuffer(response, 2 * 1024 * 1024)).toString('utf8');
-    return parseRemoteBackupXml(text);
-  } catch {
-    return [];
+async function readRemoteBackups(cfg) {
+  const { response } = await webdavRequest(cfg, 'PROPFIND', '', null, {
+    depth: '1', 'content-type': 'application/xml'
+  });
+  const status = response.statusCode;
+  if (!isSuccessStatus(status) && status !== 207) {
+    await discardResponse(response);
+    throw new Error(`HTTP ${status}`);
   }
+  return parseRemoteBackupXml((await readResponseBuffer(response, 2 * 1024 * 1024)).toString('utf8'));
+}
+
+export async function listRemoteBackups() {
+  try { return await readRemoteBackups(await webdavConfig()); }
+  catch { return []; }
 }
 
 function backupFilenameTime(filename) {
-  const match = /^tempmail-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z\.tmbackup$/.exec(filename);
+  const match = BACKUP_NAME.exec(filename);
   if (!match) return null;
   const [, year, month, day, hour, minute, second] = match.map(Number);
   return Date.UTC(year, month - 1, day, hour, minute, second);
 }
 
-async function deleteWebdavFile(filename) {
-  const cfg = await webdavConfig();
+async function deleteWebdavFile(cfg, filename) {
+  // WebDAV DELETE on a collection is recursive, even when the name looks like a backup.
+  const { response: probe } = await webdavRequest(cfg, 'PROPFIND', filename, null, { depth: '0' });
+  if (probe.statusCode === 404) { await discardResponse(probe); return; }
+  if (probe.statusCode !== 207) {
+    const status = probe.statusCode;
+    await discardResponse(probe);
+    throw new Error(`WebDAV 无法确认备份文件类型: HTTP ${status}`);
+  }
+  const properties = (await readResponseBuffer(probe, 64 * 1024)).toString('utf8');
+  if (!webdavResponseIsFile(properties)) throw new Error('WebDAV 目标不是可确认的普通备份文件');
   const { response } = await webdavRequest(cfg, 'DELETE', filename);
   const status = response.statusCode;
   await discardResponse(response);
   if (!isSuccessStatus(status) && status !== 404) throw new Error(`WebDAV 删除失败: HTTP ${status}`);
+}
+
+export function webdavResponseIsFile(xml) {
+  const responses = [...xml.matchAll(/<(?:[a-z0-9_-]+:)?response\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?response>/gi)];
+  if (responses.length !== 1 || /<(?:[a-z0-9_-]+:)?collection\b/i.test(responses[0][1])) return false;
+  return [...responses[0][1].matchAll(/<(?:[a-z0-9_-]+:)?propstat\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?propstat>/gi)]
+    .some(([, propstat]) => /<(?:[a-z0-9_-]+:)?status\b[^>]*>\s*HTTP\/\S+\s+2\d\d\b/i.test(propstat)
+      && /<(?:[a-z0-9_-]+:)?resourcetype\s*(?:\/>|>\s*<\/(?:[a-z0-9_-]+:)?resourcetype\s*>)/i.test(propstat));
 }
 
 function encryptionKey(password, salt) { return crypto.scryptSync(String(password), salt, 32); }
@@ -1092,13 +1113,14 @@ async function readLocalManifest(filename) {
 
 function timestampName() {
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
-  return `tempmail-${stamp}.tmbackup`;
+  return `tempmail-${stamp}-${crypto.randomBytes(8).toString('hex')}.tmbackup`;
 }
 
-export async function createBackup({ createdBy = null, destination = 'local', encryptionPassword = '' } = {}) {
-  if (backupRunning) throw new Error('已有备份任务正在运行');
+export async function createBackup({ createdBy = null, destination = 'local', encryptionPassword = '', safetySnapshot = false } = {}) {
+  if (backupRunning || cleanupRunning || (!safetySnapshot && (restoreRunning || remoteRestoreRunning))) {
+    throw new ApiError(409, '已有备份、恢复或清理任务正在运行，请稍后重试', 'backup_busy');
+  }
   backupRunning = true;
-  await ensureBackupDir();
   const filename = timestampName();
   const finalPath = path.join(config.backupDir, filename);
   const tempArchive = path.join(config.backupDir, `.${filename}.${crypto.randomUUID()}.dump`);
@@ -1107,6 +1129,7 @@ export async function createBackup({ createdBy = null, destination = 'local', en
   let jobId = null;
   let remoteUploadStarted = false;
   try {
+    await ensureBackupDir();
     const job = await query(
       "INSERT INTO backup_jobs(status,destination,created_by) VALUES('running',$1,$2) RETURNING id",
       [destination, createdBy]
@@ -1116,10 +1139,9 @@ export async function createBackup({ createdBy = null, destination = 'local', en
     const envelope = await writeBackupEnvelope(tempArchive, tempEnvelope, {
       filename, encryptionPassword
     });
-    await fsPromises.rename(tempEnvelope, finalPath);
-    await fsPromises.chmod(finalPath, 0o600);
-    const sum = await checksum(finalPath);
-    const stat = await fsPromises.stat(finalPath);
+    await fsPromises.chmod(tempEnvelope, 0o600);
+    const sum = await checksum(tempEnvelope);
+    const stat = await fsPromises.stat(tempEnvelope);
     const manifest = signBackupMetadata({
       format: MANIFEST_FORMAT,
       filename,
@@ -1131,6 +1153,7 @@ export async function createBackup({ createdBy = null, destination = 'local', en
       envelopeSignature: envelope.header.signature
     });
     await fsPromises.writeFile(manifestPath, JSON.stringify(manifest, null, 2), { mode: 0o600 });
+    await fsPromises.rename(tempEnvelope, finalPath);
     if (destination === 'webdav') {
       remoteUploadStarted = true;
       await uploadWebdav(filename, finalPath);
@@ -1141,7 +1164,7 @@ export async function createBackup({ createdBy = null, destination = 'local', en
       [jobId, filename, stat.size, sum]
     );
     await setSetting('backup_last_at', new Date().toISOString());
-    await retireOldBackups();
+    if (!restoreRunning && !remoteRestoreRunning) await retireRemoteBackups();
     return { id: jobId, filename, size: stat.size, checksum: sum, encrypted: Boolean(encryptionPassword), destination };
   } catch (error) {
     if (jobId) await query("UPDATE backup_jobs SET status='failed',error=$2,completed_at=now() WHERE id=$1", [jobId, error.message.slice(0, 2000)]).catch(() => {});
@@ -1170,11 +1193,13 @@ export async function createBackup({ createdBy = null, destination = 'local', en
 
 export async function listLocalBackups() {
   await ensureBackupDir();
-  const names = (await fsPromises.readdir(config.backupDir)).filter((name) => /^tempmail-\d{8}T\d{6}Z\.tmbackup$/.test(name));
+  const names = (await fsPromises.readdir(config.backupDir, { withFileTypes: true }))
+    .filter((entry) => entry.isFile() && BACKUP_NAME.test(entry.name)).map((entry) => entry.name);
   const items = [];
   for (const filename of names) {
     const full = path.join(config.backupDir, filename);
-    const stat = await fsPromises.stat(full);
+    const stat = await fsPromises.lstat(full).catch((error) => { if (error.code !== 'ENOENT') throw error; });
+    if (!stat?.isFile()) continue;
     let manifest = null;
     try { manifest = JSON.parse(await fsPromises.readFile(`${full}.json`, 'utf8')); } catch {}
     items.push({ filename, size: stat.size, modifiedAt: stat.mtime.toISOString(), encrypted: manifest?.encrypted ?? null, checksum: manifest?.sha256 || null });
@@ -1182,31 +1207,69 @@ export async function listLocalBackups() {
   return items.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
 }
 
-export async function retireOldBackups() {
-  const days = Math.max(1, Number(await getSetting('backup_retention_days', 14)));
-  const cutoff = Date.now() - days * 86400000;
-  for (const item of await listLocalBackups()) {
-    if (new Date(item.modifiedAt).getTime() < cutoff) {
-      await fsPromises.rm(path.join(config.backupDir, item.filename), { force: true });
-      await fsPromises.rm(path.join(config.backupDir, `${item.filename}.json`), { force: true });
-    }
-  }
-  if (await getSetting('backup_location', 'local') !== 'webdav') return;
+async function removeLocalBackup(filename) {
+  const full = readLocalBackup(filename);
+  await fsPromises.rm(full, { force: true });
+  await fsPromises.rm(`${full}.json`, { force: true });
+}
+
+async function removeRemoteBackup(cfg, filename) {
+  const name = safeBackupName(filename);
+  await deleteWebdavFile(cfg, name);
+  await deleteWebdavFile(cfg, `${name}.json`);
+}
+
+function backupMaintenanceBusy() {
+  return backupRunning || restoreRunning || remoteRestoreRunning || cleanupRunning;
+}
+
+export async function deleteBackups(destination, filenames) {
+  if (!['local', 'webdav'].includes(destination)) throw new ApiError(400, '备份位置无效', 'invalid_backup_destination');
+  const names = [...new Set(filenames.map(safeBackupName))];
+  if (backupMaintenanceBusy()) return null;
+  cleanupRunning = true;
   try {
-    for (const item of await listRemoteBackups()) {
-      const filename = typeof item === 'string' ? item : item?.filename;
-      if (!filename) continue;
+    const cfg = destination === 'webdav' ? await webdavConfig() : null;
+    const deleted = [];
+    const failed = [];
+    for (const filename of names) {
+      try {
+        if (cfg) await removeRemoteBackup(cfg, filename);
+        else await removeLocalBackup(filename);
+        deleted.push(filename);
+      } catch (error) {
+        failed.push(filename);
+        console.error(`[backup] 删除失败 ${filename}: ${error.code || error.message}`);
+      }
+    }
+    return { deleted, failed };
+  } finally { cleanupRunning = false; }
+}
+
+export const LOCAL_BACKUP_RETENTION_DAYS = [0, 1, 3, 7];
+
+export function localBackupsPastRetention(items, days, now = Date.now()) {
+  if (!days || !LOCAL_BACKUP_RETENTION_DAYS.includes(days)) return [];
+  return items.filter((item) => Date.parse(item.modifiedAt) <= now - days * 86400000).map(({ filename }) => filename);
+}
+
+export async function retireLocalBackups() {
+  const days = await getSetting('backup_local_retention_days', 0);
+  if (!days || backupMaintenanceBusy()) return;
+  const expired = localBackupsPastRetention(await listLocalBackups(), days);
+  if (expired.length) await deleteBackups('local', expired);
+}
+
+async function retireRemoteBackups() {
+  try {
+    if (await getSetting('backup_location', 'local') !== 'webdav') return;
+    const days = Math.max(1, Number(await getSetting('backup_retention_days', 14)));
+    const cutoff = Date.now() - days * 86400000;
+    const cfg = await webdavConfig();
+    for (const { filename } of await readRemoteBackups(cfg)) {
       const timestamp = backupFilenameTime(filename);
       if (timestamp == null || timestamp >= cutoff) continue;
-      const results = await Promise.allSettled([
-        deleteWebdavFile(filename),
-        deleteWebdavFile(`${filename}.json`)
-      ]);
-      for (const result of results) {
-        if (result.status === 'rejected') {
-          console.error(`[backup] WebDAV 旧备份清理失败 ${filename}: ${result.reason?.message || result.reason}`);
-        }
-      }
+      await removeRemoteBackup(cfg, filename).catch((error) => console.error(`[backup] WebDAV 旧备份清理失败 ${filename}: ${error.message}`));
     }
   } catch (error) {
     console.error(`[backup] WebDAV 旧备份扫描失败: ${error.message}`);
@@ -1263,6 +1326,7 @@ async function createSafetyBackup(createdBy) {
   return createBackup({
     createdBy,
     destination: 'local',
+    safetySnapshot: true,
     encryptionPassword: await backupEncryptionPassword()
   });
 }
@@ -1309,31 +1373,38 @@ async function restoreLegacyFile(source, {
 }
 
 async function restoreBackupFile(source, {
-  password = '', createdBy = null, cleanupSource = false, manifest = null, expectedFilename = null
+  password = '', createdBy = null, cleanupSource = false, manifest = null, expectedFilename = null, remote = false
 } = {}) {
-  if (restoreRunning) throw new Error('已有恢复任务正在运行');
+  if (restoreRunning || backupRunning || cleanupRunning || (remoteRestoreRunning && !remote)) {
+    throw new ApiError(409, '已有备份、恢复或清理任务正在运行，请稍后重试', 'backup_busy');
+  }
   restoreRunning = true;
-  await ensureBackupDir();
   const sqlFile = path.join(config.backupDir, `.restore-${crypto.randomUUID()}.sql`);
   const restoreFile = `${sqlFile}.sanitized`;
   const dumpFile = path.join(config.backupDir, `.restore-${crypto.randomUUID()}.dump`);
   const restoreListFile = path.join(config.backupDir, `.restore-${crypto.randomUUID()}.list`);
   try {
+    await ensureBackupDir();
     const stat = await fsPromises.stat(source);
-    if (!stat.isFile() || stat.size <= 0) throw new Error('备份文件为空');
-    if (stat.size > MAX_RESTORE_BYTES) throw new Error('备份文件过大');
+    if (!stat.isFile() || stat.size <= 0) throw new ApiError(400, '备份文件为空', 'invalid_backup');
+    if (stat.size > MAX_RESTORE_BYTES) throw new ApiError(413, '备份文件过大', 'file_too_large');
     if (manifest) await verifyFileAgainstManifest(source, manifest, expectedFilename || path.basename(source));
     const prefix = Buffer.alloc(ENVELOPE_MAGIC.length);
     const handle = await fsPromises.open(source, 'r');
     try { await handle.read(prefix, 0, prefix.length, 0); } finally { await handle.close(); }
     if (prefix.toString() !== ENVELOPE_MAGIC) {
-      if (!manifest) throw new Error('上传恢复仅接受已签名的 Temp Mail V2 备份');
+      if (!manifest) throw new ApiError(400, '上传恢复仅接受已签名的 Temp Mail V2 备份', 'invalid_backup');
       return await restoreLegacyFile(source, { password, createdBy, manifest, expectedFilename });
     }
-    const envelope = await readBackupEnvelopeHeader(source, {
-      filename: expectedFilename || null, fileSize: stat.size
-    });
-    await extractBackupEnvelopePayload(source, dumpFile, envelope, password);
+    try {
+      const envelope = await readBackupEnvelopeHeader(source, {
+        filename: expectedFilename || null, fileSize: stat.size
+      });
+      await extractBackupEnvelopePayload(source, dumpFile, envelope, password);
+    } catch (error) {
+      if (error.code && error.code !== 'ERR_OSSL_EVP_BAD_DECRYPT') throw error;
+      throw new ApiError(400, '备份校验失败：请确认文件完整、签名密钥一致且密码正确', 'invalid_backup');
+    }
     await validateCustomDumpFile(dumpFile);
     await writeCustomDumpRestoreList(dumpFile, restoreListFile);
     await assertSafeRestoreRole();
@@ -1366,9 +1437,11 @@ export async function restoreLocalBackup(filename, password = '', createdBy = nu
 
 export async function restoreRemoteBackup(filename, password = '', createdBy = null) {
   const safe = safeBackupName(filename);
-  await ensureBackupDir();
+  if (backupMaintenanceBusy()) throw new ApiError(409, '已有备份、恢复或清理任务正在运行，请稍后重试', 'backup_busy');
+  remoteRestoreRunning = true;
   const target = path.join(config.backupDir, `.restore-webdav-${crypto.randomUUID()}.tmbackup`);
   try {
+    await ensureBackupDir();
     const cfg = await webdavConfig();
     const manifestRequest = await webdavRequest(cfg, 'GET', `${safe}.json`);
     if (manifestRequest.response.statusCode !== 200) {
@@ -1400,10 +1473,11 @@ export async function restoreRemoteBackup(filename, password = '', createdBy = n
     });
     await pipeline(response, limiter, fs.createWriteStream(target, { mode: 0o600 }));
     return await restoreBackupFile(target, {
-      password, createdBy, cleanupSource: true, manifest, expectedFilename: safe
+      password, createdBy, cleanupSource: true, manifest, expectedFilename: safe, remote: true
     });
   } finally {
     await fsPromises.rm(target, { force: true }).catch(() => {});
+    remoteRestoreRunning = false;
   }
 }
 export function readLocalBackup(filename) {
@@ -1441,9 +1515,17 @@ export async function reconcileInterruptedBackups() {
 export async function startBackupScheduler() {
   if (schedulerTimer) return;
   await reconcileInterruptedBackups().catch((error) => console.error('[backup] reconcile', error.message));
-  schedulerTimer = setInterval(() => scheduledBackupIfDue().catch((error) => console.error('[backup] scheduler', error.message)), 60000);
+  let nextLocalCleanup = 0;
+  const tick = async () => {
+    await scheduledBackupIfDue().catch((error) => console.error('[backup] scheduler', error.message));
+    if (Date.now() >= nextLocalCleanup && !backupMaintenanceBusy()) {
+      nextLocalCleanup = Date.now() + 15 * 60_000;
+      await retireLocalBackups().catch((error) => console.error('[backup] local retention', error.message));
+    }
+  };
+  schedulerTimer = setInterval(tick, 60000);
   schedulerTimer.unref?.();
-  setTimeout(() => scheduledBackupIfDue().catch((error) => console.error('[backup] scheduler', error.message)), 5000).unref?.();
+  setTimeout(tick, 5000).unref?.();
 }
 
 export function stopBackupScheduler() {

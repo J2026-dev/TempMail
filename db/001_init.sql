@@ -369,6 +369,7 @@ INSERT INTO settings (key, value) VALUES
   ('backup_schedule', '"03:00"'::jsonb),
   ('backup_location', '"local"'::jsonb),
   ('backup_retention_days', '14'::jsonb),
+  ('backup_local_retention_days', '0'::jsonb),
   ('backup_last_at', 'null'::jsonb)
 ON CONFLICT (key) DO NOTHING;
 

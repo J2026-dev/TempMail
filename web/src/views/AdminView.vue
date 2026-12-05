@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import {
   Activity, ArrowLeftRight, AtSign, Bot, CheckCircle2, ChevronLeft, ChevronRight,
   CircleAlert, Cloud, Copy, DatabaseBackup, Download, ExternalLink, Eye, Globe2, Inbox,
-  KeyRound, LoaderCircle, LockKeyhole, Mail, MailOpen, Play, Power, RefreshCw, RotateCcw, Save,
+  KeyRound, LoaderCircle, LockKeyhole, Mail, MailOpen, Play, Plus, Power, RefreshCw, RotateCcw, Save,
   ScrollText, Send, ShieldCheck, SlidersHorizontal, Sparkles, Trash2, Upload, UserRound,
   Users, X
 } from 'lucide-vue-next';
@@ -12,7 +12,7 @@ import BaseModal from '../components/BaseModal.vue';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import EmptyState from '../components/EmptyState.vue';
 import MailHtmlBody from '../components/MailHtmlBody.vue';
-import { api } from '../lib/api.js';
+import { api, downloadBlob, saveDownload } from '../lib/api.js';
 import { appState } from '../lib/store.js';
 import { bytes, formatDate, formatRecipients } from '../lib/format.js';
 import { toast, toastError } from '../lib/toast.js';
@@ -61,6 +61,12 @@ let allMailRequest = 0;
 let allMailPolling = false;
 let allMailTimer;
 const backups = ref({ jobs: [], local: [], remote: [], lastAt: null, enabled: false, schedule: '03:00', location: 'local' });
+const selectedBackups = reactive({ local: [], remote: [] });
+const createKind = ref('');
+const createdMailbox = ref(null);
+const createDomains = ref([]);
+const createDraft = reactive({ email: '', displayName: '', prefix: '', domain: '', label: '', ownerEmail: '', password: '', permanent: false, ttlHours: 24 });
+const createBusy = computed(() => busy.value === 'create-admin-record');
 const migrationJobs = ref([]);
 const migrationFile = ref(null);
 const migrationReport = ref(null);
@@ -108,7 +114,7 @@ const telegram = reactive({
   autoSummarizeLongMail: false, forwardRemoteImages: false, token: '', botUsername: '', tokenConfigured: false
 });
 const backupForm = reactive({
-  enabled: false, encryptionEnabled: false, location: 'local', schedule: '03:00', retentionDays: 14,
+  enabled: false, encryptionEnabled: false, location: 'local', schedule: '03:00', retentionDays: 14, localRetentionDays: 0,
   webdavUrl: '', webdavUsername: '', webdavPassword: '', webdavAllowHttp: false,
   backupPassword: '', webdavPasswordConfigured: false, backupPasswordConfigured: false
 });
@@ -201,6 +207,7 @@ function hydrateSettings(data) {
     location: values.backup_location || 'local',
     schedule: values.backup_schedule || '03:00',
     retentionDays: Number(values.backup_retention_days || 14),
+    localRetentionDays: values.backup_local_retention_days ?? 0,
     webdavUrl: data?.secrets?.webdavUrl || '',
     webdavUsername: data?.secrets?.webdavUsername || '',
     webdavPassword: '', webdavAllowHttp: Boolean(values.webdav_allow_http),
@@ -361,7 +368,67 @@ function folderLabel(value) {
   return ({ inbox: '收件箱', spam: '垃圾邮件', trash: '回收站' })[value] || value || '—';
 }
 async function loadSettings() { hydrateSettings(await api('/api/admin/settings')); }
-async function loadBackups() { backups.value = await api('/api/admin/backups'); }
+async function loadBackups() {
+  backups.value = await api('/api/admin/backups');
+  for (const kind of ['local', 'remote']) {
+    const names = new Set(backups.value[kind].map((item) => item.filename));
+    selectedBackups[kind] = selectedBackups[kind].filter((name) => names.has(name));
+  }
+}
+
+async function openCreate(kind) {
+  if (busy.value) return;
+  Object.assign(createDraft, { email: '', displayName: '', prefix: '', domain: '', label: '', ownerEmail: '', password: '', permanent: false, ttlHours: 24 });
+  createdMailbox.value = null;
+  if (kind === 'mailbox') {
+    busy.value = 'load-create-mailbox';
+    try {
+      const [names, data] = await Promise.all([api('/api/mailboxes/domains/public'), api('/api/admin/settings')]);
+      createDomains.value = names;
+      createDraft.domain = names[0] || '';
+      createDraft.ttlHours = data.settings?.temp_mailbox_ttl_hours ?? 24;
+    } catch (error) { toastError(error); return; }
+    finally { busy.value = ''; }
+  }
+  createKind.value = kind;
+}
+
+function closeCreate() {
+  createKind.value = '';
+  createDraft.password = '';
+  createdMailbox.value = null;
+}
+
+async function submitCreate() {
+  if (busy.value || createdMailbox.value) return;
+  const mailbox = createKind.value === 'mailbox';
+  const { email, displayName, password, prefix, domain, label, ownerEmail, permanent, ttlHours } = createDraft;
+  busy.value = 'create-admin-record';
+  try {
+    const body = mailbox ? { prefix, domain, label, permanent,
+      ...(ownerEmail ? { ownerEmail } : {}), ...(password ? { password } : {}), ...(!permanent ? { ttlHours } : {})
+    } : { email, displayName, password };
+    const result = await api(mailbox ? '/api/admin/mailboxes' : '/api/admin/users', { method: 'POST', body });
+    createDraft.password = '';
+    if (mailbox && result.password) createdMailbox.value = result;
+    else closeCreate();
+    toast(mailbox ? `已创建邮箱 ${result.address}` : `已创建用户 ${result.email}`);
+    if (mailbox) { mailboxSearch.value = ''; if (mailboxPage.value === 1) await loadMailboxes(); else mailboxPage.value = 1; }
+    else { userSearch.value = ''; if (userPage.value === 1) await loadUsers(); else userPage.value = 1; }
+  } catch (error) { toastError(error); }
+  finally { busy.value = ''; }
+}
+
+const downloadingAllMail = ref(false);
+async function downloadAllMail(id = '') {
+  if (downloadingAllMail.value) return;
+  downloadingAllMail.value = true;
+  try {
+    if (id) await downloadBlob(`/api/admin/messages/${id}/download`, `mail-${id}.eml`);
+    else await downloadBlob('/api/admin/messages/download', 'tempmail-messages.zip', { method: 'POST', body: { ids: [...selectedAllMailIds.value] } });
+  } catch (error) { toastError(error); }
+  finally { downloadingAllMail.value = false; }
+}
 async function loadMigration() { migrationJobs.value = await api('/api/admin/migration/jobs'); }
 async function loadCurrent() {
   loading.value = true;
@@ -682,6 +749,7 @@ async function saveBackupSettings() {
       backup_enabled: backupForm.enabled, backup_encryption_enabled: backupForm.encryptionEnabled,
       backup_location: backupForm.location, backup_schedule: backupForm.schedule,
       backup_retention_days: Number(backupForm.retentionDays),
+      backup_local_retention_days: backupForm.localRetentionDays,
       webdav_allow_http: backupForm.webdavAllowHttp,
       webdav_url: backupForm.webdavUrl.trim(), webdav_username: backupForm.webdavUsername
     };
@@ -703,10 +771,12 @@ async function testWebdav() {
   } catch (error) { toastError(error); }
   finally { busy.value = ''; }
 }
-async function runBackup(destination) {
-  busy.value = `backup-${destination}`;
+async function runBackup(destination, download = false) {
+  if (busy.value) return;
+  busy.value = download ? 'backup-export' : `backup-${destination}`;
   try {
     const result = await api('/api/admin/backups', { method: 'POST', body: { destination } });
+    if (download) saveDownload(`/api/admin/backups/local/${encodeURIComponent(result.filename)}`, result.filename);
     toast(`备份完成：${result.filename}`);
     await loadBackups();
   } catch (error) { toastError(error); }
@@ -738,10 +808,22 @@ function confirmRestoreMailbox(mailbox) {
     toast('邮箱已恢复'); await loadMailboxes();
   }, '恢复邮箱');
 }
-function confirmDeleteBackup(filename) {
-  askConfirm('删除本地备份', `确定永久删除 ${filename} 及其清单文件？`, async () => {
-    await api(`/api/admin/backups/local/${encodeURIComponent(filename)}`, { method: 'DELETE' }); toast('备份已删除'); await loadBackups();
-  });
+function toggleBackupSelection(kind, checked) {
+  selectedBackups[kind] = checked ? backups.value[kind].slice(0, 100).map((item) => item.filename) : [];
+}
+function confirmDeleteBackups(kind, files = selectedBackups[kind]) {
+  if (!files.length || busy.value) return;
+  const filenames = [...files];
+  const destination = kind === 'local' ? 'local' : 'webdav';
+  const label = kind === 'local' ? '本地' : 'WebDAV';
+  const target = filenames.length === 1 ? filenames[0] : `${filenames.length} 个已勾选文件`;
+  askConfirm(`清理${label}备份`, `确定永久删除 ${target} 及其配套清单？此操作不可撤销。`, async () => {
+    const result = await api('/api/admin/backups/bulk-delete', { method: 'POST', body: { destination, filenames } });
+    const failed = new Set(result.failed);
+    selectedBackups[kind] = selectedBackups[kind].filter((name) => !filenames.includes(name) || failed.has(name));
+    toast(`已清理 ${result.deleted.length} 个备份${failed.size ? `，${failed.size} 个未能清理，请重试` : ''}。`, failed.size ? 'error' : 'success');
+    await loadBackups();
+  }, '永久删除');
 }
 async function retryQueue(item) {
   try { await api(`/api/admin/queue/${item.id}/retry`, { method: 'POST', body: {} }); toast('任务已重新排队'); await loadQueue(); }
@@ -752,11 +834,16 @@ async function cancelQueue(item) {
   catch (error) { toastError(error); }
 }
 function openRestore(kind, item = null, file = null) {
+  if (busy.value) return;
   restorePassword.value = '';
   restoreTarget.value = { kind, filename: item?.filename || '', file };
 }
+function closeRestore() {
+  restoreTarget.value = null;
+  restorePassword.value = '';
+}
 async function executeRestore() {
-  if (!restoreTarget.value) return;
+  if (!restoreTarget.value || busy.value) return;
   busy.value = 'restore';
   try {
     let result;
@@ -769,7 +856,7 @@ async function executeRestore() {
         : `/api/admin/backups/local/${encodeURIComponent(restoreTarget.value.filename)}/restore`;
       result = await api(path, { method: 'POST', body: { password: restorePassword.value } });
     }
-    restoreTarget.value = null;
+    closeRestore();
     const safety = result.safetyBackup ? `安全快照：${result.safetyBackup}。` : '';
     toast(`${result.message || '恢复完成，请重新登录并重启 tempmail-app'} ${safety}`, 'success', 9000);
   } catch (error) { toastError(error); }
@@ -882,7 +969,8 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
           <div><span class="eyebrow">ACCOUNTS</span><h2>用户与权限</h2><p>共 {{ usersTotal }} 个账户，可搜索邮箱或显示名称。</p></div>
           <form class="search-form" @submit.prevent="userPage = 1; loadUsers()">
             <input v-model.trim="userSearch" class="input" placeholder="搜索用户…" maxlength="200">
-            <button class="btn primary" type="submit">搜索</button>
+            <button class="btn" type="submit">搜索</button>
+            <button class="btn primary" type="button" :disabled="Boolean(busy)" @click="openCreate('user')"><Plus :size="15" />创建用户</button>
           </form>
         </div>
         <div class="card table-card">
@@ -961,7 +1049,8 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
         <div class="card panel-head admin-panel-head">
           <div><span class="eyebrow">MAILBOXES</span><h2>邮箱管理</h2><p>共 {{ mailboxTotal }} 个有效邮箱；回收站内另有 {{ deletedMailboxTotal }} 个，可在 30 天内一键恢复。</p></div>
           <form class="search-form" @submit.prevent="mailboxPage = 1; deletedMailboxPage = 1; loadMailboxes()">
-            <input v-model.trim="mailboxSearch" class="input" placeholder="搜索地址或标签…" maxlength="200"><button class="btn primary" type="submit">搜索</button>
+            <input v-model.trim="mailboxSearch" class="input" placeholder="搜索地址或标签…" maxlength="200"><button class="btn" type="submit">搜索</button>
+            <button class="btn primary" type="button" :disabled="Boolean(busy)" @click="openCreate('mailbox')"><Plus :size="15" />创建邮箱</button>
           </form>
         </div>
         <div class="card table-card">
@@ -982,7 +1071,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
               </tr>
             </tbody>
           </table></div>
-          <EmptyState v-if="!mailboxRows.length && !loading" title="没有匹配的邮箱" text="更换搜索词，或从用户工作台创建新邮箱。" />
+          <EmptyState v-if="!mailboxRows.length && !loading" title="没有匹配的邮箱" text="更换搜索词，或点击「创建邮箱」添加一个新邮箱。" />
           <div class="pager"><button class="btn sm" type="button" :disabled="mailboxPage <= 1" @click="mailboxPage--"><ChevronLeft :size="14" />上一页</button><span>{{ mailboxPage }} / {{ mailboxPages }}</span><button class="btn sm" type="button" :disabled="mailboxPage >= mailboxPages" @click="mailboxPage++">下一页<ChevronRight :size="14" /></button></div>
         </div>
 
@@ -1043,11 +1132,12 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
           </div>
         </div>
         <div class="card table-card">
-          <div class="panel-head"><div><span class="eyebrow">INBOUND MESSAGES</span><h2>邮件列表</h2><p>勾选邮件后可批量移入回收站、恢复或永久删除。</p></div><Inbox :size="19" /></div>
+          <div class="panel-head"><div><span class="eyebrow">INBOUND MESSAGES</span><h2>邮件列表</h2><p>勾选邮件后可打包下载、移入回收站、恢复或永久删除。</p></div><Inbox :size="19" /></div>
           <div v-if="selectedAllMailIds.length" class="bulk-toolbar">
             <strong>已选择 {{ selectedAllMailIds.length }} 封</strong>
             <span>回收站内 {{ selectedAllMailTrashCount }} 封 · 正常邮件 {{ selectedAllMailActiveCount }} 封</span>
             <div class="actions">
+              <button class="btn sm" type="button" :disabled="downloadingAllMail || allMailBusy.startsWith('bulk-')" @click="downloadAllMail()"><LoaderCircle v-if="downloadingAllMail" class="spin" :size="13" /><Download v-else :size="13" />下载所选 ZIP</button>
               <button class="btn sm" type="button" :disabled="!selectedAllMailActiveCount || allMailBusy.startsWith('bulk-')" @click="runAllMailBulk('trash')"><Trash2 :size="13" />移入回收站</button>
               <button class="btn sm" type="button" :disabled="!selectedAllMailTrashCount || allMailBusy.startsWith('bulk-')" @click="runAllMailBulk('restore')"><RotateCcw :size="13" />恢复</button>
               <button class="btn sm ghost-danger" type="button" :disabled="!selectedAllMailTrashCount || allMailBusy.startsWith('bulk-')" @click="runAllMailBulk('delete')"><Trash2 :size="13" />永久删除</button>
@@ -1067,7 +1157,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
                 <td><span v-if="item.verification_code" class="mono verification-code">{{ item.verification_code }}</span><span v-else class="muted">—</span></td>
                 <td><span class="pill" :class="item.folder === 'spam' ? 'amber' : item.folder === 'trash' ? 'red' : 'green'">{{ folderLabel(item.folder) }}</span></td>
                 <td>{{ item.attachment_count || 0 }}</td>
-                <td class="action-cell"><div class="actions"><button class="btn sm" type="button" :disabled="allMailBusy === 'open'" @click="openAllMessage(item)"><LoaderCircle v-if="allMailBusy === 'open'" class="spin" :size="13" /><Eye v-else :size="13" />查看</button></div></td>
+                <td class="action-cell"><div class="actions"><button class="btn sm" type="button" :disabled="allMailBusy === 'open'" @click="openAllMessage(item)"><LoaderCircle v-if="allMailBusy === 'open'" class="spin" :size="13" /><Eye v-else :size="13" />查看</button><button class="icon-button" type="button" title="下载邮件（.eml）" aria-label="下载邮件" :disabled="downloadingAllMail" @click="downloadAllMail(item.id)"><Download :size="15" /></button></div></td>
               </tr>
             </tbody>
           </table></div>
@@ -1245,7 +1335,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
               <label class="toggle-row"><span><strong>启用定时备份</strong><small>按服务器本地时间自动执行。</small></span><input v-model="backupForm.enabled" type="checkbox" class="switch"></label>
               <div class="form-grid">
                 <label class="field"><span>每天执行时间</span><input v-model="backupForm.schedule" class="input" type="time" required></label>
-                <label class="field"><span>保留天数</span><input v-model.number="backupForm.retentionDays" class="input" type="number" min="1" max="365" required></label>
+                <label class="field"><span>本地备份自动清理</span><select v-model="backupForm.localRetentionDays" class="select"><option :value="0">不自动清理</option><option :value="1">保留 1 天</option><option :value="3">保留 3 天</option><option :value="7">保留 7 天</option></select><small>与定时备份独立，也会清理过期的手动备份与恢复前快照。</small></label>
               </div>
               <label class="field"><span>备份目的地</span><select v-model="backupForm.location" class="select"><option value="local">本地磁盘</option><option value="webdav">WebDAV</option></select></label>
               <label class="toggle-row"><span><strong>加密备份</strong><small>使用 AES-256-GCM；恢复时必须输入备份密码。</small></span><input v-model="backupForm.encryptionEnabled" type="checkbox" class="switch"></label>
@@ -1258,27 +1348,42 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
               <label class="field"><span>WebDAV 目录 URL</span><input v-model.trim="backupForm.webdavUrl" class="input mono" type="url" placeholder="https://dav.example.com/tempmail/"><small>仅允许公网地址；默认要求 HTTPS，且不允许重定向。</small></label>
               <div class="form-grid"><label class="field"><span>用户名</span><input v-model.trim="backupForm.webdavUsername" class="input" autocomplete="username"></label><label class="field"><span>密码 <span v-if="backupForm.webdavPasswordConfigured" class="pill green">已配置</span></span><input v-model="backupForm.webdavPassword" class="input" type="password" autocomplete="new-password" placeholder="留空则保持现有密码"></label></div>
               <label class="toggle-row"><span><strong>允许 HTTP</strong><small>仅建议在可信内网或测试环境开启。</small></span><input v-model="backupForm.webdavAllowHttp" type="checkbox" class="switch"></label>
+              <label class="field"><span>WebDAV 保留天数</span><input v-model.number="backupForm.retentionDays" class="input" type="number" min="1" max="365" required><small>定时备份目标设为 WebDAV 时，在成功备份后清理过期远端副本。</small></label>
               <div class="actions"><button class="btn primary" type="submit" :disabled="busy === 'backup-settings'"><LoaderCircle v-if="busy === 'backup-settings'" class="spin" :size="15" /><ShieldCheck v-else :size="15" />保存备份设置</button><button class="btn" type="button" :disabled="busy === 'webdav-test'" @click="testWebdav"><LoaderCircle v-if="busy === 'webdav-test'" class="spin" :size="15" /><Cloud v-else :size="15" />测试 WebDAV</button></div>
             </div>
           </section>
         </form>
 
-        <section class="card">
-          <div class="panel-head"><div><span class="eyebrow">BACKUP Vault</span><h2>手动备份与一键导入</h2><p>上次备份：{{ backups.lastAt ? formatDate(backups.lastAt) : '尚未执行' }}</p></div><div class="actions"><button class="btn primary" type="button" :disabled="Boolean(busy)" @click="runBackup('local')"><LoaderCircle v-if="busy === 'backup-local'" class="spin" :size="15" /><Download v-else :size="15" />立即备份到本地</button><button class="btn" type="button" :disabled="Boolean(busy)" @click="runBackup('webdav')"><LoaderCircle v-if="busy === 'backup-webdav'" class="spin" :size="15" /><Cloud v-else :size="15" />备份到 WebDAV</button><label class="btn upload-btn"><Upload :size="15" />导入备份文件<input type="file" accept=".tmbackup,application/octet-stream" hidden @change="pickBackupFile"></label></div></div>
-          <div class="backup-columns">
-            <div>
-              <div class="section-title-row"><h3>本地备份</h3><span class="muted">{{ backups.local?.length || 0 }} 个文件</span></div>
-              <div v-if="backups.local?.length" class="backup-list">
-                <div v-for="item in backups.local" :key="item.filename" class="backup-item"><span class="backup-file-icon"><DatabaseBackup :size="16" /></span><div><strong>{{ item.filename }}</strong><small>{{ bytes(item.size) }} · {{ formatDate(item.modifiedAt) }}<span v-if="item.encrypted"> · 已加密</span></small></div><div class="actions"><a class="icon-button" :href="'/api/admin/backups/local/' + encodeURIComponent(item.filename)" title="下载备份"><Download :size="15" /></a><button class="icon-button" type="button" title="恢复备份" @click="openRestore('local', item)"><RotateCcw :size="15" /></button><button class="icon-button danger-hover" type="button" title="删除备份" @click="confirmDeleteBackup(item.filename)"><Trash2 :size="15" /></button></div></div>
-              </div>
-              <EmptyState v-else title="暂无本地备份" text="建议先创建一份手动备份，再开启定时任务。" />
+        <section class="card table-card">
+          <div class="panel-head backup-panel-head">
+            <div><span class="eyebrow">BACKUP VAULT</span><h2>手动备份与恢复</h2><p>上次备份：{{ backups.lastAt ? formatDate(backups.lastAt) : '尚未执行' }}</p></div>
+            <div class="actions">
+              <button class="btn primary" type="button" :disabled="Boolean(busy)" @click="runBackup('local', true)"><LoaderCircle v-if="busy === 'backup-export'" class="spin" :size="15" /><Download v-else :size="15" />立即导出备份</button>
+              <button class="btn" type="button" :disabled="Boolean(busy)" @click="runBackup('local')"><LoaderCircle v-if="busy === 'backup-local'" class="spin" :size="15" /><DatabaseBackup v-else :size="15" />备份到本地</button>
+              <button class="btn" type="button" :disabled="Boolean(busy)" @click="runBackup('webdav')"><LoaderCircle v-if="busy === 'backup-webdav'" class="spin" :size="15" /><Cloud v-else :size="15" />备份到 WebDAV</button>
+              <button class="btn" type="button" :disabled="Boolean(busy)" @click="$refs.backupInput?.click()"><Upload :size="15" />上传备份并恢复</button>
+              <input ref="backupInput" type="file" accept=".tmbackup" hidden @change="pickBackupFile">
             </div>
-            <div>
-              <div class="section-title-row"><h3>WebDAV 备份</h3><span class="muted">{{ backups.remote?.length || 0 }} 个文件</span></div>
-              <div v-if="backups.remote?.length" class="backup-list">
-                <div v-for="item in backups.remote" :key="item.filename" class="backup-item"><span class="backup-file-icon"><Cloud :size="16" /></span><div><strong>{{ item.filename }}</strong><small><span v-if="item.size">{{ bytes(item.size) }} · </span>{{ item.modifiedAt ? formatDate(item.modifiedAt) : '远端备份' }} · 可一键恢复</small></div><div class="actions"><button class="btn sm" type="button" @click="openRestore('remote', item)"><RotateCcw :size="14" />恢复</button></div></div>
+          </div>
+          <div class="backup-columns">
+            <div v-for="kind in ['local', 'remote']" :key="kind">
+              <div class="section-title-row"><h3>{{ kind === 'local' ? '本地备份' : 'WebDAV 备份' }}</h3><span class="muted">{{ backups[kind].length }} 个文件</span></div>
+              <div v-if="backups[kind].length" class="backup-list">
+                <div class="backup-list-toolbar actions">
+                  <label><input class="row-check" type="checkbox" :checked="backups[kind].slice(0, 100).every(item => selectedBackups[kind].includes(item.filename))" :disabled="Boolean(busy)" @change="toggleBackupSelection(kind, $event.target.checked)"> {{ backups[kind].length > 100 ? '选前 100 个' : '全选' }}</label>
+                  <button class="btn sm ghost-danger" type="button" :disabled="!selectedBackups[kind].length || Boolean(busy)" @click="confirmDeleteBackups(kind)"><Trash2 :size="14" />清理所选（{{ selectedBackups[kind].length }}）</button>
+                </div>
+                <div v-for="item in backups[kind]" :key="item.filename" class="backup-item">
+                  <input v-model="selectedBackups[kind]" :value="item.filename" class="row-check" type="checkbox" :aria-label="`选择 ${item.filename}`" :disabled="Boolean(busy) || (selectedBackups[kind].length >= 100 && !selectedBackups[kind].includes(item.filename))">
+                  <div><strong>{{ item.filename }}</strong><small><span v-if="item.size != null">{{ bytes(item.size) }} · </span>{{ item.modifiedAt ? formatDate(item.modifiedAt) : '时间未知' }}<span v-if="item.encrypted"> · 已加密</span></small></div>
+                  <div class="actions">
+                    <a v-if="kind === 'local'" class="icon-button" :href="'/api/admin/backups/local/' + encodeURIComponent(item.filename)" title="下载备份" aria-label="下载备份"><Download :size="15" /></a>
+                    <button class="icon-button" type="button" title="恢复备份" aria-label="恢复备份" :disabled="Boolean(busy)" @click="openRestore(kind, item)"><RotateCcw :size="15" /></button>
+                    <button class="icon-button danger-hover" type="button" title="删除备份" aria-label="删除备份" :disabled="Boolean(busy)" @click="confirmDeleteBackups(kind, [item.filename])"><Trash2 :size="15" /></button>
+                  </div>
+                </div>
               </div>
-              <EmptyState v-else title="暂无远端备份" text="配置 WebDAV 后可上传异地副本。" />
+              <EmptyState v-else :title="kind === 'local' ? '暂无本地备份' : '暂无远端备份'" :text="kind === 'local' ? '创建或导出备份后，本地副本会显示在这里。' : '配置 WebDAV 后可上传异地副本。'" />
             </div>
           </div>
         </section>
@@ -1355,7 +1460,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
           </button>
         </div>
       </div>
-      <template #footer><button class="btn ghost" type="button" @click="selectedAllMessage = null">关闭</button></template>
+      <template #footer><button class="btn ghost" type="button" @click="selectedAllMessage = null">关闭</button><button class="btn primary" type="button" :disabled="downloadingAllMail" @click="downloadAllMail(selectedAllMessage.id)"><Download :size="15" />下载 .eml</button></template>
     </BaseModal>
     <BaseModal v-if="selectedMailbox" wide title="邮箱管理" @close="selectedMailbox = null">
       <div v-if="adminMailboxBusy === 'open'" class="admin-loading"><LoaderCircle class="spin" :size="18" />正在读取邮箱与邮件…</div>
@@ -1465,6 +1570,38 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
       </template>
     </BaseModal>
 
+    <BaseModal v-if="createKind" :title="createKind === 'user' ? '创建用户' : '创建邮箱'" :closeable="!createBusy" @close="closeCreate">
+      <div v-if="createdMailbox" class="form-stack">
+        <p>邮箱 <strong>{{ createdMailbox.address }}</strong> 已创建。请妥善保存初始密码，关闭后不会再次显示。</p>
+        <label class="field"><span>初始密码</span><input class="input mono" :value="createdMailbox.password" readonly autocomplete="off"></label>
+      </div>
+      <form v-else id="admin-create-record" class="form-stack" @submit.prevent="submitCreate">
+        <template v-if="createKind === 'user'">
+          <p class="muted">将创建可登录的普通用户，不受开放注册开关影响。</p>
+          <label class="field"><span>登录邮箱</span><input v-model.trim="createDraft.email" class="input" type="email" maxlength="254" required></label>
+          <label class="field"><span>显示名称（可选）</span><input v-model.trim="createDraft.displayName" class="input" maxlength="80"></label>
+          <label class="field"><span>初始密码</span><input v-model="createDraft.password" class="input" type="password" autocomplete="new-password" minlength="10" maxlength="256" placeholder="至少 10 位" required></label>
+        </template>
+        <template v-else>
+          <p v-if="!createDomains.length" class="alert warn">请先在「域名与 DNS」启用一个邮箱域名。</p>
+          <div class="form-grid">
+            <label class="field"><span>邮箱前缀</span><input v-model.trim="createDraft.prefix" class="input mono" maxlength="64" placeholder="example" required><small>以字母或数字开头，允许点、下划线和短横线。</small></label>
+            <label class="field"><span>邮箱域名</span><select v-model="createDraft.domain" class="select" required><option value="" disabled>选择启用的域名</option><option v-for="name in createDomains" :key="name" :value="name">{{ name }}</option></select></label>
+          </div>
+          <label class="field"><span>所有者的登录邮箱（可选）</span><input v-model.trim="createDraft.ownerEmail" class="input" type="email" maxlength="254"><small>留空可创建独立邮箱，使用邮箱地址和邮箱密码登录。</small></label>
+          <label class="field"><span>备注（可选）</span><input v-model.trim="createDraft.label" class="input" maxlength="80"></label>
+          <label class="toggle-row"><span><strong>永久邮箱</strong><small>关闭时按下方有效期到期。</small></span><input v-model="createDraft.permanent" type="checkbox" class="switch"></label>
+          <label v-if="!createDraft.permanent" class="field"><span>有效期（小时）</span><input v-model.number="createDraft.ttlHours" class="input" type="number" min="1" max="720" required></label>
+          <label class="field"><span>初始密码（可选）</span><input v-model="createDraft.password" class="input" type="password" autocomplete="new-password" minlength="4" maxlength="128" placeholder="留空则随机生成"><small>收发权限继承本站默认设置，创建后可单独调整。</small></label>
+        </template>
+      </form>
+      <template #footer>
+        <button class="btn ghost" type="button" :disabled="createBusy" @click="closeCreate">{{ createdMailbox ? '完成' : '取消' }}</button>
+        <button v-if="createdMailbox" class="btn primary" type="button" @click="copy(createdMailbox.password, '初始密码')"><Copy :size="15" />复制密码</button>
+        <button v-else class="btn primary" type="submit" form="admin-create-record" :disabled="createBusy || (createKind === 'mailbox' && !createDomains.length)"><LoaderCircle v-if="createBusy" class="spin" :size="15" />{{ createBusy ? '创建中…' : '确认创建' }}</button>
+      </template>
+    </BaseModal>
+
     <BaseModal v-if="selectedUser" title="编辑用户" @close="selectedUser = null">
       <div class="form-stack">
         <div class="user-modal-head"><span class="monogram">{{ (selectedUser.display_name || selectedUser.email || 'U').slice(0, 1).toUpperCase() }}</span><div><strong>{{ selectedUser.email }}</strong><small>{{ selectedUser.id }}</small></div></div>
@@ -1475,12 +1612,13 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
       <template #footer><button class="btn ghost" type="button" @click="selectedUser = null">取消</button><button class="btn primary" type="button" :disabled="busy === 'user'" @click="saveUser"><LoaderCircle v-if="busy === 'user'" class="spin" :size="15" />保存用户</button></template>
     </BaseModal>
 
-    <BaseModal v-if="restoreTarget" title="恢复数据库备份" @close="restoreTarget = null">
+    <BaseModal v-if="restoreTarget" title="恢复数据库备份" :closeable="busy !== 'restore'" @close="closeRestore">
       <div class="form-stack">
         <div class="alert danger backup-restore-alert"><CircleAlert :size="18" /><span><strong>恢复会覆盖当前数据库，当前会话可能失效。</strong><br>目标：{{ restoreTarget.file?.name || restoreTarget.filename }}<br>导入前会自动创建本地安全快照，快照失败会中止恢复。<br>恢复完成后建议重启 <code>tempmail-app</code>。</span></div>
+        <p v-if="restoreTarget.kind === 'upload'" class="muted">仅支持由相同 MASTER_KEY 签名的 Temp Mail V2 .tmbackup 文件。大文件上传期间请保持页面打开。</p>
         <label class="field"><span>备份密码</span><input v-model="restorePassword" class="input" type="password" autocomplete="current-password" placeholder="未加密备份可留空"><small>加密备份必须输入创建备份时设置的密码。</small></label>
       </div>
-      <template #footer><button class="btn ghost" type="button" :disabled="busy === 'restore'" @click="restoreTarget = null">取消</button><button class="btn danger" type="button" :disabled="busy === 'restore'" @click="executeRestore"><LoaderCircle v-if="busy === 'restore'" class="spin" :size="15" /><RotateCcw v-else :size="15" />确认覆盖并恢复</button></template>
+      <template #footer><button class="btn ghost" type="button" :disabled="busy === 'restore'" @click="closeRestore">取消</button><button class="btn danger" type="button" :disabled="busy === 'restore'" @click="executeRestore"><LoaderCircle v-if="busy === 'restore'" class="spin" :size="15" /><RotateCcw v-else :size="15" />{{ busy === 'restore' ? '正在恢复…' : '确认覆盖并恢复' }}</button></template>
     </BaseModal>
 
     <ConfirmDialog v-if="confirmAction" :title="confirmAction.title" :message="confirmAction.message" :confirm-text="confirmAction.confirmText" danger :busy="busy === 'confirm'" @close="confirmAction = null" @confirm="executeConfirm" />
@@ -1627,11 +1765,13 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .backup-columns > div { min-width: 0; padding-right: 22px; }
 .backup-columns > div + div { padding-right: 0; padding-left: 22px; border-left: 1px solid var(--line-soft); }
 .backup-list { display: grid; border-top: 1px solid var(--line-soft); }
-.backup-item { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; align-items: center; gap: 9px; padding: 10px 0; border-bottom: 1px solid var(--line-soft); }
-.backup-file-icon { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 7px; background: var(--surface-2); color: var(--muted); }
+.backup-panel-head { flex-wrap: wrap; gap: 12px; }
+.backup-list-toolbar { min-height: 46px; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--line-soft); }
+.backup-list-toolbar label { display: flex; align-items: center; gap: 8px; }
+.backup-item { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: center; gap: 9px; padding: 10px 0; border-bottom: 1px solid var(--line-soft); }
 .backup-item strong, .backup-item small { display: block; }
-.backup-item strong { font: 10px/1.4 "Cascadia Code", Consolas, monospace; overflow-wrap: anywhere; }
-.backup-item small { margin-top: 2px; color: var(--muted); font-size: 9px; }
+.backup-item strong { font: 12px/1.45 "Cascadia Code", Consolas, monospace; overflow-wrap: anywhere; }
+.backup-item small { margin-top: 3px; color: var(--muted); font-size: 12px; }
 .upload-btn { cursor: pointer; }
 .migration-hero { display: flex; align-items: center; justify-content: space-between; gap: 20px; border-left: 3px solid var(--primary); }
 .migration-hero h2 { margin: 3px 0 7px; font-family: var(--serif); font-size: 27px; font-weight: 400; }
@@ -1832,7 +1972,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
   .audit-event { grid-template-columns: 30px minmax(0, 1fr); }
   .audit-event-meta { grid-column: 2; justify-items: start; }
   .command-list > div { grid-template-columns: 1fr; gap: 3px; }
-  .backup-item { grid-template-columns: 30px minmax(0, 1fr); }
+  .backup-item { grid-template-columns: 20px minmax(0, 1fr); }
   .backup-item > .actions { grid-column: 2; }
 }
 </style>

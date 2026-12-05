@@ -73,8 +73,8 @@
       <thead><tr><th>模块</th><th>关键能力</th></tr></thead>
       <tbody>
         <tr><td>域名与 DNS</td><td>网页域名、邮箱域名、SMTP 主机名、DKIM 公钥、MX/SPF/DMARC 检查和 HTTPS 状态。</td></tr>
-        <tr><td>用户与邮箱</td><td>查看、筛选、修改权限、密码、有效期、永久状态和邮箱内容。</td></tr>
-        <tr><td>邮件管控</td><td>按收件人、发件人、日期和关键字筛选全部邮件，支持批量删除与回收站恢复。</td></tr>
+        <tr><td>用户与邮箱</td><td>在各自的管理页创建、筛选和编辑。可分配邮箱所有者、修改权限与密码，或设置临时和永久邮箱。</td></tr>
+        <tr><td>邮件管控</td><td>按收件人、发件人、日期和关键字筛选收到的邮件，支持回收站、单封 <code>.eml</code> 下载及所选邮件 ZIP 下载。用户也可从邮箱的邮件详情下载 <code>.eml</code>。</td></tr>
         <tr><td>邮箱回收站</td><td>查看删除来源、邮件数、恢复截止时间并执行恢复。</td></tr>
         <tr><td>发件队列</td><td>查看投递状态、重试失败任务并排查 SMTP 问题。</td></tr>
         <tr><td>审计与日志</td><td>记录关键管理操作，允许管理员手动清理日志。</td></tr>
@@ -87,7 +87,7 @@
     <ul>
       <li>备份使用 PostgreSQL custom dump，并由 <code>MASTER_KEY</code> 做 HMAC 签名。</li>
       <li>支持可选 AES-256-GCM 密码加密、本地存储、WebDAV 异地存储和定时计划。</li>
-      <li>上传备份可在校验后一键恢复；恢复前自动生成安全快照。</li>
+      <li>后台可立即生成并下载备份、上传 V2 文件恢复和多选清理；本地可选择保留 1、3、7 天或关闭自动清理。</li>
       <li>支持 Cloudflare Dashboard 的 D1“Schema + Data”SQL、Wrangler SQL、SQLite 和 JSON 导出。</li>
       <li>root 快捷命令 <code>tempmail</code> 提供状态、日志、HTTPS、诊断、更新、域名、备份和管理员密码菜单。</li>
     </ul>
