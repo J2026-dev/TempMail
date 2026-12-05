@@ -469,14 +469,18 @@ async function saveUser() {
   finally { busy.value = ''; }
 }
 async function createDomain() {
-  if (!domainForm.name.trim()) return;
+  if (busy.value === 'domain' || !domainForm.name.trim()) return;
   busy.value = 'domain';
   try {
-    await api('/api/admin/domains', { method: 'POST', body: { name: domainForm.name, status: domainForm.status } });
+    const domain = await api('/api/admin/domains', { method: 'POST', body: { name: domainForm.name, status: domainForm.status } });
+    domains.value = [domain, ...domains.value.filter((item) => item.id !== domain.id)];
+    catchAllDrafts[domain.id] = domain.catchAllMailboxId || '';
     domainForm.name = '';
-    toast('邮箱域名已创建，下一步配置 DNS');
-    await loadDomains();
-  } catch (error) { toastError(error); }
+    toast(`已添加 ${domain.name}，请继续配置 DNS`);
+  } catch (error) {
+    toastError(error);
+    if (error.code === 'domain_exists') await loadDomains().catch(() => {});
+  }
   finally { busy.value = ''; }
 }
 async function updateDomain(domain, body) {
@@ -999,9 +1003,9 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
         <div class="card panel-head admin-panel-head">
           <div><span class="eyebrow">MAIL DOMAINS</span><h2>域名与 DNS</h2><p>每个邮件域名都有独立 DKIM 密钥。创建后，请逐条配置下方 DNS 记录。</p></div>
           <form class="inline-form" @submit.prevent="createDomain">
-            <input v-model.trim="domainForm.name" class="input" placeholder="example.com" maxlength="253" aria-label="邮箱域名">
-            <select v-model="domainForm.status" class="select" aria-label="域名初始状态"><option value="pending">待配置</option><option value="active">启用</option></select>
-            <button class="btn primary" type="submit" :disabled="busy === 'domain'"><LoaderCircle v-if="busy === 'domain'" class="spin" :size="15" /><Globe2 v-else :size="15" />添加域名</button>
+            <input v-model.trim="domainForm.name" class="input" placeholder="example.com" maxlength="253" aria-label="邮箱域名" required :disabled="busy === 'domain'">
+            <select v-model="domainForm.status" class="select" aria-label="域名初始状态" :disabled="busy === 'domain'"><option value="pending">待配置</option><option value="active">启用</option></select>
+            <button class="btn primary" type="submit" :disabled="busy === 'domain'"><LoaderCircle v-if="busy === 'domain'" class="spin" :size="15" /><Globe2 v-else :size="15" />{{ busy === 'domain' ? '正在添加…' : '添加域名' }}</button>
           </form>
         </div>
 

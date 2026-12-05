@@ -7,7 +7,6 @@ async function request(path, { method = 'GET', body, headers = {}, accept = 'app
   }
   const csrf = localStorage.getItem('tm_csrf');
   if (csrf && !['GET', 'HEAD'].includes(method)) options.headers['X-CSRF-Token'] = csrf;
-  const response = await fetch(path, options);
   return fetch(path, options);
 }
 

@@ -281,37 +281,51 @@ router.patch('/users/:id', asyncRoute(async (req, res) => {
   sendData(res, { ...user, sessionsRevoked: revokeSessions });
 }));
 
+async function domainDnsSettings() {
+  return {
+    smtpHostname: config.smtpHostname || String(await getSetting('smtp_hostname', '')),
+    publicIp: config.publicIp || String(await getSetting('public_ip', ''))
+  };
+}
+
+function domainResponse(row, { smtpHostname, publicIp }) {
+  return {
+    id: row.id, name: row.name, status: row.status, selector: row.dkim_selector,
+    publicKey: row.dkim_public_key, dnsVerifiedAt: row.dns_verified_at ?? null,
+    mailboxCount: row.mailbox_count ?? 0, messageCount: row.message_count ?? 0,
+    catchAllMailboxId: row.catch_all_mailbox_id || null, catchAllAddress: row.catch_all_address || '',
+    createdAt: row.created_at,
+    records: dnsRecords(row.name, row.dkim_selector, row.dkim_public_key || '', smtpHostname, publicIp)
+  };
+}
+
 router.get('/domains', asyncRoute(async (req, res) => {
-  const smtpHostname = config.smtpHostname || String(await getSetting('smtp_hostname', ''));
-  const publicIp = config.publicIp || String(await getSetting('public_ip', ''));
+  const dns = await domainDnsSettings();
   const { rows } = await query(`
     SELECT d.*, cm.address AS catch_all_address,
       (SELECT count(*)::int FROM mailboxes m WHERE m.domain_id=d.id AND m.deleted_at IS NULL) AS mailbox_count,
       (SELECT count(*)::int FROM messages x JOIN mailboxes m ON m.id=x.mailbox_id WHERE m.domain_id=d.id) AS message_count
     FROM domains d LEFT JOIN mailboxes cm ON cm.id=d.catch_all_mailbox_id
     ORDER BY d.created_at DESC`);
-  sendData(res, rows.map((row) => ({
-    id: row.id, name: row.name, status: row.status, selector: row.dkim_selector,
-    publicKey: row.dkim_public_key, dnsVerifiedAt: row.dns_verified_at, mailboxCount: row.mailbox_count,
-    messageCount: row.message_count, catchAllMailboxId: row.catch_all_mailbox_id || null,
-    catchAllAddress: row.catch_all_address || '', createdAt: row.created_at,
-    records: dnsRecords(row.name, row.dkim_selector, row.dkim_public_key || '', smtpHostname, publicIp)
-  })));
+  sendData(res, rows.map((row) => domainResponse(row, dns)));
 }));
 
 router.post('/domains', asyncRoute(async (req, res) => {
   const input = z.object({ name: z.string().trim().min(3).max(253), status: z.enum(['active', 'pending', 'disabled']).default('pending') }).parse(req.body || {});
-  const name = normalizeDomain(input.name);
+  let name;
+  try { name = normalizeDomain(input.name); }
+  catch { throw new ApiError(400, '请输入有效的域名，例如 example.com', 'invalid_domain'); }
+  const dns = await domainDnsSettings();
   const keys = generateDkim();
-  const smtpHostname = config.smtpHostname || String(await getSetting('smtp_hostname', `mail.${name}`));
-  const publicIp = config.publicIp || String(await getSetting('public_ip', ''));
-  const { rows } = await query(
+  const { rows: [domain] } = await query(
     `INSERT INTO domains(name,status,dkim_selector,dkim_private_key_enc,dkim_public_key)
-     VALUES($1,$2,'tempmail',$3,$4) RETURNING id,name,status,dkim_selector,dkim_public_key,created_at`,
+     VALUES($1,$2,'tempmail',$3,$4) ON CONFLICT (name) DO NOTHING
+     RETURNING id,name,status,dkim_selector,dkim_public_key,created_at`,
     [name, input.status, encryptedDkim(keys), keys.publicKey]
   );
-  await audit(req, 'admin.domain.create', { targetType: 'domain', targetId: rows[0].id, metadata: { name } });
-  sendData(res, { ...rows[0], records: dnsRecords(name, 'tempmail', keys.publicKey, smtpHostname, publicIp) }, 201);
+  if (!domain) throw new ApiError(409, '该域名已存在，请在列表中管理', 'domain_exists');
+  await audit(req, 'admin.domain.create', { targetType: 'domain', targetId: domain.id, metadata: { name } });
+  sendData(res, domainResponse(domain, dns), 201);
 }));
 
 router.get('/domains/:id/mailboxes', asyncRoute(async (req, res) => {
