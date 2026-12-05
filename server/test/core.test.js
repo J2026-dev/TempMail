@@ -4,6 +4,7 @@ import { isBlockedIp } from '../src/net-utils.js';
 import { dnsRecords, normalizeDomain, normalizeMailboxLocalPart, isUsableCatchAllMailbox } from '../src/domains.js';
 import { normalizeEmail, parseAddressList } from '../src/mail/mailer.js';
 import { cleanHtml, extractStoredVerificationCode, extractVerificationCode } from '../src/mail/parser.js';
+import { htmlToText } from '../src/mail/html.js';
 import {
   clearRateLimitBuckets, originGuard, rateLimit, rateLimitBucketCount, sessionCookieOptions
 } from '../src/http.js';
@@ -170,6 +171,26 @@ test('HTML sanitizer blocks remote tracking images', () => {
   assert.doesNotMatch(cleaned, /<img[^>]*\ssrc=/);
   assert.doesNotMatch(cleaned, /onerror/);
   assert.match(cleaned, /data-blocked-src="https:\/\/tracker\.example\/pixel\.gif"/);
+});
+
+test('HTML mail text keeps action links and separates table cells', () => {
+  const text = htmlToText('<p>请点击 <a href="https://example.com/login?token=a&amp;b=2">登录账户</a></p><table><tr><td>项目</td><td>账单</td></tr><tr><td>到期</td><td>2026-12-31</td></tr></table>');
+  assert.match(text, /登录账户/);
+  assert.match(text, /https:\/\/example\.com\/login\?token=a&amp;b=2/);
+});
+
+test('Telegram mail HTML keeps links and does not split Due Date', () => {
+  const messages = buildTelegramNewMailMessages({
+    address: 'demo@example.com',
+    subject: '账单提醒',
+    fromAddress: 'billing@example.com',
+    html_body: '<p>Due Date: 2026-12-31</p><p>请访问 <a href="https://example.com/pay?id=42">付款页面</a></p><table><tr><td>金额</td><td>¥42</td></tr></table>'
+  });
+  const combined = messages.join('\n');
+  assert.match(combined, /Due Date: 2026-12-31/);
+  assert.doesNotMatch(combined, /Due\nDate:/);
+  assert.match(combined, /付款页面 \(https:\/\/example\.com\/pay\?id=42\)/);
+  assert.match(combined, /金额 · ¥42/);
 });
 
 test('verification code extraction handles localized mail', () => {

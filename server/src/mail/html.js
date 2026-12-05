@@ -116,13 +116,51 @@ export function sanitizeOutboundHtml(value) {
   return sanitizeMailHtml(value, { blockRemoteImages: false, allowDataImages: false });
 }
 
+function htmlAttribute(value) {
+  return sanitizeHtml(String(value || ''), { allowedTags: [], allowedAttributes: {} })
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function htmlAttributeValue(attributes, name) {
+  const pattern = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + '`' + `]+))`, 'i');
+  const match = String(attributes || '').match(pattern);
+  return htmlAttribute(match?.[1] ?? match?.[2] ?? match?.[3] ?? '');
+}
+
+function readableLink(attributes, innerHtml) {
+  const href = htmlAttributeValue(attributes, 'href');
+  let safeHref = '';
+  try {
+    if (SAFE_LINK_PROTOCOLS.has(new URL(href, 'https://tempmail.invalid').protocol)) safeHref = href;
+  } catch {}
+  const label = htmlAttribute(String(innerHtml || '').replace(/<[^>]*>/g, ' '));
+  if (!safeHref) return label;
+  const bareHref = safeHref.replace(/^mailto:/i, '');
+  if (!label || label === bareHref || label === safeHref) return label || bareHref;
+  return `${label} (${safeHref})`;
+}
+
+/**
+ * Convert mail HTML to readable text for Telegram previews and storage fallbacks.
+ * Links, images and table cells need explicit separators: stripping tags alone
+ * loses action URLs or merges adjacent columns into an unreadable sentence.
+ */
 export function htmlToText(value) {
   if (!value) return '';
-  const withBreaks = String(value)
+  const withReadableBlocks = String(value)
+    .replace(/<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi, (_, attributes, innerHtml) => readableLink(attributes, innerHtml))
+    .replace(/<img\b([^>]*?)\/?\s*>/gi, (_, attributes) => {
+      const alt = htmlAttributeValue(attributes, 'alt');
+      return alt ? ` [图片：${alt}] ` : ' [图片] ';
+    })
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(?:p|div|li|tr|h[1-6]|table|blockquote)>/gi, '\n');
-  return sanitizeHtml(withBreaks, { allowedTags: [], allowedAttributes: {} })
+    .replace(/<\/(?:td|th)>/gi, ' · ')
+    .replace(/<\/(?:p|div|li|tr|h[1-6]|table|blockquote|pre)>/gi, '\n');
+  return sanitizeHtml(withReadableBlocks, { allowedTags: [], allowedAttributes: {} })
     .replace(/\r/g, '')
+    .replace(/[ \t]*·[ \t]*(?=\n|$)/g, '')
+    .replace(/(?:[ \t]*·[ \t]*){2,}/g, ' · ')
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim()

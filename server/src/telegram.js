@@ -86,7 +86,9 @@ export function normalizeTelegramMailText(value = '') {
   // Preserve quoted/forwarded headers as distinct lines rather than one long paragraph.
   text = text.replace(/([-–—_]{2,}\s*(?:Forwarded message|Original message|转发邮件|原始邮件)\s*[-–—_]{2,})/gi, '\n$1\n');
   const headerNames = 'From|Sent|Date|To|Cc|Bcc|Subject|Reply-To|Sender|发件人|发送时间|发件时间|日期|时间|收件人|抄送|密送|主题';
-  text = text.replace(new RegExp(`\\s+(?=(?:${headerNames})\\s*[:：])`, 'gi'), '\n');
+  // Single-line forwarded headers are common. Do not mistake ordinary body text
+  // such as "Due Date:" for a forwarded Date field.
+  text = text.replace(new RegExp(`\\s+(?=(?<!Due )(?<!Delivery )(?<!Expiration )(?<!Expiry )(?:${headerNames})\\s*[:：])`, 'gi'), '\n');
   text = text.replace(/((?:^|\n)To\s*[:：][^\n]*?<[^>\n]+>)[ \t]+(?=\S)/gi, '$1\n');
   text = text.replace(/^\s*>\s?/gm, '');
 
@@ -105,6 +107,7 @@ export function normalizeTelegramMailText(value = '') {
   text = text.replace(/\*\*/g, '');
   text = text.replace(/^\s{0,3}#{1,6}\s+/gm, '');
   text = text.replace(/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/gm, '');
+  text = text.replace(/^\s*(?:[-_=*]\s*){3,}$/gm, '');
   text = text.replace(/^\s*[-+]\s+/gm, '• ');
   text = text.replace(/^\s*\*\s+/gm, '• ');
 
