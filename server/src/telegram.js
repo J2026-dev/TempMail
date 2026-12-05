@@ -9,8 +9,7 @@ import { summarizeEmail, telegramAiPlainText } from './ai.js';
 import { TELEGRAM_COMMANDS, generateTelegramMailboxPrefix, isTelegramPrivileged, parseTelegramNewMailboxArgs, resolveTelegramMailboxSelector } from './telegram-policy.js';
 import { extractStoredVerificationCode } from './mail/parser.js';
 import { collectRemoteImageUrls, htmlToText } from './mail/html.js';
-import { fetchRemoteMailImage } from './mail/remote-images.js';
-import { selectTelegramImages, telegramImageUpload, TELEGRAM_IMAGE_LIMIT, TELEGRAM_IMAGE_BYTES } from './telegram-images.js';
+import { collectTelegramImageFiles, telegramImageUpload, TELEGRAM_IMAGE_LIMIT, TELEGRAM_IMAGE_BYTES, TELEGRAM_REMOTE_CANDIDATE_LIMIT } from './telegram-images.js';
 
 const TELEGRAM_MESSAGE_LIMIT = 3_900;
 const TELEGRAM_MAX_ACTIVE_AUTO_SUMMARIES = 3;
@@ -439,7 +438,7 @@ export class TelegramService {
     }
     if (!sent.length || !messageRows.length) return;
     const includeRemote = settings.telegram_forward_remote_images === true;
-    const urls = includeRemote ? collectRemoteImageUrls(mail.html_body, TELEGRAM_IMAGE_LIMIT) : [];
+    const urls = includeRemote ? collectRemoteImageUrls(mail.html_body, TELEGRAM_REMOTE_CANDIDATE_LIMIT) : [];
     // The queue retains only identifiers and a bounded list of URLs, not bodies or files.
     this.queueMailImages({ messageId: mail.id, mailboxId: item.mailboxId, targets: sent, urls });
   }
@@ -474,12 +473,11 @@ export class TelegramService {
       [messageId, mailboxId, TELEGRAM_IMAGE_BYTES,
         ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp', 'image/x-icon', 'image/vnd.microsoft.icon'], TELEGRAM_IMAGE_LIMIT]
     );
-    let files = selectTelegramImages(rows);
-    if (urls.length && files.length < TELEGRAM_IMAGE_LIMIT) {
-      const remote = await Promise.allSettled(urls.slice(0, TELEGRAM_IMAGE_LIMIT - files.length).map((url) => fetchRemoteMailImage(url)));
-      files = selectTelegramImages([...files, ...remote.filter((item) => item.status === 'fulfilled').map((item) => item.value)]);
+    const files = await collectTelegramImageFiles(rows, urls);
+    if (!files.length) {
+      if (urls.length) console.warn('[telegram] 邮件中的外链图片均不可用，未转发图片文件');
+      return;
     }
-    if (!files.length) return;
     for (const [target, replyTo] of targets) {
       const { method, form } = telegramImageUpload(target, files, replyTo);
       try { await this.api(method, form); }

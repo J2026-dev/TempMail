@@ -122,7 +122,7 @@ export function sanitizeMailHtml(value, options = {}) {
   if (!value) return null;
   const {
     blockRemoteImages = true, forDisplay = false,
-    inlineImageUrl, remoteImageUrl,
+    inlineImageUrl, remoteImageUrl, onRemoteImage,
     maxLength = MAX_HTML_BYTES
   } = options;
 
@@ -142,6 +142,7 @@ export function sanitizeMailHtml(value, options = {}) {
       div: (tagName, { 'data-blocked-background': blocked, ...attribs }) => {
         const remote = blockRemoteImages && (inlineBackgroundUrl(attribs.style) || webImageUrl(blocked));
         if (remote) {
+          onRemoteImage?.(remote, attribs);
           attribs['data-blocked-background'] = forDisplay ? remoteImageUrl?.(remote) || 'unavailable' : remote;
         }
         return { tagName, attribs };
@@ -159,7 +160,10 @@ export function sanitizeMailHtml(value, options = {}) {
         const { src, 'data-blocked-src': blocked, ...attributes } = attribs;
         const sourceUrl = String(src || '').trim();
         const remote = webImageUrl(sourceUrl || blocked);
-        if (remote) return { tagName, attribs: { ...attributes, ...(blockRemoteImages ? { 'data-blocked-src': remoteImageUrl ? remoteImageUrl(remote) : remote } : { src: remote }) } };
+        if (remote) {
+          onRemoteImage?.(remote, attributes);
+          return { tagName, attribs: { ...attributes, ...(blockRemoteImages ? { 'data-blocked-src': remoteImageUrl ? remoteImageUrl(remote) : remote } : { src: remote }) } };
+        }
         if (/^cid:/i.test(sourceUrl)) {
           const resolved = inlineImageUrl ? inlineImageUrl(contentId(sourceUrl.slice(4))) : sourceUrl;
           if (resolved) return { tagName, attribs: { ...attributes, src: resolved } };
@@ -180,12 +184,21 @@ export function renderMailHtml(value, attachments, attachmentPath, remoteImageUr
 }
 
 export function collectRemoteImageUrls(value, limit = 8) {
-  const urls = new Set();
-  sanitizeMailHtml(value, { remoteImageUrl: (url) => {
-    if (urls.size < limit) urls.add(url);
-    return '';
+  const content = new Set();
+  const small = new Set();
+  sanitizeMailHtml(value, { onRemoteImage: (url, attributes) => {
+    const dimension = (key) => {
+      const styled = attributes.style?.match(new RegExp(`(?:^|;)\\s*${key}\\s*:\\s*(\\d+)px\\s*(?:!important\\s*)?(?=;|$)`, 'i'))?.[1];
+      const attr = attributes[key];
+      return Number(styled ?? (/^\d+$/.test(attr || '') ? attr : NaN));
+    };
+    const width = dimension('width');
+    const height = dimension('height');
+    if (width <= 1 || height <= 1) return;
+    const group = width <= 80 || height <= 80 ? small : content;
+    if (group.size < limit) group.add(url);
   } });
-  return [...urls];
+  return [...new Set([...content, ...small])].slice(0, limit);
 }
 
 export function sanitizeOutboundHtml(value) {

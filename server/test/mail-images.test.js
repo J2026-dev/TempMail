@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { config } from '../src/config.js';
+import { pool } from '../src/db.js';
 import { collectRemoteImageUrls, renderMailHtml } from '../src/mail/html.js';
 import { cleanHtml, recoverMailHtml } from '../src/mail/parser.js';
 import { remoteImagePath, resolveRemoteImage, verifyRemoteImagePath, rasterImageType } from '../src/mail/remote-images.js';
-import { selectTelegramImages, telegramImageUpload } from '../src/telegram-images.js';
+import { collectTelegramImageFiles, selectTelegramImages, telegramImageUpload } from '../src/telegram-images.js';
+import { TelegramService } from '../src/telegram.js';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jIJcAAAAASUVORK5CYII=', 'base64');
 
@@ -67,7 +69,59 @@ test('historical newsletters recover card spacing, backgrounds and contrast in t
   const unsigned = renderMailHtml(original, [], () => '');
   assert.match(unsigned, /data-blocked-background="unavailable"/);
   assert.doesNotMatch(unsigned, /images\.example/);
-  assert.deepEqual(collectRemoteImageUrls(original), []);
+  assert.deepEqual(collectRemoteImageUrls(original), [source]);
+  assert.deepEqual(collectRemoteImageUrls(cleanHtml(original)), [source]);
+});
+
+test('Telegram prioritizes content images ahead of icons and omits explicit tracking pixels', () => {
+  const html = cleanHtml(`<img src="https://images.example/pixel.gif" width="1" height="1">
+    <img src="https://images.example/logo.png" width="40">
+    <img src="https://images.example/hero.png" width="400">
+    <div style="background-image:url(https://images.example/art.png);height:300px"></div>
+    <img src="https://images.example/hero.png">`);
+  assert.deepEqual(collectRemoteImageUrls(html, 2), ['https://images.example/hero.png', 'https://images.example/art.png']);
+  assert.deepEqual(collectRemoteImageUrls(html), ['https://images.example/hero.png', 'https://images.example/art.png', 'https://images.example/logo.png']);
+});
+
+test('Telegram tries later remote images after download failures and keeps attachments without opt-in', async () => {
+  const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+  const attachments = [{ data: png, filename: 'attached.png', content_type: 'image/png' }];
+  assert.deepEqual((await collectTelegramImageFiles(attachments, [], () => assert.fail('unexpected download'))).map(x => x.filename), ['attached.png']);
+  const urls = Array.from({ length: 10 }, (_, i) => `https://images.example/${i}`);
+  const files = await collectTelegramImageFiles(attachments, urls, async (url) => {
+    if (url === urls[9]) return { data: gif, type: 'image/gif' };
+    if (url === urls[8]) return { data: png, type: 'image/png' };
+    throw new Error('Unavailable');
+  });
+  assert.deepEqual(files.map(x => x.filename), ['attached.png', 'image-2.gif']);
+});
+
+test('Telegram queues remote image files only when its own setting is enabled', async (t) => {
+  let forwardRemote = false;
+  const source = 'https://images.example/content.png';
+  t.mock.method(pool, 'query', async (sql) => {
+    if (sql.includes('FROM telegram_links')) return { rows: [{ telegram_user_id: 'fixture-chat' }] };
+    if (sql.includes('FROM settings')) return { rows: [
+      { key: 'telegram_enabled', value: true },
+      { key: 'telegram_forward_remote_images', value: forwardRemote },
+      { key: 'mail_auto_load_remote_images', value: true },
+      { key: 'telegram_global_chat_id', value: 'fixture-chat' }
+    ] };
+    assert.match(sql, /FROM messages msg/);
+    return { rows: [{ id: 'message', subject: 'Fixture', text_body: 'Example', html_body: `<img src="${source}">` }] };
+  });
+  const bot = new TelegramService();
+  bot.token = 'fixture';
+  const send = t.mock.method(bot, 'api', async () => ({ message_id: 42 }));
+  const queue = t.mock.method(bot, 'queueMailImages', () => {});
+  const item = { id: 'message', mailboxId: 'box', address: 'demo@example.com' };
+  await bot.notifyNewMessage(item);
+  assert.deepEqual(queue.mock.calls[0].arguments[0].urls, []);
+  forwardRemote = true;
+  await bot.notifyNewMessage(item);
+  assert.deepEqual(queue.mock.calls[1].arguments[0].urls, [source]);
+  assert.deepEqual(queue.mock.calls[1].arguments[0].targets, [['fixture-chat', 42]]);
+  assert.equal(send.mock.callCount(), 2);
 });
 
 test('remote image resolver rejects non-public destinations before a connection is opened', async () => {

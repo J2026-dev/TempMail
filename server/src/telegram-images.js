@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 import { inlineImageType } from './mail/html.js';
-import { rasterImageType } from './mail/remote-images.js';
+import { fetchRemoteMailImage, rasterImageType } from './mail/remote-images.js';
 
 export const TELEGRAM_IMAGE_LIMIT = 8;
+export const TELEGRAM_REMOTE_CANDIDATE_LIMIT = 16;
 export const TELEGRAM_IMAGE_BYTES = 5 * 1024 * 1024;
 const TELEGRAM_TOTAL_IMAGE_BYTES = 16 * 1024 * 1024;
 const extensions = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/avif': 'avif', 'image/bmp': 'bmp', 'image/x-icon': 'ico' };
@@ -24,6 +25,18 @@ export function selectTelegramImages(items) {
     const label = String(item.filename || '').replace(/[\u0000-\u001f\u007f\\/";]/g, '_').replace(/\.[^.]{1,10}$/, '').trim().slice(0, 100);
     files.push({ data, type, filename: `${label || `image-${files.length + 1}`}.${extensions[type]}` });
     bytes += data.length;
+  }
+  return files;
+}
+
+export async function collectTelegramImageFiles(attachments, urls, fetchImage = fetchRemoteMailImage) {
+  let files = selectTelegramImages(attachments);
+  const candidates = [...new Set(urls)].slice(0, TELEGRAM_REMOTE_CANDIDATE_LIMIT);
+  for (let index = 0; index < candidates.length && files.length < TELEGRAM_IMAGE_LIMIT;) {
+    const batch = candidates.slice(index, index + Math.min(4, TELEGRAM_IMAGE_LIMIT - files.length));
+    index += batch.length;
+    const results = await Promise.allSettled(batch.map(async (url) => fetchImage(url)));
+    files = selectTelegramImages([...files, ...results.flatMap((item) => item.status === 'fulfilled' ? [item.value] : [])]);
   }
   return files;
 }

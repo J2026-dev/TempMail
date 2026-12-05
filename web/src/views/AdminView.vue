@@ -14,7 +14,7 @@ import EmptyState from '../components/EmptyState.vue';
 import MailHtmlBody from '../components/MailHtmlBody.vue';
 import { api } from '../lib/api.js';
 import { appState } from '../lib/store.js';
-import { bytes, formatDate } from '../lib/format.js';
+import { bytes, formatDate, formatRecipients } from '../lib/format.js';
 import { toast, toastError } from '../lib/toast.js';
 
 const route = useRoute();
@@ -565,11 +565,7 @@ function toDateTimeLocal(value) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 function recipientsLabel(value) {
-  if (!Array.isArray(value)) return String(value || '—');
-  return value
-    .map((item) => typeof item === 'string' ? item : item?.address || '')
-    .filter(Boolean)
-    .join(', ') || '—';
+  return formatRecipients(value) || '—';
 }
 async function openMailboxManage(mailbox) {
   selectedMailbox.value = mailbox;
@@ -1093,7 +1089,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
             <tbody>
               <tr v-for="item in queueRows" :key="item.id">
                 <td><span class="pill" :class="statusClass(item.status)">{{ statusLabel(item.status) }}</span></td>
-                <td><div class="stack-tight"><strong>{{ item.from_address }}</strong><small class="muted">→ {{ Array.isArray(item.to_addresses) ? item.to_addresses.join(', ') : item.to_addresses }}</small></div></td>
+                <td><div class="stack-tight"><strong>{{ item.from_address }}</strong><small class="muted">→ {{ recipientsLabel(item.to_addresses) }}</small></div></td>
                 <td class="subject-cell">{{ item.subject || '(无主题)' }}</td>
                 <td>{{ item.attempts }} / {{ item.max_attempts }}</td>
                 <td class="muted">{{ item.next_attempt_at ? formatDate(item.next_attempt_at) : '—' }}</td>
@@ -1206,7 +1202,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
               <label class="toggle-row"><span><strong>启用 Telegram 通知</strong><small>新邮件、验证码、发信失败等事件可推送到聊天。</small></span><input v-model="telegram.enabled" type="checkbox" class="switch"></label>
               <label class="field"><span>Bot Token <span v-if="telegram.tokenConfigured" class="pill green">已配置</span></span><input v-model.trim="telegram.token" class="input mono" type="password" autocomplete="new-password" placeholder="留空则保持现有 Token"></label>
               <label class="toggle-row"><span><strong>超长邮件自动用 AI 总结</strong><small>每封邮件最多推送一条。启用后，超长邮件正文会发送至「系统设置 → AI 邮件助手」配置的服务；AI 未启用或失败时显示正文开头。</small></span><input v-model="telegram.autoSummarizeLongMail" type="checkbox" class="switch"></label>
-              <label class="toggle-row"><span><strong>把外链图片也作为文件转发</strong><small>邮件自带的图片会作为文件发送。开启后，服务器也会尝试下载邮件里的外链图片，可能触发发件方的追踪。</small></span><input v-model="telegram.forwardRemoteImages" type="checkbox" class="switch"></label>
+              <label class="toggle-row"><span><strong>转发邮件外链图片到 Telegram</strong><small>图片附件无需此开关。要把正文中引用的外链图片（含背景图）也作为文件发送，请开启并保存。此设置独立于网页图片设置，只影响新邮件，可能触发发件方的追踪。</small></span><input v-model="telegram.forwardRemoteImages" type="checkbox" class="switch"></label>
               <label class="field"><span>全局通知 Chat ID</span><input v-model.trim="telegram.chatId" class="input mono" placeholder="例如 123456789 或 -100..."></label>
               <label class="field"><span>特权用户 Telegram User ID</span><textarea v-model="telegram.privilegedUserIds" class="input textarea mono" rows="4" maxlength="2000" placeholder="每行一个数字 ID，例如：&#10;123456789&#10;987654321"></textarea><small>支持换行、逗号或分号分隔，仅接受数字 Telegram User ID。关闭匿名邮箱创建后，这些用户仍可通过 /new 创建；全局 Chat 自动拥有相同权限。</small></label>
               <div class="form-grid paired-fields">

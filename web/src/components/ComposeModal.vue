@@ -4,7 +4,7 @@ import { FilePlus2, LoaderCircle, Paperclip, Send, Trash2 } from 'lucide-vue-nex
 import BaseModal from './BaseModal.vue';
 import { api } from '../lib/api.js';
 import { toast, toastError } from '../lib/toast.js';
-import { bytes } from '../lib/format.js';
+import { bytes, formatRecipients } from '../lib/format.js';
 import { appState } from '../lib/store.js';
 
 const props = defineProps({
@@ -34,9 +34,9 @@ function defaultText() {
 
 const form = reactive({
   from: props.draft?.from_address || props.mailbox.address,
-  to: props.draft?.to_addresses?.join(', ') || (props.mode === 'reply' ? props.source?.from_address : '') || '',
-  cc: props.draft?.cc_addresses?.join(', ') || '',
-  bcc: props.draft?.bcc_addresses?.join(', ') || '',
+  to: formatRecipients(props.draft?.to_addresses) || (props.mode === 'reply' ? props.source?.from_address : '') || '',
+  cc: formatRecipients(props.draft?.cc_addresses),
+  bcc: formatRecipients(props.draft?.bcc_addresses),
   subject: props.draft?.subject || (props.mode === 'reply' && props.source ? (/^re:/i.test(props.source.subject) ? props.source.subject : `Re: ${props.source.subject}`) : props.mode === 'forward' && props.source ? `Fwd: ${props.source.subject}` : ''),
   text: defaultText(),
   html: props.draft?.html_body || ''

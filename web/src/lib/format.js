@@ -25,3 +25,16 @@ export function initials(value) {
   const text = String(value || 'TM').trim();
   return text.slice(0, 2).toUpperCase();
 }
+
+export function formatRecipients(value, { includeNames = false } = {}) {
+  const seen = new Map();
+  for (const item of Array.isArray(value) ? value : [value]) {
+    const source = typeof item === 'string' ? item : item?.address;
+    if (typeof source !== 'string' || !source.trim()) continue;
+    const address = source.trim();
+    const name = includeNames && typeof item?.name === 'string' ? item.name.trim() : '';
+    const key = address.toLowerCase();
+    if (!seen.has(key) || name && !seen.get(key).name) seen.set(key, { address, name });
+  }
+  return [...seen.values()].map(({ address, name }) => name ? `${name} <${address}>` : address).join(', ');
+}

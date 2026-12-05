@@ -37,9 +37,19 @@ const bindCode = ref(null);
 const newKey = ref(null);
 const confirmDelete = ref(false);
 const memberToRemove = ref(null);
+const keyToRevoke = ref(null);
 const aliasForm = reactive({ localPart: '', domain: '' });
 const memberForm = reactive({ email: '', permission: 'read' });
 const keyForm = reactive({ name: '', mailboxId: '', scopes: ['read'], expiresInDays: 365 });
+const keyScopes = [
+  { id: 'read', label: '读取', description: '查看邮件、验证码和附件。' },
+  { id: 'send', label: '发信', description: '通过有发信权限的邮箱发送邮件。' },
+  { id: 'manage', label: '管理', description: '包含读取权限，不包含发信权限。' }
+];
+function keyStatus(key) {
+  if (key.revoked_at) return '已撤销';
+  return key.expires_at && Date.parse(key.expires_at) <= Date.now() ? '已过期' : '有效';
+}
 const mailboxForm = reactive({ label: '', password: '', expiresAt: '', permanent: false, disabled: false });
 const user = computed(() => ({
   email: appState.session?.userEmail || '邮箱专用会话',
@@ -257,11 +267,15 @@ async function createKey() {
   finally { saving.value = ''; }
 }
 async function revokeKey(key) {
+  if (!key || saving.value) return;
+  saving.value = 'revoke-key';
   try {
     await api(`/api/keys/${key.id}`, { method: 'DELETE' });
+    keyToRevoke.value = null;
     await loadKeys();
     toast('API Key 已撤销');
   } catch (error) { toastError(error); }
+  finally { saving.value = ''; }
 }
 function toggleScope(scope) {
   keyForm.scopes = keyForm.scopes.includes(scope) ? keyForm.scopes.filter((item) => item !== scope) : [...keyForm.scopes, scope];
@@ -398,18 +412,43 @@ onMounted(refreshAll);
         <section v-if="activeTab === 'developer'" class="settings-section stack">
           <div v-if="!isUserAccount" class="card settings-card"><EmptyState title="需要使用账户登录" text="邮箱专用会话不能创建 API Key。请先从账户登录。" /></div>
           <template v-else>
-            <div class="card settings-card">
-              <div class="section-heading"><div><span class="eyebrow">API ACCESS</span><h2>创建 API Key</h2><p>用于脚本、CLI 或自有系统接入。密钥只显示一次。</p></div><KeyRound :size="22" /></div>
-              <form class="stack" @submit.prevent="createKey">
-                <div class="form-grid"><label class="field"><span>密钥名称</span><input v-model.trim="keyForm.name" class="input" maxlength="80" placeholder="例如：监控脚本" required></label><label class="field"><span>限定邮箱（可选）</span><select v-model="keyForm.mailboxId" class="select"><option value="">账户下全部邮箱</option><option v-for="box in mailboxes" :key="box.id" :value="box.id">{{ box.address }}</option></select></label></div>
-                <div class="field"><span class="field-label">权限范围</span><div class="scope-row"><label v-for="scope in ['read','send','manage']" :key="scope" class="scope-chip" :class="{ active: keyForm.scopes.includes(scope) }"><input type="checkbox" :checked="keyForm.scopes.includes(scope)" @change="toggleScope(scope)"><span>{{ scope }}</span></label></div></div>
-                <div class="form-grid"><label class="field"><span>有效期（天）</span><input v-model.number="keyForm.expiresInDays" class="input" type="number" min="1" max="3650"></label><div class="alert">阅读权限只读邮件；发送权限允许发信；管理权限可修改邮箱和别名。</div></div>
-                <button class="btn primary" type="submit" :disabled="saving === 'key' || !keyForm.scopes.length"><Plus :size="15" />{{ saving === 'key' ? '正在创建…' : '创建密钥' }}</button>
+            <div class="card settings-card api-card">
+              <div class="section-heading"><div><span class="eyebrow">API ACCESS</span><h2>创建 API 密钥</h2><p>用于脚本、CLI 或自有系统接入。只授予接入所需的权限。</p></div><KeyRound :size="22" /></div>
+              <form class="api-key-form" @submit.prevent="createKey">
+                <div class="api-key-fields">
+                  <label class="field"><span>密钥名称</span><input v-model.trim="keyForm.name" class="input" maxlength="80" placeholder="例如：监控脚本" required></label>
+                  <label class="field"><span>限定邮箱</span><select v-model="keyForm.mailboxId" class="select"><option value="">不限定邮箱</option><option v-for="box in mailboxes" :key="box.id" :value="box.id">{{ box.address }}</option></select></label>
+                  <label class="field"><span>有效期（天）</span><input v-model.number="keyForm.expiresInDays" class="input" type="number" min="1" max="3650" required></label>
+                </div>
+                <fieldset class="api-scopes">
+                  <legend>权限范围</legend>
+                  <div class="api-scope-grid">
+                    <label v-for="scope in keyScopes" :key="scope.id" class="api-scope" :class="{ active: keyForm.scopes.includes(scope.id) }">
+                      <input type="checkbox" :checked="keyForm.scopes.includes(scope.id)" @change="toggleScope(scope.id)">
+                      <span><strong>{{ scope.label }} <code>{{ scope.id }}</code></strong><small>{{ scope.description }}</small></span>
+                    </label>
+                  </div>
+                </fieldset>
+                <div class="api-form-footer">
+                  <p><ShieldCheck :size="16" />完整密钥仅在创建时显示一次，请妥善保存。</p>
+                  <button class="btn primary" type="submit" :disabled="!!saving || !keyForm.scopes.length"><Plus :size="15" />{{ saving === 'key' ? '正在创建…' : '创建密钥' }}</button>
+                </div>
               </form>
             </div>
-            <div class="card settings-card">
-              <div class="section-heading"><div><span class="eyebrow">ACTIVE KEYS</span><h2>已有密钥</h2></div><KeyRound :size="21" /></div>
-              <div v-if="apiKeys.length" class="table-wrap"><table class="data-table"><thead><tr><th>名称</th><th>范围</th><th>邮箱</th><th>最后使用</th><th>到期</th><th></th></tr></thead><tbody><tr v-for="key in apiKeys" :key="key.id"><td><strong>{{ key.name }}</strong><small class="block muted mono">{{ key.prefix }}…</small></td><td><span v-for="scope in key.scopes" :key="scope" class="pill">{{ scope }}</span></td><td>{{ key.mailbox_address || '全部' }}</td><td>{{ key.last_used_at ? formatDate(key.last_used_at) : '从未' }}</td><td>{{ formatDate(key.expires_at) }}</td><td class="action-cell"><div class="actions"><button class="btn danger sm" type="button" @click="revokeKey(key)">撤销</button></div></td></tr></tbody></table></div>
+            <div class="card settings-card api-card">
+              <div class="section-heading"><div><span class="eyebrow">API KEYS</span><h2>已有密钥</h2><p>查看密钥的使用记录与有效期。</p></div><KeyRound :size="21" /></div>
+              <ul v-if="apiKeys.length" class="api-key-list">
+                <li v-for="key in apiKeys" :key="key.id" class="api-key-item">
+                  <div class="api-key-summary"><strong>{{ key.name }}</strong><code>{{ key.prefix }}…</code></div>
+                  <dl class="api-key-meta">
+                    <div><dt>权限</dt><dd class="api-key-pills"><span v-for="scope in key.scopes" :key="scope" class="pill">{{ scope }}</span></dd></div>
+                    <div><dt>邮箱</dt><dd>{{ key.mailbox_address || '不限定' }}</dd></div>
+                    <div><dt>最后使用</dt><dd>{{ formatDate(key.last_used_at) || '从未' }}</dd></div>
+                    <div><dt>到期</dt><dd>{{ formatDate(key.expires_at, { time: false }) || '无期限' }}</dd></div>
+                  </dl>
+                  <div class="api-key-actions"><span class="pill" :class="{ green: keyStatus(key) === '有效' }">{{ keyStatus(key) }}</span><button v-if="!key.revoked_at" class="btn danger sm" type="button" :aria-label="`撤销密钥 ${key.name}`" @click="keyToRevoke = key">撤销</button></div>
+                </li>
+              </ul>
               <EmptyState v-else title="还没有 API Key" text="创建后可用于自动化收发信与邮箱管理。" />
             </div>
           </template>
@@ -419,6 +458,7 @@ onMounted(refreshAll);
 
     <ConfirmDialog v-if="confirmDelete" title="删除这个邮箱？" message="邮箱会被停用并移出工作台，现有登录会话立即失效。邮件数据保留在数据库中，管理员可在备份恢复时找回。" confirm-text="删除邮箱" danger :busy="saving === 'delete'" @close="confirmDelete = false" @confirm="removeMailbox" />
     <ConfirmDialog v-if="memberToRemove" title="移除协作成员？" :message="`${memberToRemove.display_name || memberToRemove.email} 将立即失去这个邮箱的访问权限。`" confirm-text="移除成员" danger :busy="saving === 'member-remove'" @close="memberToRemove = null" @confirm="removeMember" />
+    <ConfirmDialog v-if="keyToRevoke" title="撤销这把 API 密钥？" :message="`「${keyToRevoke.name}」将立即失效，撤销后无法恢复。`" confirm-text="撤销密钥" danger :busy="saving === 'revoke-key'" @close="keyToRevoke = null" @confirm="revokeKey(keyToRevoke)" />
     <div v-if="newKey" class="modal-backdrop" @mousedown.self="newKey = null">
       <section class="card key-reveal" role="dialog" aria-modal="true" aria-label="API Key 已创建">
         <div class="section-heading"><div><span class="eyebrow">COPY IT NOW</span><h2>API Key 已创建</h2></div><KeyRound :size="23" /></div>
@@ -505,9 +545,32 @@ onMounted(refreshAll);
 .binding-list { display: grid; gap: 7px; }
 .binding-list > div { padding: 10px 12px; display: flex; align-items: center; gap: 10px; border: 1px solid var(--line); border-radius: 8px; }
 .binding-list span { flex: 1; }
-.scope-row { display: flex; flex-wrap: wrap; gap: 7px; }
-.scope-chip { padding: 7px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--muted); font-size: 10px; }
-.scope-chip.active { border-color: var(--primary); color: var(--primary); background: var(--primary-soft); }
+.api-card .section-heading p { font-size: 13px; }
+.api-card .section-heading > svg { flex: 0 0 auto; }
+.api-key-form { display: grid; gap: 20px; }
+.api-key-fields, .api-scope-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.api-key-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(100px, .42fr); }
+.api-key-fields .field { min-width: 0; }
+.api-scopes { min-width: 0; margin: 0; padding: 0; border: 0; }
+.api-scopes legend { margin-bottom: 8px; padding: 0; font-weight: 650; }
+.api-scope { display: flex; align-items: flex-start; gap: 9px; padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-2); cursor: pointer; }
+.api-scope input { flex: 0 0 auto; margin: 4px 0 0; accent-color: var(--primary); }
+.api-scope strong, .api-scope small { display: block; }
+.api-scope code { margin-left: 3px; color: var(--muted); font-size: 11px; }
+.api-scope small { margin-top: 3px; color: var(--ink-soft); font-size: 12px; }
+.api-scope.active { border-color: var(--primary); background: var(--primary-soft); }
+.api-form-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
+.api-form-footer p { display: flex; align-items: center; gap: 7px; margin: 0; color: var(--muted); font-size: 13px; }
+.api-form-footer svg { flex: 0 0 auto; }
+.api-key-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.api-key-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 11px 14px; padding: 13px 15px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }
+.api-key-summary, .api-key-meta > div { min-width: 0; overflow-wrap: anywhere; }
+.api-key-summary code { display: block; color: var(--muted); font-size: 12px; }
+.api-key-meta { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) repeat(2, minmax(0, 1fr)); gap: 10px; margin: 0; padding-top: 10px; border-top: 1px solid var(--line-soft); }
+.api-key-meta dt { color: var(--muted); font-size: 11px; }
+.api-key-meta dd { margin: 2px 0 0; font-size: 13px; }
+.api-key-pills, .api-key-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.api-key-actions { grid-area: 1 / 2; }
 .key-reveal { width: min(680px, calc(100vw - 32px)); max-height: calc(100vh - 32px); padding: 24px; overflow: auto; }
 .key-code { width: 100%; padding: 16px; border: 1px solid var(--primary); color: var(--primary); font-size: 13px; text-align: left; cursor: copy; }
 .empty-mini { padding: 20px; border: 1px dashed var(--line); color: var(--muted); text-align: center; }
@@ -534,5 +597,8 @@ onMounted(refreshAll);
   .permission-select { width: calc(100% - 42px); margin-left: 44px; }
   .telegram-hero { align-items: flex-start; }
   .bot-command-grid { grid-template-columns: 1fr; }
+  .api-key-fields, .api-scope-grid { grid-template-columns: 1fr; }
+  .api-key-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .api-form-footer .btn { width: 100%; }
 }
 </style>

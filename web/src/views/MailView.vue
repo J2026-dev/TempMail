@@ -14,7 +14,7 @@ import MailHtmlBody from '../components/MailHtmlBody.vue';
 import { api } from '../lib/api.js';
 import { appState, loadAppState } from '../lib/store.js';
 import { toast, toastError } from '../lib/toast.js';
-import { bytes, formatDate, relativeTime } from '../lib/format.js';
+import { bytes, formatDate, formatRecipients, relativeTime } from '../lib/format.js';
 
 const route = useRoute();
 const router = useRouter();
@@ -65,6 +65,8 @@ const canCreateMailbox = computed(() => Boolean(appState.session?.userId || !app
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / 40)));
 const allChecked = computed(() => messages.value.length > 0 && selectedIds.value.length === messages.value.length);
 const currentFolder = computed(() => folders.find((item) => item.id === activeFolder.value));
+const recipientLabel = computed(() => formatRecipients(selected.value?.to_addresses, { includeNames: true }) || activeMailbox.value?.address || '—');
+const ccLabel = computed(() => formatRecipients(selected.value?.cc_addresses, { includeNames: true }));
 const emptyCopy = computed(() => {
   if (search.value) return { title: '没有匹配的邮件', text: '换个关键词试试，或清空搜索条件。' };
   if (!canReceive.value && ['inbox', 'starred'].includes(activeFolder.value)) return { title: '该邮箱已关闭收信', text: '历史邮件仍可阅读；如需接收新邮件，请联系管理员重新开启收信权限。' };
@@ -110,7 +112,7 @@ async function loadMessages({ silent = false, autoOpen = false } = {}) {
       sentRows.value = rows || [];
       const filtered = isDraftFolder.value ? sentRows.value.filter((item) => item.status === 'draft') : sentRows.value;
       messages.value = search.value.trim()
-        ? filtered.filter((item) => `${item.subject} ${item.from_address} ${(item.to_addresses || []).join(' ')}`.toLowerCase().includes(search.value.trim().toLowerCase()))
+        ? filtered.filter((item) => `${item.subject} ${item.from_address} ${formatRecipients(item.to_addresses, { includeNames: true })}`.toLowerCase().includes(search.value.trim().toLowerCase()))
         : filtered;
       total.value = messages.value.length;
       page.value = 1;
@@ -440,7 +442,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
             <label v-if="canModify && !isSentFolder" class="row-check" @click.stop><input type="checkbox" :checked="selectedIds.includes(item.id)" @change="toggleSelect(item.id)"></label>
             <div class="message-row-main">
               <div class="message-row-top">
-                <strong>{{ isSentFolder ? `致：${(item.to_addresses || []).join(', ')}` : (item.from_name || item.from_address) }}</strong>
+                <strong>{{ isSentFolder ? `致：${formatRecipients(item.to_addresses, { includeNames: true })}` : (item.from_name || item.from_address) }}</strong>
                 <time>{{ formatDate(item.received_at || item.created_at) }}</time>
               </div>
               <div class="message-subject">
@@ -495,8 +497,8 @@ onBeforeUnmount(() => window.clearInterval(timer));
           <h1>{{ selected.subject || '(无主题)' }}</h1>
           <div class="reader-addresses">
             <div><span>发件人</span><strong>{{ selected.from_name ? `${selected.from_name} <${selected.from_address}>` : selected.from_address }}</strong></div>
-            <div><span>收件人</span><strong>{{ (selected.to_addresses || []).join(', ') || activeMailbox?.address }}</strong></div>
-            <div v-if="selected.cc_addresses?.length"><span>抄送</span><strong>{{ selected.cc_addresses.join(', ') }}</strong></div>
+            <div><span>收件人</span><strong>{{ recipientLabel }}</strong></div>
+            <div v-if="ccLabel"><span>抄送</span><strong>{{ ccLabel }}</strong></div>
             <div><span>时间</span><strong>{{ formatDate(selected.received_at || selected.sent_at || selected.created_at) }}</strong></div>
           </div>
 
@@ -677,7 +679,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
 .reader-addresses { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px 18px; padding: 13px; border: 1px solid var(--line-soft); border-radius: 9px; background: var(--surface-2); }
 .reader-addresses div { min-width: 0; }
 .reader-addresses span { display: block; color: var(--muted); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
-.reader-addresses strong { display: block; margin-top: 3px; overflow: hidden; font-size: 12px; white-space: nowrap; text-overflow: ellipsis; }
+.reader-addresses strong { display: block; margin-top: 3px; font-size: 13px; overflow-wrap: anywhere; }
 .code-callout, .magic-callout { margin-top: 14px; padding: 12px 13px; display: flex; align-items: center; gap: 12px; border: 1px solid color-mix(in srgb, var(--primary) 28%, var(--line)); border-radius: 9px; background: var(--primary-soft); }
 .code-callout div, .magic-callout div { min-width: 0; flex: 1; }
 .code-callout span, .magic-callout span { color: var(--muted); font-size: 9px; }
