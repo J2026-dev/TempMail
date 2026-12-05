@@ -11,6 +11,7 @@ import { audit } from '../audit.js';
 import { config } from '../config.js';
 import { assertMailboxCanSend } from '../mailbox-permissions.js';
 import { renderMailHtml, sanitizeOutboundHtml, sendInlineImage } from '../mail/html.js';
+import { remoteImagePath } from '../mail/remote-images.js';
 import { extractStoredVerificationCode, recoverInlineMailHtml } from '../mail/parser.js';
 
 const router = express.Router();
@@ -112,7 +113,7 @@ router.get('/:mailboxId/messages/:messageId', asyncRoute(async (req, res) => {
     await query('UPDATE messages SET verification_code=$1 WHERE id=$2', [parsedCode, mail.id]);
   }
   const html = await recoverInlineMailHtml(mail.html_body, raw, mail.attachments);
-  sendData(res, { ...mail, html_body: renderMailHtml(html, mail.attachments, (id) => `/api/${mailbox.id}/attachments/${id}?inline=1`), tags: tags.rows.map((x) => x.tag) });
+  sendData(res, { ...mail, html_body: renderMailHtml(html, mail.attachments, (id) => `/api/${mailbox.id}/attachments/${id}?inline=1`, (url) => remoteImagePath(url, req.session?.id)), tags: tags.rows.map((x) => x.tag) });
 }));
 
 router.patch('/:mailboxId/messages/:messageId', asyncRoute(async (req, res) => {
@@ -306,7 +307,7 @@ router.get('/:mailboxId/sent/:sentId', asyncRoute(async (req, res) => {
       FROM sent_messages sm LEFT JOIN outbound_queue q ON q.sent_message_id=sm.id WHERE sm.id=$1 AND sm.mailbox_id=$2`, [req.params.sentId, mailbox.id]);
   if (!rows[0]) throw new ApiError(404, '发件记录不存在', 'not_found');
   const mail = rows[0];
-  sendData(res, { ...mail, html_body: renderMailHtml(mail.html_body, mail.attachments, (id) => `/api/${mailbox.id}/sent-attachments/${id}?inline=1`) });
+  sendData(res, { ...mail, html_body: renderMailHtml(mail.html_body, mail.attachments, (id) => `/api/${mailbox.id}/sent-attachments/${id}?inline=1`, (url) => remoteImagePath(url, req.session?.id)) });
 }));
 
 

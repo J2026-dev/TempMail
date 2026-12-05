@@ -101,11 +101,11 @@ const system = reactive({
   app_name: '', registration_enabled: false, anonymous_mailbox_enabled: true,
   temp_mailbox_ttl_hours: 24, max_mailbox_per_user: 10, max_message_size_mb: 15,
   outbound_enabled: true, outbound_daily_limit: 100,
-  default_mailbox_can_send: true, default_mailbox_can_receive: true
+  default_mailbox_can_send: true, default_mailbox_can_receive: true, mail_auto_load_remote_images: false
 });
 const telegram = reactive({
   enabled: false, chatId: '', privilegedUserIds: '', defaultMailboxMode: 'temporary', defaultTtlHours: 24,
-  autoSummarizeLongMail: false, token: '', botUsername: '', tokenConfigured: false
+  autoSummarizeLongMail: false, forwardRemoteImages: false, token: '', botUsername: '', tokenConfigured: false
 });
 const backupForm = reactive({
   enabled: false, encryptionEnabled: false, location: 'local', schedule: '03:00', retentionDays: 14,
@@ -162,11 +162,13 @@ function hydrateSettings(data) {
     outbound_enabled: Boolean(values.outbound_enabled ?? true),
     outbound_daily_limit: Number(values.outbound_daily_limit || 100),
     default_mailbox_can_send: values.default_mailbox_can_send !== false,
-    default_mailbox_can_receive: values.default_mailbox_can_receive !== false
+    default_mailbox_can_receive: values.default_mailbox_can_receive !== false,
+    mail_auto_load_remote_images: values.mail_auto_load_remote_images === true
   });
   Object.assign(telegram, {
     enabled: Boolean(values.telegram_enabled),
     autoSummarizeLongMail: values.telegram_auto_summarize_long_mail === true,
+    forwardRemoteImages: values.telegram_forward_remote_images === true,
     chatId: values.telegram_global_chat_id || '',
     privilegedUserIds: Array.isArray(values.telegram_privileged_user_ids)
       ? values.telegram_privileged_user_ids.join('\n')
@@ -435,8 +437,10 @@ async function saveSystem() {
       outbound_enabled: system.outbound_enabled,
       outbound_daily_limit: Number(system.outbound_daily_limit),
       default_mailbox_can_send: system.default_mailbox_can_send,
-      default_mailbox_can_receive: system.default_mailbox_can_receive
+      default_mailbox_can_receive: system.default_mailbox_can_receive,
+      mail_auto_load_remote_images: system.mail_auto_load_remote_images
     } });
+    appState.meta.autoLoadRemoteImages = system.mail_auto_load_remote_images;
     toast('系统设置已保存');
     await loadSettings();
   } catch (error) { toastError(error); }
@@ -448,6 +452,7 @@ async function saveTelegram() {
     const body = {
       telegram_enabled: telegram.enabled,
       telegram_auto_summarize_long_mail: telegram.autoSummarizeLongMail,
+      telegram_forward_remote_images: telegram.forwardRemoteImages,
       telegram_global_chat_id: telegram.chatId.trim(),
       telegram_privileged_user_ids: telegram.privilegedUserIds,
       telegram_default_mailbox_mode: telegram.defaultMailboxMode
@@ -1188,6 +1193,10 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
               <div class="actions"><button class="btn primary" type="button" :disabled="busy === 'ai-settings'" @click="saveAiSettings"><LoaderCircle v-if="busy === 'ai-settings'" class="spin" :size="15" /><Save v-else :size="15" />保存 AI 设置</button><button class="btn" type="button" :disabled="aiModelsLoading" @click="loadAiModels"><LoaderCircle v-if="aiModelsLoading" class="spin" :size="15" /><RefreshCw v-else :size="15" />读取模型列表</button><button class="btn" type="button" :disabled="busy === 'ai-test'" @click="testAi"><LoaderCircle v-if="busy === 'ai-test'" class="spin" :size="15" /><Play v-else :size="15" />测试连接</button></div>
             </div>
           </section>
+          <section class="card settings-card">
+            <div class="panel-head"><div><span class="eyebrow">MAIL DISPLAY</span><h2>邮件图片</h2></div><Eye :size="19" /></div>
+            <label class="toggle-row"><span><strong>默认加载远程图片</strong><small>适用于普通邮箱和管理后台。加载远程图片可能让发件方知道邮件已被打开。</small></span><input v-model="system.mail_auto_load_remote_images" type="checkbox" class="switch"></label>
+          </section>
           <div class="settings-actions"><button class="btn primary" type="submit" :disabled="busy === 'system'"><LoaderCircle v-if="busy === 'system'" class="spin" :size="15" /><ShieldCheck v-else :size="15" />保存系统设置</button></div>
         </form>
       </section>
@@ -1200,6 +1209,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
               <label class="toggle-row"><span><strong>启用 Telegram 通知</strong><small>新邮件、验证码、发信失败等事件可推送到聊天。</small></span><input v-model="telegram.enabled" type="checkbox" class="switch"></label>
               <label class="field"><span>Bot Token <span v-if="telegram.tokenConfigured" class="pill green">已配置</span></span><input v-model.trim="telegram.token" class="input mono" type="password" autocomplete="new-password" placeholder="留空则保持现有 Token"></label>
               <label class="toggle-row"><span><strong>超长邮件自动用 AI 总结</strong><small>每封邮件最多推送一条。启用后，超长邮件正文会发送至「系统设置 → AI 邮件助手」配置的服务；AI 未启用或失败时显示正文开头。</small></span><input v-model="telegram.autoSummarizeLongMail" type="checkbox" class="switch"></label>
+              <label class="toggle-row"><span><strong>把外链图片也作为文件转发</strong><small>邮件自带的图片会作为文件发送。开启后，服务器也会尝试下载邮件里的外链图片，可能触发发件方的追踪。</small></span><input v-model="telegram.forwardRemoteImages" type="checkbox" class="switch"></label>
               <label class="field"><span>全局通知 Chat ID</span><input v-model.trim="telegram.chatId" class="input mono" placeholder="例如 123456789 或 -100..."></label>
               <label class="field"><span>特权用户 Telegram User ID</span><textarea v-model="telegram.privilegedUserIds" class="input textarea mono" rows="4" maxlength="2000" placeholder="每行一个数字 ID，例如：&#10;123456789&#10;987654321"></textarea><small>支持换行、逗号或分号分隔，仅接受数字 Telegram User ID。关闭匿名邮箱创建后，这些用户仍可通过 /new 创建；全局 Chat 自动拥有相同权限。</small></label>
               <div class="form-grid paired-fields">

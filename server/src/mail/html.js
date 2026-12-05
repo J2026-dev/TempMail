@@ -16,7 +16,7 @@ export function sendInlineImage(res, attachment) {
   return res.send(attachment.data);
 }
 
-function webImageUrl(value) {
+export function webImageUrl(value) {
   const source = String(value || '').trim();
   try {
     const url = new URL(source.startsWith('//') ? 'https:' + source : source);
@@ -92,7 +92,7 @@ export function sanitizeMailHtml(value, options = {}) {
   if (!value) return null;
   const {
     blockRemoteImages = true,
-    inlineImageUrl,
+    inlineImageUrl, remoteImageUrl,
     maxLength = MAX_HTML_BYTES
   } = options;
 
@@ -121,7 +121,7 @@ export function sanitizeMailHtml(value, options = {}) {
         const { src, 'data-blocked-src': blocked, ...attributes } = attribs;
         const sourceUrl = String(src || '').trim();
         const remote = webImageUrl(sourceUrl || blocked);
-        if (remote) return { tagName, attribs: { ...attributes, ...(blockRemoteImages ? { 'data-blocked-src': remote } : { src: remote }) } };
+        if (remote) return { tagName, attribs: { ...attributes, ...(blockRemoteImages ? { 'data-blocked-src': remoteImageUrl ? remoteImageUrl(remote) : remote } : { src: remote }) } };
         if (/^cid:/i.test(sourceUrl)) {
           const resolved = inlineImageUrl ? inlineImageUrl(contentId(sourceUrl.slice(4))) : sourceUrl;
           if (resolved) return { tagName, attribs: { ...attributes, src: resolved } };
@@ -134,11 +134,20 @@ export function sanitizeMailHtml(value, options = {}) {
   }).slice(0, maxLength);
 }
 
-export function renderMailHtml(value, attachments, attachmentPath) {
+export function renderMailHtml(value, attachments, attachmentPath, remoteImageUrl) {
   const images = new Map((attachments || [])
     .filter((item) => item.content_id && inlineImageType(item.content_type))
     .map((item) => [contentId(item.content_id), attachmentPath(item.id)]));
-  return sanitizeMailHtml(value, { inlineImageUrl: (cid) => images.get(cid) });
+  return sanitizeMailHtml(value, { inlineImageUrl: (cid) => images.get(cid), remoteImageUrl });
+}
+
+export function collectRemoteImageUrls(value, limit = 8) {
+  const urls = new Set();
+  sanitizeMailHtml(value, { remoteImageUrl: (url) => {
+    if (urls.size < limit) urls.add(url);
+    return '';
+  } });
+  return [...urls];
 }
 
 export function sanitizeOutboundHtml(value) {
@@ -157,14 +166,14 @@ function htmlAttributeValue(attributes, name) {
   return htmlAttribute(match?.[1] ?? match?.[2] ?? match?.[3] ?? '');
 }
 
-function readableLink(attributes, innerHtml) {
+function readableLink(attributes, innerHtml, includeLinks) {
   const href = htmlAttributeValue(attributes, 'href');
   let safeHref = '';
   try {
     if (SAFE_LINK_PROTOCOLS.has(new URL(href, 'https://tempmail.invalid').protocol)) safeHref = href;
   } catch {}
   const label = htmlAttribute(String(innerHtml || '').replace(/<[^>]*>/g, ' '));
-  if (!safeHref) return label;
+  if (!safeHref || !includeLinks) return label;
   const bareHref = safeHref.replace(/^mailto:/i, '');
   if (!label || label === bareHref || label === safeHref) return label || bareHref;
   return `${label} (${safeHref})`;
@@ -175,11 +184,12 @@ function readableLink(attributes, innerHtml) {
  * Links, images and table cells need explicit separators: stripping tags alone
  * loses action URLs or merges adjacent columns into an unreadable sentence.
  */
-export function htmlToText(value) {
+export function htmlToText(value, { includeLinks = true, includeImages = true } = {}) {
   if (!value) return '';
   const withReadableBlocks = String(value)
-    .replace(/<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi, (_, attributes, innerHtml) => readableLink(attributes, innerHtml))
+    .replace(/<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi, (_, attributes, innerHtml) => readableLink(attributes, innerHtml, includeLinks))
     .replace(/<img\b([^>]*?)\/?\s*>/gi, (_, attributes) => {
+      if (!includeImages) return ' ';
       const alt = htmlAttributeValue(attributes, 'alt');
       return alt ? ` [图片：${alt}] ` : ' [图片] ';
     })

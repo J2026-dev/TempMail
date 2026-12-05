@@ -14,6 +14,7 @@ import { hashAddressPassword, verifyAddressPassword, verifyUserPassword } from '
 import {
   buildTelegramNewMailMessages,
   buildTelegramNewMailText,
+  cleanTelegramForwardText,
   prepareTelegramMailNotification,
   normalizeTelegramMailText
 } from '../src/telegram.js';
@@ -198,7 +199,7 @@ test('HTML mail text keeps action links and separates table cells', () => {
   assert.match(text, /https:\/\/example\.com\/login\?token=a&amp;b=2/);
 });
 
-test('Telegram mail HTML keeps links and does not split Due Date', () => {
+test('Telegram mail keeps link labels without URLs and does not split Due Date', () => {
   const messages = buildTelegramNewMailMessages({
     address: 'demo@example.com',
     subject: '账单提醒',
@@ -208,8 +209,19 @@ test('Telegram mail HTML keeps links and does not split Due Date', () => {
   const combined = messages.join('\n');
   assert.match(combined, /Due Date: 2026-12-31/);
   assert.doesNotMatch(combined, /Due\nDate:/);
-  assert.match(combined, /付款页面 \(https:\/\/example\.com\/pay\?id=42\)/);
+  assert.match(combined, /付款页面/);
+  assert.doesNotMatch(combined, /https?:|href=/);
   assert.match(combined, /金额 · ¥42/);
+});
+
+test('Telegram forwarding omits long tracking URLs and plaintext image placeholders', () => {
+  const link = 'http://example.com/go/news/' + 'AbC9'.repeat(1100);
+  const body = '域名搜索 (' + link + ')\n[image: Banner] <' + link + '>\n' + link + '\n账户有效期为 30 天。';
+  const [message] = buildTelegramNewMailMessages({ text_body: body });
+  assert.doesNotMatch(message, /https?:|AbC9|Banner|此处仅显示开头/);
+  assert.match(message, /域名搜索/);
+  assert.match(message, /账户有效期为 30 天。/);
+  assert.equal(cleanTelegramForwardText('[付款](https://example.com/pay?id=42)'), '付款');
 });
 
 test('verification code extraction handles localized mail', () => {
@@ -271,7 +283,7 @@ test('telegram forwarding prefers complete HTML and cleans mail artifacts', () =
   });
   const combined = messages.join('\n');
   assert.match(combined, /末尾内容-COMPLETE/);
-  assert.match(combined, /\[图片：Logo\]/);
+  assert.doesNotMatch(combined, /\[图片|Logo/);
   assert.doesNotMatch(combined, /\[image:|&lt;https:\/\/example\.com|&#x9a8c;/i);
   assert.match(combined, /发件人: Example[^\n]*\n/);
   assert.match(combined, /Date: 2026-12-05\n/);

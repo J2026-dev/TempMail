@@ -9,6 +9,7 @@ import { loadSession } from './auth.js';
 import { asyncRoute, clientIp, originGuard, csrfGuard } from './http.js';
 import { getSetting } from './settings.js';
 import { bootstrap } from './bootstrap.js';
+import { registerRemoteImageRoute } from './mail/remote-images.js';
 import { createSmtpServer } from './mail/smtp.js';
 import { startOutboundWorker, stopOutboundWorker } from './mail/queue.js';
 import { TelegramService } from './telegram.js';
@@ -47,7 +48,7 @@ function securityHeaders(req, res, next) {
     "default-src 'self'",
     "script-src 'self'",
     "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' https: data: blob:",
+    "img-src 'self' data: blob:",
     "font-src 'self' data:",
     "connect-src 'self'",
     "object-src 'none'",
@@ -83,11 +84,12 @@ app.get('/health', asyncRoute(async (req, res) => {
 }));
 
 app.get('/api/meta', asyncRoute(async (req, res) => {
-  const [appName, setupCompleted, registrationEnabled, anonymousEnabled] = await Promise.all([
+  const [appName, setupCompleted, registrationEnabled, anonymousEnabled, autoLoadRemoteImages] = await Promise.all([
     getSetting('app_name', config.appName),
     getSetting('setup_completed', false),
     getSetting('registration_enabled', false),
-    getSetting('anonymous_mailbox_enabled', true)
+    getSetting('anonymous_mailbox_enabled', true),
+    getSetting('mail_auto_load_remote_images', false)
   ]);
   res.json({
     ok: true,
@@ -96,6 +98,7 @@ app.get('/api/meta', asyncRoute(async (req, res) => {
       setupCompleted: Boolean(setupCompleted),
       registrationEnabled: Boolean(registrationEnabled),
       anonymousEnabled: Boolean(anonymousEnabled),
+      autoLoadRemoteImages: autoLoadRemoteImages === true,
       maxUploadMb: config.maxUploadMb,
       version: config.version,
       publicUrl: config.publicUrl
@@ -106,6 +109,7 @@ app.get('/api/meta', asyncRoute(async (req, res) => {
 app.use(loadSession);
 app.use('/api/site', siteRoutes);
 app.use('/api', siteAccessGuard);
+registerRemoteImageRoute(app);
 app.use('/api/agent', agentRoutes);
 app.use('/api', csrfGuard);
 app.use('/api/auth', authRoutes);

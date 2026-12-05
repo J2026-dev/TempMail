@@ -21,6 +21,7 @@ import {
 } from '../backup/service.js';
 import { migrateCloudflareBackup } from '../migration/cloudflare.js';
 import { renderMailHtml, sendInlineImage } from '../mail/html.js';
+import { remoteImagePath } from '../mail/remote-images.js';
 import { extractStoredVerificationCode, recoverInlineMailHtml } from '../mail/parser.js';
 
 const router = express.Router();
@@ -513,7 +514,7 @@ router.get('/mailboxes/:id/messages/:messageId', asyncRoute(async (req, res) => 
     await query('UPDATE messages SET verification_code=$1 WHERE id=$2', [parsedCode, mail.id]);
   }
   const html = await recoverInlineMailHtml(html_body, raw, mail.attachments);
-  const safeHtmlBody = renderMailHtml(html, mail.attachments, (id) => `/api/admin/mailboxes/${mail.mailbox_id}/messages/${mail.id}/attachments/${id}?inline=1`);
+  const safeHtmlBody = renderMailHtml(html, mail.attachments, (id) => `/api/admin/mailboxes/${mail.mailbox_id}/messages/${mail.id}/attachments/${id}?inline=1`, (url) => remoteImagePath(url, req.session?.id));
   sendData(res, { ...mail, html_body: safeHtmlBody, tags: tags.rows.map((x) => x.tag) });
 }));
 
@@ -554,7 +555,7 @@ router.get('/mailboxes/:id/sent/:sentId', asyncRoute(async (req, res) => {
   );
   if (!rows[0]) throw new ApiError(404, '发件记录不存在', 'not_found');
   const mail = rows[0];
-  sendData(res, { ...mail, html_body: renderMailHtml(mail.html_body, mail.attachments, (id) => `/api/admin/mailboxes/${mail.mailbox_id}/sent/${mail.id}/attachments/${id}?inline=1`) });
+  sendData(res, { ...mail, html_body: renderMailHtml(mail.html_body, mail.attachments, (id) => `/api/admin/mailboxes/${mail.mailbox_id}/sent/${mail.id}/attachments/${id}?inline=1`, (url) => remoteImagePath(url, req.session?.id)) });
 }));
 
 router.get('/mailboxes/:id/sent/:sentId/attachments/:attachmentId', asyncRoute(async (req, res) => {
@@ -672,8 +673,8 @@ router.delete('/audit/older', asyncRoute(async (req, res) => {
 const settingKeys = [
   'app_name', 'registration_enabled', 'anonymous_mailbox_enabled', 'temp_mailbox_ttl_hours',
   'max_mailbox_per_user', 'max_message_size_mb', 'outbound_enabled', 'outbound_daily_limit',
-  'default_mailbox_can_send', 'default_mailbox_can_receive',
-  'telegram_enabled', 'telegram_global_chat_id', 'telegram_privileged_user_ids', 'telegram_auto_summarize_long_mail',
+  'default_mailbox_can_send', 'default_mailbox_can_receive', 'mail_auto_load_remote_images',
+  'telegram_enabled', 'telegram_global_chat_id', 'telegram_privileged_user_ids', 'telegram_auto_summarize_long_mail', 'telegram_forward_remote_images',
   'telegram_default_mailbox_mode', 'telegram_default_ttl_hours', 'backup_enabled', 'backup_encryption_enabled',
   'webdav_allow_http', 'backup_schedule', 'backup_location', 'backup_retention_days', 'web_domain', 'public_ip',
   'private_site_enabled', 'ai_enabled', 'ai_base_url', 'ai_model', 'ai_system_prompt'
@@ -712,8 +713,10 @@ router.patch('/settings', asyncRoute(async (req, res) => {
     outbound_daily_limit: z.coerce.number().int().min(1).max(10000).optional(),
     default_mailbox_can_send: z.boolean().optional(),
     default_mailbox_can_receive: z.boolean().optional(),
+    mail_auto_load_remote_images: z.boolean().optional(),
     telegram_enabled: z.boolean().optional(),
     telegram_auto_summarize_long_mail: z.boolean().optional(),
+    telegram_forward_remote_images: z.boolean().optional(),
     telegram_global_chat_id: z.string().max(80).optional(),
     telegram_privileged_user_ids: z.union([z.array(z.string().max(30)).max(200), z.string().max(2000)]).optional(),
     telegram_default_mailbox_mode: z.enum(['temporary', 'permanent']).optional(),

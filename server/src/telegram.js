@@ -8,10 +8,14 @@ import { assertMailboxCanSend } from './mailbox-permissions.js';
 import { summarizeEmail, telegramAiPlainText } from './ai.js';
 import { TELEGRAM_COMMANDS, generateTelegramMailboxPrefix, isTelegramPrivileged, parseTelegramNewMailboxArgs, resolveTelegramMailboxSelector } from './telegram-policy.js';
 import { extractStoredVerificationCode } from './mail/parser.js';
-import { htmlToText } from './mail/html.js';
+import { collectRemoteImageUrls, htmlToText } from './mail/html.js';
+import { fetchRemoteMailImage } from './mail/remote-images.js';
+import { selectTelegramImages, telegramImageUpload, TELEGRAM_IMAGE_LIMIT, TELEGRAM_IMAGE_BYTES } from './telegram-images.js';
 
 const TELEGRAM_MESSAGE_LIMIT = 3_900;
 const TELEGRAM_MAX_ACTIVE_AUTO_SUMMARIES = 3;
+const TELEGRAM_MAX_ACTIVE_IMAGE_FORWARDS = 2;
+const TELEGRAM_MAX_WAITING_IMAGE_FORWARDS = 24;
 
 function decodedMailEntity(hex, decimal) {
   const codePoint = Number.parseInt(hex || decimal, hex ? 16 : 10);
@@ -28,13 +32,13 @@ function decodedMailEntity(hex, decimal) {
 function mailBodyForTelegram(item = {}) {
   const text = String(item.text_body || item.textBody || item.text || '').trim();
   const html = String(item.html_body || item.htmlBody || '').trim();
-  const htmlText = html ? htmlToText(html).trim() : '';
+  const htmlText = html ? htmlToText(html, { includeLinks: false, includeImages: false }).trim() : '';
   const preview = String(item.preview || '').trim();
   if (!text) return htmlText || preview;
   if (!htmlText) return text;
 
-  const textScore = normalizeTelegramMailText(text).replace(/\s+/g, '').length;
-  const htmlScore = normalizeTelegramMailText(htmlText).replace(/\s+/g, '').length;
+  const textScore = cleanTelegramForwardText(text).replace(/\s+/g, '').length;
+  const htmlScore = cleanTelegramForwardText(htmlText).replace(/\s+/g, '').length;
   if (textScore < 160 && htmlScore > textScore + 80) return htmlText;
   if (htmlScore > textScore * 1.15) return htmlText;
   return text;
@@ -121,6 +125,16 @@ export function normalizeTelegramMailText(value = '') {
     .trim();
 }
 
+export function cleanTelegramForwardText(value) {
+  return normalizeTelegramMailText(value)
+    .replace(/\[图片(?:[：:][^\]\n]*)?\]/g, '')
+    .replace(/\(\s*(?:https?:\/\/|www\.|mailto:)[^\s()]+\s*\)/gi, '')
+    .replace(/(?:https?:\/\/|www\.|mailto:)[^\s<>"'，。；！？、]+/gi, '')
+    .replace(/[ \t]+$/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 /**
  * Split text before HTML escaping. Telegram counts the final HTML string, so
  * the limit is checked against escaped text rather than raw characters.
@@ -194,11 +208,11 @@ function telegramMailTextWithin(value, limit) {
 }
 
 export async function prepareTelegramMailNotification(item, { summarize } = {}) {
-  const body = normalizeTelegramMailText(mailBodyForTelegram(item));
+  const body = cleanTelegramForwardText(mailBodyForTelegram(item));
   const initial = formatTelegramMailNotification(item, body);
   if (!initial.truncated || !summarize) return initial.text;
   try {
-    const summary = telegramAiPlainText(await summarize({ ...item, text_body: body }));
+    const summary = cleanTelegramForwardText(telegramAiPlainText(await summarize({ ...item, text_body: body })));
     return summary ? formatTelegramMailNotification(item, body, summary).text : initial.text;
   } catch {
     return initial.text;
@@ -219,7 +233,7 @@ function formatTelegramMailNotification(item, body, summary = '') {
 }
 
 export function buildTelegramNewMailMessages(item = {}) {
-  return [formatTelegramMailNotification(item, normalizeTelegramMailText(mailBodyForTelegram(item))).text];
+  return [formatTelegramMailNotification(item, cleanTelegramForwardText(mailBodyForTelegram(item))).text];
 }
 
 export function splitTelegramHtml(value, limit = TELEGRAM_MESSAGE_LIMIT) {
@@ -274,6 +288,8 @@ export class TelegramService {
     this.commandAttempts = new Map();
     this.commandsSynced = false;
     this.activeAutoSummaries = 0;
+    this.activeImageForwards = 0;
+    this.waitingImageForwards = [];
   }
 
   async tokenFromDb() {
@@ -285,8 +301,7 @@ export class TelegramService {
     if (!this.token) throw new Error('Telegram 未配置');
     const response = await fetch(`https://api.telegram.org/bot${this.token}/${method}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
+      ...(payload instanceof FormData ? { body: payload } : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }),
       signal: AbortSignal.timeout(35000)
     });
     const body = await response.json().catch(() => ({}));
@@ -377,7 +392,7 @@ export class TelegramService {
   async notifyNewMessage(item) {
     if (!this.token) return;
     const { rows } = await query('SELECT telegram_user_id FROM telegram_links WHERE mailbox_id=$1 AND notify_enabled=true', [item.mailboxId]);
-    const settings = await getSettings(['telegram_enabled', 'telegram_global_chat_id', 'telegram_auto_summarize_long_mail', 'ai_enabled']);
+    const settings = await getSettings(['telegram_enabled', 'telegram_global_chat_id', 'telegram_auto_summarize_long_mail', 'telegram_forward_remote_images', 'ai_enabled']);
     if (settings.telegram_enabled !== true) return;
     const global = settings.telegram_global_chat_id;
     const targets = new Set(rows.map((row) => String(row.telegram_user_id)));
@@ -415,7 +430,61 @@ export class TelegramService {
         }
       : undefined;
     const text = await prepareTelegramMailNotification(mail, { summarize });
-    for (const target of targets) await this.send(target, text);
+    const sent = [];
+    for (const target of targets) {
+      try {
+        const result = await this.api('sendMessage', { chat_id: target, text, parse_mode: 'HTML', disable_web_page_preview: true });
+        sent.push([target, result?.message_id]);
+      } catch { console.warn('[telegram] 新邮件正文发送失败'); }
+    }
+    if (!sent.length || !messageRows.length) return;
+    const includeRemote = settings.telegram_forward_remote_images === true;
+    const urls = includeRemote ? collectRemoteImageUrls(mail.html_body, TELEGRAM_IMAGE_LIMIT) : [];
+    // The queue retains only identifiers and a bounded list of URLs, not bodies or files.
+    this.queueMailImages({ messageId: mail.id, mailboxId: item.mailboxId, targets: sent, urls });
+  }
+
+  queueMailImages(job) {
+    if (this.waitingImageForwards.length >= TELEGRAM_MAX_WAITING_IMAGE_FORWARDS) {
+      console.warn('[telegram] 图片转发队列已满，可在网页查看剩余图片');
+      return;
+    }
+    this.waitingImageForwards.push(job);
+    this.drainMailImages();
+  }
+
+  drainMailImages() {
+    while (this.activeImageForwards < TELEGRAM_MAX_ACTIVE_IMAGE_FORWARDS && this.waitingImageForwards.length) {
+      const job = this.waitingImageForwards.shift();
+      this.activeImageForwards++;
+      this.forwardMailImages(job).catch(() => console.warn('[telegram] 图片转发失败')).finally(() => {
+        this.activeImageForwards--;
+        this.drainMailImages();
+      });
+    }
+  }
+
+  async forwardMailImages({ messageId, mailboxId, targets, urls }) {
+    const { rows } = await query(
+      `SELECT a.filename,a.content_type,a.data FROM attachments a
+        JOIN messages m ON m.id=a.message_id
+        WHERE a.message_id=$1 AND m.mailbox_id=$2 AND a.size_bytes BETWEEN 1 AND $3
+          AND lower(split_part(a.content_type, ';', 1))=ANY($4::text[])
+        ORDER BY (a.content_id IS NOT NULL) DESC, a.created_at, a.id LIMIT $5`,
+      [messageId, mailboxId, TELEGRAM_IMAGE_BYTES,
+        ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp', 'image/x-icon', 'image/vnd.microsoft.icon'], TELEGRAM_IMAGE_LIMIT]
+    );
+    let files = selectTelegramImages(rows);
+    if (urls.length && files.length < TELEGRAM_IMAGE_LIMIT) {
+      const remote = await Promise.allSettled(urls.slice(0, TELEGRAM_IMAGE_LIMIT - files.length).map((url) => fetchRemoteMailImage(url)));
+      files = selectTelegramImages([...files, ...remote.filter((item) => item.status === 'fulfilled').map((item) => item.value)]);
+    }
+    if (!files.length) return;
+    for (const [target, replyTo] of targets) {
+      const { method, form } = telegramImageUpload(target, files, replyTo);
+      try { await this.api(method, form); }
+      catch { console.warn('[telegram] 图片附件发送失败'); }
+    }
   }
 
   allowCommand(key, limit, windowMs, now = Date.now()) {

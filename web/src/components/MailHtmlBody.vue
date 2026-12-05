@@ -1,18 +1,13 @@
 <script setup>
 import { computed, ref, watch } from 'vue';
 import { Image as ImageIcon } from 'lucide-vue-next';
+import { appState } from '../lib/store.js';
 
 const props = defineProps({ html: { type: String, required: true } });
-const showRemote = ref(false);
-watch(() => props.html, () => { showRemote.value = false; });
-
-function secureRemoteUrl(value) {
-  try {
-    const url = new URL(value);
-    if (url.protocol === 'https:' && !url.username && !url.password) return url.href;
-  } catch {}
-  return '';
-}
+const showRemote = ref(appState.meta.autoLoadRemoteImages === true);
+watch(() => [props.html, appState.meta.autoLoadRemoteImages], () => {
+  showRemote.value = appState.meta.autoLoadRemoteImages === true;
+});
 
 function placeholder(label, image) {
   const note = document.createElement('span');
@@ -29,7 +24,7 @@ const rendered = computed(() => {
   let remoteCount = 0;
   for (const image of template.content.querySelectorAll('img')) {
     const remote = image.getAttribute('data-blocked-src');
-    const url = secureRemoteUrl(remote);
+    const url = /^\/api\/mail-image\?p=[\w-]+&s=[\w-]{43}$/.test(remote || '') ? remote : '';
     const source = image.getAttribute('src');
     image.removeAttribute('data-blocked-src');
     image.removeAttribute('srcset');
@@ -37,10 +32,11 @@ const rendered = computed(() => {
       remoteCount++;
       if (showRemote.value) {
         image.setAttribute('referrerpolicy', 'no-referrer');
+        image.setAttribute('loading', 'lazy');
         image.setAttribute('src', url);
       } else image.replaceWith(placeholder('远程图片未加载', image));
     } else if (!/^\/api\/(?:admin\/mailboxes\/[\da-f-]+\/(?:messages|sent)\/[\da-f-]+\/attachments|[\da-f-]+\/(?:attachments|sent-attachments))\/[\da-f-]+\?inline=1$/i.test(source || '')) {
-      image.replaceWith(placeholder(remote ? '图片地址不支持 HTTPS' : '图片不可用', image));
+      image.replaceWith(placeholder('图片不可用', image));
     }
   }
   return { body: template.innerHTML, remoteCount };
@@ -58,7 +54,7 @@ function onImageError(event) {
       <button class="btn sm" type="button" @click="showRemote = !showRemote">
         <ImageIcon :size="15" />{{ showRemote ? '隐藏远程图片' : '加载远程图片' }}
       </button>
-      <small v-if="!showRemote">加载可能向发件方暴露你的 IP 或打开记录。</small>
+      <small v-if="!showRemote">图片由服务器加载，发件方仍可能知道邮件已被打开。</small>
     </div>
     <div class="mail-html-content" @error.capture="onImageError" v-html="rendered.body"></div>
   </div>
