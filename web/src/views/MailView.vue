@@ -47,6 +47,7 @@ const domains = ref([]);
 const createBusy = ref(false);
 let timer;
 let requestSerial = 0;
+let detailSerial = 0;
 
 const form = reactive({ prefix: '', domain: '', ttlHours: 24, permanent: false, password: '', label: '' });
 const mailboxes = computed(() => appState.mailboxes || []);
@@ -142,40 +143,44 @@ async function loadMessages({ silent = false, autoOpen = false } = {}) {
 async function switchFolder(id) {
   activeFolder.value = id;
   page.value = 1;
-  selected.value = null;
+  closeDetail();
   selectedIds.value = [];
   await loadMessages({ autoOpen: true });
 }
 async function switchMailbox(id) {
   if (id === activeMailbox.value?.id) return;
-  selected.value = null;
+  closeDetail();
   selectedIds.value = [];
   await router.push(`/mail/${id}`);
 }
 async function openMessage(item) {
-  busy.value = item.id;
+  const box = activeMailbox.value;
+  if (!box) return;
+  const serial = ++detailSerial;
+  const folder = activeFolder.value;
+  const kind = isSentFolder.value ? 'sent' : 'mail';
+  const path = `/api/${box.id}/${kind === 'sent' ? 'sent' : 'messages'}/${item.id}`;
+  const isCurrent = () => serial === detailSerial && activeMailbox.value?.id === box.id && activeFolder.value === folder;
   try {
-    if (isSentFolder.value) {
-      selected.value = await api(`/api/${activeMailbox.value.id}/sent/${item.id}`);
-      selectedKind.value = 'sent';
-      if (item.status === 'draft' && canSend.value) {
-        compose.value = { mode: 'draft', draft: selected.value };
-        return;
-      }
-    } else {
-      selected.value = await api(`/api/${activeMailbox.value.id}/messages/${item.id}`);
-      selectedKind.value = 'mail';
-      if (item.is_unread && canModify.value) {
-        await api(`/api/${activeMailbox.value.id}/messages/${item.id}`, { method: 'PATCH', body: { isUnread: false } });
+    const detail = await api(path);
+    if (!isCurrent()) return;
+    selectedKind.value = kind;
+    selected.value = detail;
+    if (kind === 'sent' && item.status === 'draft' && canSend.value) {
+      compose.value = { mode: 'draft', draft: detail };
+    } else if (kind === 'mail' && item.is_unread && canModify.value) {
+      await api(path, { method: 'PATCH', body: { isUnread: false } });
+      if (item.is_unread) {
         item.is_unread = false;
-        const box = activeMailbox.value;
-        if (box && box.unread > 0) box.unread -= 1;
+        if (box.unread > 0) box.unread -= 1;
       }
     }
-  } catch (error) { toastError(error); }
-  finally { busy.value = ''; }
+  } catch (error) { if (isCurrent()) toastError(error); }
 }
-function closeDetail() { selected.value = null; }
+function closeDetail() {
+  detailSerial++;
+  selected.value = null;
+}
 async function patchMessage(body, quiet = false) {
   if (!canModify.value || !selected.value || selectedKind.value !== 'mail') return;
   busy.value = 'message-action';
@@ -201,7 +206,7 @@ async function moveMessage(folder) {
   try {
     await api(`/api/${activeMailbox.value.id}/messages/${selected.value.id}`, { method: 'PATCH', body: { folder } });
     toast(folder === 'trash' ? '邮件已移入回收站' : '邮件已移入垃圾邮件');
-    selected.value = null;
+    closeDetail();
     await loadMessages({ silent: true });
   } catch (error) { toastError(error); }
 }
@@ -215,7 +220,7 @@ function askDelete() {
     run: async () => {
       const path = `/api/${activeMailbox.value.id}/messages/${selected.value.id}${activeFolder.value === 'trash' ? '?permanent=true' : ''}`;
       await api(path, { method: 'DELETE' });
-      selected.value = null;
+      closeDetail();
       toast(activeFolder.value === 'trash' ? '邮件已永久删除' : '邮件已移入回收站');
       await loadMessages({ silent: true });
     }
@@ -236,7 +241,7 @@ async function bulk(action) {
     await api(`/api/${activeMailbox.value.id}/messages/bulk`, { method: 'POST', body: { ids: selectedIds.value, action } });
     toast({ read: '已标记为已读', unread: '已标记为未读', trash: '已移入回收站', spam: '已标记为垃圾邮件', delete: '邮件已永久删除' }[action]);
     selectedIds.value = [];
-    selected.value = null;
+    closeDetail();
     await loadMessages({ silent: true });
   } catch (error) { toastError(error); }
   finally { busy.value = ''; }
@@ -261,7 +266,7 @@ async function deleteDraft() {
   try {
     await api(`/api/${activeMailbox.value.id}/drafts/${selected.value.id}`, { method: 'DELETE' });
     toast('草稿已删除');
-    selected.value = null;
+    closeDetail();
     await loadMessages({ silent: true });
   } catch (error) { toastError(error); }
 }
@@ -338,7 +343,7 @@ async function runConfirm() {
 }
 watch(() => route.params.mailboxId, async () => {
   if (!route.params.mailboxId && activeMailbox.value) await router.replace(`/mail/${activeMailbox.value.id}`);
-  else if (activeMailbox.value) { selected.value = null; await loadMessages({ autoOpen: true }); }
+  else if (activeMailbox.value) { closeDetail(); await loadMessages({ autoOpen: true }); }
 });
 watch(search, () => { if (!search.value) searchNow(); });
 onMounted(async () => {
@@ -467,7 +472,13 @@ onBeforeUnmount(() => window.clearInterval(timer));
     <section v-if="selected" class="reader-panel visible">
       <div class="reader-inner">
         <header class="reader-head">
-          <button class="icon-button" type="button" aria-label="关闭邮件详情" @click="closeDetail"><ArrowLeft :size="17" /></button>
+          <div class="reader-primary-actions">
+            <button class="icon-button" type="button" aria-label="关闭邮件详情" @click="closeDetail"><ArrowLeft :size="17" /></button>
+            <template v-if="canSend && selectedKind === 'mail'">
+              <button class="btn primary sm" type="button" @click="openReply"><Reply :size="15" />回复</button>
+              <button class="btn sm" type="button" @click="openForward"><ArrowLeft :size="15" class="flip" />转发</button>
+            </template>
+          </div>
           <div class="reader-actions">
             <template v-if="canModify && selectedKind === 'mail'">
               <button class="icon-button" type="button" :title="selected.is_starred ? '取消星标' : '加星标'" @click="patchMessage({ isStarred: !selected.is_starred })"><Star :size="16" :fill="selected.is_starred ? 'currentColor' : 'none'" /></button>
@@ -479,7 +490,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
           </div>
         </header>
 
-        <div class="reader-content">
+        <div :key="`${activeMailbox?.id}:${selectedKind}:${selected.id}`" class="reader-content">
           <span class="eyebrow">{{ selectedKind === 'sent' ? 'OUTBOUND MESSAGE' : 'RECEIVED MESSAGE' }}</span>
           <h1>{{ selected.subject || '(无主题)' }}</h1>
           <div class="reader-addresses">
@@ -505,7 +516,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
             <span v-if="selected.last_error || selected.error" class="danger-text">{{ selected.last_error || selected.error }}</span>
           </div>
 
-          <MailHtmlBody v-if="selected.html_body" :key="selected.id" :html="selected.html_body" class="mail-html" />
+          <MailHtmlBody v-if="selected.html_body" :html="selected.html_body" :text="selected.text_body" class="mail-html" />
           <pre v-else class="mail-text">{{ selected.text_body || '这封邮件没有可显示的正文。' }}</pre>
 
           <div v-if="selected.attachments?.length" class="attachment-section">
@@ -518,11 +529,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
           </div>
 
           <div v-if="selected.tags?.length" class="tag-row"><span v-for="tag in selected.tags" :key="tag" class="pill">{{ tag }}</span></div>
-          <div v-if="canSend && selectedKind === 'mail'" class="reader-footer">
-            <button class="btn primary" type="button" @click="openReply"><Reply :size="15" />回复</button>
-            <button class="btn" type="button" @click="openForward"><ArrowLeft :size="15" class="flip" />转发</button>
-          </div>
-          <div v-else-if="canModify && selected.status === 'draft'" class="reader-footer">
+          <div v-if="canModify && selectedKind === 'sent' && selected.status === 'draft'" class="reader-footer">
             <button v-if="canSend" class="btn primary" type="button" @click="compose = { mode: 'draft', draft: selected }">继续编辑</button>
             <button class="btn danger" type="button" @click="deleteDraft">删除草稿</button>
           </div>
@@ -577,8 +584,8 @@ onBeforeUnmount(() => window.clearInterval(timer));
 </template>
 <style scoped>
 .mail-shell { width: min(1580px, 100%); height: calc(100vh - 68px); min-height: 620px; margin: 0 auto; padding: 16px; display: grid; grid-template-columns: 245px minmax(0, 1fr); gap: 12px; overflow: hidden; }
-.mail-shell.reader-active { grid-template-columns: 245px minmax(330px, .9fr) minmax(410px, 1.25fr); }
-.mail-sidebar, .message-panel, .reader-panel { min-height: 0; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); overflow: hidden; }
+.mail-shell.reader-active { grid-template-columns: 245px minmax(0, .9fr) minmax(0, 1.25fr); }
+.mail-sidebar, .message-panel, .reader-panel { min-width: 0; min-height: 0; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); overflow: hidden; }
 .mail-sidebar { padding: 17px 12px; display: flex; flex-direction: column; background: color-mix(in srgb, var(--surface-2) 60%, var(--surface)); }
 .sidebar-heading { padding: 0 5px 13px; display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .sidebar-heading h1 { margin: 3px 0 0; font-family: var(--serif); font-size: 23px; font-weight: 400; letter-spacing: -.03em; }
@@ -659,11 +666,13 @@ onBeforeUnmount(() => window.clearInterval(timer));
 .reader-empty p { margin: 0; color: var(--ink-soft); font-size: 15px; line-height: 1.75; }
 .reader-empty small { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; line-height: 1.65; }
 .reader-inner { min-height: 0; display: flex; flex-direction: column; height: 100%; }
-.reader-head { min-height: 54px; padding: 8px 13px; display: flex; align-items: center; border-bottom: 1px solid var(--line); }
-.reader-actions { margin-left: auto; display: flex; align-items: center; gap: 5px; }
+.reader-head { flex: 0 0 auto; min-height: 54px; padding: 8px 13px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; border-bottom: 1px solid var(--line); background: var(--surface); }
+.reader-primary-actions, .reader-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.reader-actions { margin-left: auto; }
+.reader-primary-actions .btn { white-space: nowrap; }
 .reader-actions .icon-button { width: 31px; height: 31px; }
 .danger-icon { color: var(--coral); }
-.reader-content { min-height: 0; padding: clamp(18px, 3vw, 32px); overflow: auto; }
+.reader-content { flex: 1; min-height: 0; padding: clamp(18px, 3vw, 32px); overflow: auto; }
 .reader-content h1 { margin: 7px 0 18px; font-family: var(--serif); font-size: clamp(24px, 2.7vw, 37px); font-weight: 400; line-height: 1.16; letter-spacing: -.025em; }
 .reader-addresses { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px 18px; padding: 13px; border: 1px solid var(--line-soft); border-radius: 9px; background: var(--surface-2); }
 .reader-addresses div { min-width: 0; }
@@ -703,7 +712,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
 .credential-line svg { color: var(--primary); }
 .credential-card .alert { width: 100%; margin: 14px 0; text-align: left; }
 .spin { animation: spin .7s linear infinite; }
-@media (max-width: 1120px) { .mail-shell { grid-template-columns: 220px minmax(0, 1fr); padding: 12px; gap: 10px; } .mail-shell.reader-active { grid-template-columns: 220px minmax(320px, .95fr) minmax(360px, 1.05fr); } .reader-content { padding: 20px; } }
-@media (max-width: 900px) { .mail-shell, .mail-shell.reader-active { grid-template-columns: 205px minmax(0, 1fr); } .reader-panel { display: none; } .reader-panel.visible { position: fixed; inset: 68px 10px 10px; z-index: 35; border: 1px solid var(--line); border-radius: 14px; display: block; box-shadow: 0 24px 70px rgba(5, 18, 32, .22); } .message-panel.reader-open { visibility: hidden; } .reader-head { position: sticky; top: 0; z-index: 2; background: var(--surface); } .reader-content { flex: 1; height: auto; } }
+@media (max-width: 1120px) { .mail-shell { grid-template-columns: 220px minmax(0, 1fr); padding: 12px; gap: 10px; } .mail-shell.reader-active { grid-template-columns: 220px minmax(0, .95fr) minmax(0, 1.05fr); } .reader-content { padding: 20px; } }
+@media (max-width: 900px) { .mail-shell, .mail-shell.reader-active { grid-template-columns: 205px minmax(0, 1fr); } .reader-panel { display: none; } .reader-panel.visible { position: fixed; inset: 68px 10px 10px; z-index: 35; border: 1px solid var(--line); border-radius: 14px; display: block; box-shadow: 0 24px 70px rgba(5, 18, 32, .22); } .message-panel.reader-open { visibility: hidden; } }
 @media (max-width: 650px) { .mail-shell, .mail-shell.reader-active { height: auto; min-height: calc(100vh - 68px); padding: 14px; grid-template-columns: 1fr; } .mail-sidebar { max-height: 260px; padding: 11px; } .mailbox-stack { max-height: 90px; } .folder-nav { grid-template-columns: repeat(3, 1fr); margin-top: 9px; padding-top: 9px; } .folder-nav button { min-height: 31px; justify-content: center; padding: 0 5px; font-size: 10px; } .folder-nav button b { display: none; } .sidebar-foot { display: none; } .message-panel { min-height: calc(100vh - 330px); } .reader-panel.visible { inset: 68px 10px 10px; } .reader-content { padding: 16px; } .reader-addresses, .attachment-grid, .form-grid { grid-template-columns: 1fr; } .reader-content h1 { font-size: 25px; } .toolbar-title h2 { font-size: 20px; } .toolbar-actions { gap: 4px; flex: 0 0 auto; } .toolbar-actions .btn { min-height: 34px; padding: 0 10px; font-size: 12px; } .mobile-back { display: none; } }
 </style>

@@ -47,6 +47,8 @@ const allowedAttributes = {
 const allowedStyles = {
   '*': {
     color: [/^#(?:[0-9a-f]{3,8})$/i, /^rgba?\([\d\s.,%]+\)$/i, /^[a-z-]+$/i],
+    // Many newsletters use the shorthand even for a solid color. Do not allow URLs or layers.
+    background: [/^#(?:[0-9a-f]{3,8})$/i, /^rgba?\([\d\s.,%]+\)$/i, /^[a-z-]+$/i],
     'background-color': [/^#(?:[0-9a-f]{3,8})$/i, /^rgba?\([\d\s.,%]+\)$/i, /^[a-z-]+$/i],
     'font-size': [/^\d+(?:\.\d+)?(?:px|em|rem|%)$/],
     'font-family': [/^[\w\s,"'.-]{1,120}$/],

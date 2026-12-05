@@ -3,7 +3,12 @@ import { computed, ref, watch } from 'vue';
 import { Image as ImageIcon } from 'lucide-vue-next';
 import { appState } from '../lib/store.js';
 
-const props = defineProps({ html: { type: String, required: true } });
+const props = defineProps({
+  html: { type: String, required: true },
+  text: { type: String, default: '' }
+});
+const plainText = computed(() => (props.text || '').trim());
+const showText = ref(false);
 const showRemote = ref(appState.meta.autoLoadRemoteImages === true);
 watch(() => [props.html, appState.meta.autoLoadRemoteImages], () => {
   showRemote.value = appState.meta.autoLoadRemoteImages === true;
@@ -50,19 +55,26 @@ function onImageError(event) {
 
 <template>
   <div class="mail-html-panel">
-    <div v-if="rendered.remoteCount" class="mail-image-toolbar">
-      <button class="btn sm" type="button" @click="showRemote = !showRemote">
-        <ImageIcon :size="15" />{{ showRemote ? '隐藏远程图片' : '加载远程图片' }}
+    <div v-if="plainText || rendered.remoteCount" class="mail-image-toolbar" aria-label="正文显示选项">
+      <button v-if="plainText" class="btn sm" type="button" @click="showText = !showText">
+        {{ showText ? '查看图文' : '查看纯文本' }}
       </button>
-      <small v-if="!showRemote">图片由服务器加载，发件方仍可能知道邮件已被打开。</small>
+      <template v-if="!showText && rendered.remoteCount">
+        <button class="btn sm" type="button" @click="showRemote = !showRemote">
+          <ImageIcon :size="15" />{{ showRemote ? '隐藏远程图片' : '加载远程图片' }}
+        </button>
+        <small v-if="!showRemote">图片由服务器加载，发件方仍可能知道邮件已被打开。</small>
+      </template>
     </div>
-    <div class="mail-html-content" @error.capture="onImageError" v-html="rendered.body"></div>
+    <pre v-if="showText && plainText" class="mail-plain-content">{{ plainText }}</pre>
+    <div v-else class="mail-html-content" @error.capture="onImageError" v-html="rendered.body"></div>
   </div>
 </template>
 
 <style scoped>
 .mail-image-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding-bottom: 10px; margin-bottom: 12px; border-bottom: 1px solid var(--line-soft); }
 .mail-image-toolbar small { color: var(--muted); font-size: 12px; }
+.mail-plain-content { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 .mail-html-content { max-width: 100%; overflow-x: auto; }
 .mail-html-content :deep(img) { max-width: 100%; height: auto; }
 .mail-html-content :deep(a) { color: var(--primary); text-decoration: underline; }

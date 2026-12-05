@@ -27,6 +27,14 @@ test('legacy HTTP images remain inert in email HTML and get a session-bound HTTP
   assert.equal(verifyRemoteImagePath(payload, signature, 'session-a', 1_000 + 12 * 60 * 60 * 1000), '');
 });
 
+test('newsletter solid backgrounds preserve contrast without enabling CSS image loads', () => {
+  const html = '<table><tr><td style="background:#123456;color:#fff">CTA</td><td style="background:url(https://images.example/banner.png);background-color:#abcdef">Plain</td></tr></table>';
+  const rendered = renderMailHtml(html, [], () => '');
+  assert.match(rendered, /style="background:#123456;color:#fff"/);
+  assert.match(rendered, /style="background-color:#abcdef"/);
+  assert.doesNotMatch(rendered, /url\(|images\.example/);
+});
+
 test('remote image resolver rejects non-public destinations before a connection is opened', async () => {
   const lookup = async () => [{ address: '93.184.216.34', family: 4 }];
   const resolved = await resolveRemoteImage('http://images.example/logo.png', lookup);

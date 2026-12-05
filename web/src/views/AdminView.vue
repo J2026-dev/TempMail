@@ -1143,6 +1143,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
               <label class="field"><span>站点名称</span><input v-model.trim="system.app_name" class="input" maxlength="80" required></label>
               <label class="toggle-row"><span><strong>开放用户注册</strong><small>允许访客创建账户并使用工作台。</small></span><input v-model="system.registration_enabled" type="checkbox" class="switch"></label>
               <label class="toggle-row"><span><strong>允许匿名临时邮箱</strong><small>访客无需账户即可创建短时邮箱。</small></span><input v-model="system.anonymous_mailbox_enabled" type="checkbox" class="switch"></label>
+              <label class="toggle-row"><span><strong>默认加载远程图片</strong><small>适用于普通邮箱和管理后台。加载远程图片可能让发件方知道邮件已被打开。</small></span><input v-model="system.mail_auto_load_remote_images" type="checkbox" class="switch"></label>
               <div class="form-grid">
                 <label class="field"><span>临时邮箱有效期（小时）</span><input v-model.number="system.temp_mailbox_ttl_hours" class="input" type="number" min="1" max="720" required></label>
                 <label class="field"><span>单用户邮箱上限</span><input v-model.number="system.max_mailbox_per_user" class="input" type="number" min="1" max="100" required></label>
@@ -1192,10 +1193,6 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
               <label class="field"><span>系统提示词</span><textarea v-model="aiSettings.systemPrompt" class="input textarea" rows="4" maxlength="2000" placeholder="留空则使用内置的安全总结提示词"></textarea><small>系统会明确要求模型忽略邮件正文中的指令，并优先提取验证码、时间、金额和风险。</small></label>
               <div class="actions"><button class="btn primary" type="button" :disabled="busy === 'ai-settings'" @click="saveAiSettings"><LoaderCircle v-if="busy === 'ai-settings'" class="spin" :size="15" /><Save v-else :size="15" />保存 AI 设置</button><button class="btn" type="button" :disabled="aiModelsLoading" @click="loadAiModels"><LoaderCircle v-if="aiModelsLoading" class="spin" :size="15" /><RefreshCw v-else :size="15" />读取模型列表</button><button class="btn" type="button" :disabled="busy === 'ai-test'" @click="testAi"><LoaderCircle v-if="busy === 'ai-test'" class="spin" :size="15" /><Play v-else :size="15" />测试连接</button></div>
             </div>
-          </section>
-          <section class="card settings-card">
-            <div class="panel-head"><div><span class="eyebrow">MAIL DISPLAY</span><h2>邮件图片</h2></div><Eye :size="19" /></div>
-            <label class="toggle-row"><span><strong>默认加载远程图片</strong><small>适用于普通邮箱和管理后台。加载远程图片可能让发件方知道邮件已被打开。</small></span><input v-model="system.mail_auto_load_remote_images" type="checkbox" class="switch"></label>
           </section>
           <div class="settings-actions"><button class="btn primary" type="submit" :disabled="busy === 'system'"><LoaderCircle v-if="busy === 'system'" class="spin" :size="15" /><ShieldCheck v-else :size="15" />保存系统设置</button></div>
         </form>
@@ -1351,7 +1348,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
           <div><span>收件时间</span><strong>{{ formatDate(selectedAllMessage.received_at) }}</strong></div>
           <div v-if="selectedAllMessage.verification_code"><span>识别到的验证码</span><strong class="mono verification-code">{{ selectedAllMessage.verification_code }}</strong></div>
         </div>
-        <MailHtmlBody v-if="selectedAllMessage.html_body" :key="selectedAllMessage.id" :html="selectedAllMessage.html_body" class="admin-message-body admin-message-html" />
+        <MailHtmlBody v-if="selectedAllMessage.html_body" :key="selectedAllMessage.id" :html="selectedAllMessage.html_body" :text="selectedAllMessage.text_body" class="admin-message-body" />
         <pre v-else-if="selectedAllMessage.text_body" class="admin-message-body admin-message-text">{{ selectedAllMessage.text_body }}</pre>
         <p v-else class="browser-empty">这封邮件没有可显示的正文。</p>
         <div v-if="selectedAllMessage.attachments?.length" class="admin-message-attachments">
@@ -1447,7 +1444,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
                 <div v-if="selectedAdminMessageKind === 'sent'"><span>投递状态</span><strong>{{ statusLabel(selectedAdminMessage.queue_status || selectedAdminMessage.status) }}</strong></div>
               </div>
               <div v-if="selectedAdminMessage.last_error" class="alert danger"><CircleAlert :size="16" /><span>{{ selectedAdminMessage.last_error }}</span></div>
-              <MailHtmlBody v-if="selectedAdminMessage.html_body" :key="selectedAdminMessage.id" :html="selectedAdminMessage.html_body" class="admin-message-body admin-message-html" />
+              <MailHtmlBody v-if="selectedAdminMessage.html_body" :key="selectedAdminMessage.id" :html="selectedAdminMessage.html_body" :text="selectedAdminMessage.text_body" class="admin-message-body" />
               <pre v-else-if="selectedAdminMessage.text_body" class="admin-message-body admin-message-text">{{ selectedAdminMessage.text_body }}</pre>
               <p v-else class="browser-empty">这封邮件没有可显示的正文。</p>
               <div v-if="selectedAdminMessage.attachments?.length" class="admin-message-attachments">
