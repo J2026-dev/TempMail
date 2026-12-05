@@ -1,6 +1,6 @@
 import { query, transaction } from './db.js';
 import { decryptSecret, escapeHtml, randomToken, hashAddressPassword } from './security.js';
-import { getSetting, setSetting } from './settings.js';
+import { getSetting, getSettings, setSetting } from './settings.js';
 import { getDefaultMailboxPermissions } from './mailbox-permissions.js';
 import { eventBus } from './events.js';
 import { parseAddressList } from './mail/mailer.js';
@@ -11,8 +11,7 @@ import { extractStoredVerificationCode } from './mail/parser.js';
 import { htmlToText } from './mail/html.js';
 
 const TELEGRAM_MESSAGE_LIMIT = 3_900;
-const TELEGRAM_MAX_MAIL_SEGMENTS = 12;
-const TELEGRAM_MIN_BODY_CHUNK = 400;
+const TELEGRAM_MAX_ACTIVE_AUTO_SUMMARIES = 3;
 
 function decodedMailEntity(hex, decimal) {
   const codePoint = Number.parseInt(hex || decimal, hex ? 16 : 10);
@@ -169,49 +168,58 @@ export function splitTelegramPlainText(value, maxEscapedLength = 2_000) {
   return chunks;
 }
 function telegramMailHeader(item = {}) {
-  const address = String(item.address || '未知邮箱').slice(0, 320);
-  const subject = String(item.subject || '(无主题)').slice(0, 240);
+  const address = telegramMailTextWithin(String(item.address || '未知邮箱').slice(0, 320), 400).text;
+  const subject = telegramMailTextWithin(String(item.subject || '(无主题)').slice(0, 240), 400).text;
   const sender = item.fromName
     ? `${String(item.fromName).slice(0, 160)} <${String(item.fromAddress || '未知').slice(0, 320)}>`
     : String(item.fromAddress || '未知').slice(0, 480);
   const lines = [
     `<b>新邮件</b> · <code>${escapeHtml(address)}</code>`,
-    item.code ? `🔐 验证码：<code>${escapeHtml(String(item.code).slice(0, 80))}</code>` : '',
+    item.code ? `🔐 验证码：<code>${escapeHtml(telegramMailTextWithin(String(item.code).slice(0, 80), 160).text)}</code>` : '',
     `<b>${escapeHtml(subject)}</b>`,
-    `来自 ${escapeHtml(sender)}`
+    `来自 ${escapeHtml(telegramMailTextWithin(sender, 580).text)}`
   ];
   return lines.filter(Boolean);
 }
 
-export function buildTelegramNewMailMessages(item = {}) {
-  const body = mailBodyForTelegram(item);
-  const firstHeader = telegramMailHeader(item).join('\n');
-  const bodyLimit = Math.max(TELEGRAM_MIN_BODY_CHUNK, TELEGRAM_MESSAGE_LIMIT - escapeHtml(firstHeader).length - 220);
-  const allChunks = splitTelegramPlainText(body, bodyLimit);
-  const chunks = allChunks.length ? allChunks : ['(邮件没有可读取的正文)'];
-  const shown = chunks.slice(0, TELEGRAM_MAX_MAIL_SEGMENTS);
-  const truncated = chunks.length > shown.length;
-  const displayedCharacters = shown.reduce((sum, chunk) => sum + Array.from(chunk).length, 0);
+function telegramMailTextWithin(value, limit) {
+  let length = 0;
+  let output = '';
+  for (const char of value) {
+    length += escapeHtml(char).length;
+    if (length > limit) return { text: output.trimEnd(), truncated: true };
+    output += char;
+  }
+  return { text: output, truncated: false };
+}
 
-  return shown.map((chunk, index) => {
-    const continuation = index > 0;
-    const lines = continuation
-      ? [
-          `<b>新邮件</b> · <code>${escapeHtml(String(item.address || '未知邮箱').slice(0, 320))}</code>`,
-          `<b>正文续 ${index + 1}/${shown.length}</b>`
-        ]
-      : [firstHeader];
-    lines.push('', escapeHtml(chunk));
-    if (index === shown.length - 1) {
-      if (truncated) {
-        lines.push('', `邮件较长，Telegram 已显示前约 ${displayedCharacters.toLocaleString('zh-CN')} 个字符。完整正文请登录网页查看。`);
-      }
-      if (item.id) {
-        lines.push('', `邮件编号：<code>${escapeHtml(String(item.id).slice(0, 8))}</code> · 回复本消息并发送 /ai 可单独总结`);
-      }
-    }
-    return lines.join('\n');
-  });
+export async function prepareTelegramMailNotification(item, { summarize } = {}) {
+  const body = normalizeTelegramMailText(mailBodyForTelegram(item));
+  const initial = formatTelegramMailNotification(item, body);
+  if (!initial.truncated || !summarize) return initial.text;
+  try {
+    const summary = telegramAiPlainText(await summarize({ ...item, text_body: body }));
+    return summary ? formatTelegramMailNotification(item, body, summary).text : initial.text;
+  } catch {
+    return initial.text;
+  }
+}
+
+function formatTelegramMailNotification(item, body, summary = '') {
+  const header = telegramMailHeader(item).join('\n') + '\n\n';
+  const footer = item.id ? '\n\n邮件编号：<code>' + escapeHtml(String(item.id).slice(0, 8)) + '</code> · 回复本消息并发送 /ai 可单独总结' : '';
+  const limit = TELEGRAM_MESSAGE_LIMIT - header.length - footer.length;
+  const full = telegramMailTextWithin(body || '(邮件没有可读取的正文)', limit);
+  if (!full.truncated) return { text: header + escapeHtml(full.text) + footer, truncated: false };
+
+  const label = summary ? '<b>AI 摘要</b>\n' : '';
+  const notice = summary ? '\n\n原邮件较长，完整正文请登录网页查看。' : '\n\n邮件较长，此处仅显示开头。完整正文请登录网页查看。';
+  const preview = telegramMailTextWithin(summary || body, limit - label.length - notice.length - 1);
+  return { text: header + label + escapeHtml(preview.text) + (preview.truncated ? '…' : '') + notice + footer, truncated: true };
+}
+
+export function buildTelegramNewMailMessages(item = {}) {
+  return [formatTelegramMailNotification(item, normalizeTelegramMailText(mailBodyForTelegram(item))).text];
 }
 
 export function splitTelegramHtml(value, limit = TELEGRAM_MESSAGE_LIMIT) {
@@ -265,6 +273,7 @@ export class TelegramService {
     this.newMailboxAttempts = new Map();
     this.commandAttempts = new Map();
     this.commandsSynced = false;
+    this.activeAutoSummaries = 0;
   }
 
   async tokenFromDb() {
@@ -366,8 +375,11 @@ export class TelegramService {
   }
 
   async notifyNewMessage(item) {
+    if (!this.token) return;
     const { rows } = await query('SELECT telegram_user_id FROM telegram_links WHERE mailbox_id=$1 AND notify_enabled=true', [item.mailboxId]);
-    const global = await getSetting('telegram_global_chat_id', '');
+    const settings = await getSettings(['telegram_enabled', 'telegram_global_chat_id', 'telegram_auto_summarize_long_mail', 'ai_enabled']);
+    if (settings.telegram_enabled !== true) return;
+    const global = settings.telegram_global_chat_id;
     const targets = new Set(rows.map((row) => String(row.telegram_user_id)));
     if (global) targets.add(String(global));
     if (!targets.size) return;
@@ -393,10 +405,17 @@ export class TelegramService {
       text_body: message.text_body || '',
       html_body: message.html_body || ''
     };
-    const messages = buildTelegramNewMailMessages(mail);
-    for (const target of targets) {
-      for (const text of messages) await this.send(target, text);
-    }
+    const summarize = settings.telegram_auto_summarize_long_mail === true && settings.ai_enabled === true
+      ? async (message) => {
+          // Keep delivery responsive during a burst of long mail. Busy or failed AI falls back to a preview.
+          if (this.activeAutoSummaries >= TELEGRAM_MAX_ACTIVE_AUTO_SUMMARIES) return '';
+          this.activeAutoSummaries++;
+          try { return await summarizeEmail(message); }
+          finally { this.activeAutoSummaries--; }
+        }
+      : undefined;
+    const text = await prepareTelegramMailNotification(mail, { summarize });
+    for (const target of targets) await this.send(target, text);
   }
 
   allowCommand(key, limit, windowMs, now = Date.now()) {
@@ -1006,7 +1025,9 @@ export class TelegramService {
 
   start() {
     if (this.timer) return;
-    eventBus.on('message:new', (item) => this.notifyNewMessage(item));
+    eventBus.on('message:new', (item) => {
+      this.notifyNewMessage(item).catch(() => console.warn('[telegram] 新邮件通知失败'));
+    });
     eventBus.on('outbound:sent', (item) => this.notifyOutbound(item, false));
     eventBus.on('outbound:failed', (item) => this.notifyOutbound(item, true));
     this.timer = setInterval(() => this.poll(), 2500);

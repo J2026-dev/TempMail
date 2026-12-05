@@ -2,7 +2,33 @@ import sanitizeHtml from 'sanitize-html';
 
 const MAX_HTML_BYTES = 5_000_000;
 const SAFE_LINK_PROTOCOLS = new Set(['http:', 'https:', 'mailto:', 'tel:']);
-const SAFE_IMAGE_PROTOCOLS = new Set(['https:', 'http:', 'cid:']);
+const INLINE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp', 'image/x-icon', 'image/vnd.microsoft.icon']);
+
+export function inlineImageType(contentType) {
+  const type = String(contentType || '').split(';')[0].trim().toLowerCase();
+  return INLINE_IMAGE_TYPES.has(type) ? type : '';
+}
+
+export function sendInlineImage(res, attachment) {
+  const type = inlineImageType(attachment.content_type);
+  if (!attachment.content_id || !type) return res.sendStatus(404);
+  res.set({ 'Content-Type': type, 'Content-Disposition': 'inline', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-store', 'Content-Security-Policy': "default-src 'none'; sandbox" });
+  return res.send(attachment.data);
+}
+
+function webImageUrl(value) {
+  const source = String(value || '').trim();
+  try {
+    const url = new URL(source.startsWith('//') ? 'https:' + source : source);
+    if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url.href;
+  } catch {}
+  return '';
+}
+
+function contentId(value) {
+  const id = String(value || '').trim().replace(/^<|>$/g, '');
+  try { return decodeURIComponent(id); } catch { return id; }
+}
 
 const allowedTags = sanitizeHtml.defaults.allowedTags.concat([
   'img', 'center', 'font', 'u', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th'
@@ -66,21 +92,19 @@ export function sanitizeMailHtml(value, options = {}) {
   if (!value) return null;
   const {
     blockRemoteImages = true,
-    allowDataImages = false,
+    inlineImageUrl,
     maxLength = MAX_HTML_BYTES
   } = options;
 
   const source = String(value).slice(0, maxLength);
-  const imageProtocols = new Set(SAFE_IMAGE_PROTOCOLS);
-  if (allowDataImages) imageProtocols.add('data:');
 
   return sanitizeHtml(source, {
     allowedTags,
     allowedAttributes,
-    allowedSchemes: ['http', 'https', 'mailto', 'tel', 'cid', ...(allowDataImages ? ['data'] : [])],
+    allowedSchemes: ['http', 'https', 'mailto', 'tel', 'cid'],
     allowedSchemesByTag: {
       a: ['http', 'https', 'mailto', 'tel'],
-      img: [...imageProtocols].map((item) => item.replace(/:$/, ''))
+      img: ['http', 'https', 'cid']
     },
     allowedStyles,
     transformTags: {
@@ -94,17 +118,15 @@ export function sanitizeMailHtml(value, options = {}) {
         };
       },
       img: (tagName, attribs) => {
-        const sourceUrl = String(attribs.src || '').trim();
-        if (!safeProtocol(sourceUrl, imageProtocols)) {
-          return { tagName, attribs: { alt: attribs.alt || '', title: attribs.title || '' } };
+        const { src, 'data-blocked-src': blocked, ...attributes } = attribs;
+        const sourceUrl = String(src || '').trim();
+        const remote = webImageUrl(sourceUrl || blocked);
+        if (remote) return { tagName, attribs: { ...attributes, ...(blockRemoteImages ? { 'data-blocked-src': remote } : { src: remote }) } };
+        if (/^cid:/i.test(sourceUrl)) {
+          const resolved = inlineImageUrl ? inlineImageUrl(contentId(sourceUrl.slice(4))) : sourceUrl;
+          if (resolved) return { tagName, attribs: { ...attributes, src: resolved } };
         }
-        if (blockRemoteImages && /^(?:https?:)?\/\//i.test(sourceUrl)) {
-          return {
-            tagName,
-            attribs: { ...attribs, 'data-blocked-src': sourceUrl, src: '' }
-          };
-        }
-        return { tagName, attribs };
+        return { tagName, attribs: attributes };
       }
     },
     exclusiveFilter: (frame) => ['script', 'style', 'iframe', 'object', 'embed', 'form', 'base', 'meta', 'link'].includes(frame.tag),
@@ -112,8 +134,15 @@ export function sanitizeMailHtml(value, options = {}) {
   }).slice(0, maxLength);
 }
 
+export function renderMailHtml(value, attachments, attachmentPath) {
+  const images = new Map((attachments || [])
+    .filter((item) => item.content_id && inlineImageType(item.content_type))
+    .map((item) => [contentId(item.content_id), attachmentPath(item.id)]));
+  return sanitizeMailHtml(value, { inlineImageUrl: (cid) => images.get(cid) });
+}
+
 export function sanitizeOutboundHtml(value) {
-  return sanitizeMailHtml(value, { blockRemoteImages: false, allowDataImages: false });
+  return sanitizeMailHtml(value, { blockRemoteImages: false });
 }
 
 function htmlAttribute(value) {

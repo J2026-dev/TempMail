@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   Activity, ArrowLeftRight, AtSign, Bot, CheckCircle2, ChevronLeft, ChevronRight,
@@ -11,6 +11,7 @@ import {
 import BaseModal from '../components/BaseModal.vue';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import EmptyState from '../components/EmptyState.vue';
+import MailHtmlBody from '../components/MailHtmlBody.vue';
 import { api } from '../lib/api.js';
 import { appState } from '../lib/store.js';
 import { bytes, formatDate } from '../lib/format.js';
@@ -51,6 +52,14 @@ const selectedAllMessage = ref(null);
 const selectedAllMessageMailboxId = ref('');
 const selectedAllMessageMailboxAddress = ref('');
 const allMailBusy = ref('');
+const allMailSearching = ref(false);
+const allMailAutoRefresh = ref(true);
+const allMailUpdatedAt = ref(null);
+const allMailFilterKeys = Object.keys(allMailFilters);
+let appliedAllMailFilters = { ...allMailFilters };
+let allMailRequest = 0;
+let allMailPolling = false;
+let allMailTimer;
 const backups = ref({ jobs: [], local: [], remote: [], lastAt: null, enabled: false, schedule: '03:00', location: 'local' });
 const migrationJobs = ref([]);
 const migrationFile = ref(null);
@@ -96,7 +105,7 @@ const system = reactive({
 });
 const telegram = reactive({
   enabled: false, chatId: '', privilegedUserIds: '', defaultMailboxMode: 'temporary', defaultTtlHours: 24,
-  token: '', botUsername: '', tokenConfigured: false
+  autoSummarizeLongMail: false, token: '', botUsername: '', tokenConfigured: false
 });
 const backupForm = reactive({
   enabled: false, encryptionEnabled: false, location: 'local', schedule: '03:00', retentionDays: 14,
@@ -157,6 +166,7 @@ function hydrateSettings(data) {
   });
   Object.assign(telegram, {
     enabled: Boolean(values.telegram_enabled),
+    autoSummarizeLongMail: values.telegram_auto_summarize_long_mail === true,
     chatId: values.telegram_global_chat_id || '',
     privilegedUserIds: Array.isArray(values.telegram_privileged_user_ids)
       ? values.telegram_privileged_user_ids.join('\n')
@@ -249,37 +259,51 @@ async function loadAudit() {
   const data = await api(`/api/admin/audit?action=${encodeURIComponent(auditSearch.value)}&page=${auditPage.value}&limit=50`);
   auditRows.value = data.items || []; auditTotal.value = data.total || 0;
 }
-async function loadAllMail() {
-  allMailBusy.value = 'search';
-  selectedAllMailIds.value = [];
+async function loadAllMail({ background = false } = {}) {
+  if (background && (document.hidden || allMailPage.value !== 1 || loading.value || allMailSearching.value || allMailBusy.value
+      || allMailPolling || selectedAllMailIds.value.length || selectedAllMessage.value || confirmAction.value)) return;
+  const request = ++allMailRequest;
+  if (background) allMailPolling = true;
+  else allMailSearching.value = true;
   try {
     const params = new URLSearchParams({ page: String(allMailPage.value), limit: '30' });
-    for (const key of ['recipient', 'sender', 'keyword', 'from', 'to', 'folder']) {
-      const value = String(allMailFilters[key] || '').trim();
+    for (const key of allMailFilterKeys) {
+      const value = String(appliedAllMailFilters[key] || '').trim();
       if (value) params.set(key, value);
     }
-    const data = await api(`/api/admin/messages?${params.toString()}`);
+    const data = await api('/api/admin/messages?' + params);
+    if (request !== allMailRequest || activeTab.value !== 'messages') return;
+    if (background && (!allMailAutoRefresh.value || document.hidden || allMailBusy.value || selectedAllMailIds.value.length || selectedAllMessage.value || confirmAction.value)) return;
     allMailRows.value = data.items || [];
     allMailTotal.value = data.total || 0;
+    allMailUpdatedAt.value = new Date().toLocaleTimeString('zh-CN');
+    const visibleIds = new Set(allMailRows.value.map((item) => item.id));
+    selectedAllMailIds.value = selectedAllMailIds.value.filter((id) => visibleIds.has(id));
   } catch (error) {
-    toastError(error);
+    if (!background && request === allMailRequest && activeTab.value === 'messages') toastError(error);
   } finally {
-    allMailBusy.value = '';
+    if (background) allMailPolling = false;
+    else if (request === allMailRequest) allMailSearching.value = false;
   }
 }
 async function searchAllMail() {
+  appliedAllMailFilters = { ...allMailFilters };
   allMailPage.value = 1;
+  selectedAllMailIds.value = [];
   await loadAllMail();
 }
-async function resetAllMailFilters() {
+function resetAllMailFilters() {
   Object.assign(allMailFilters, { recipient: '', sender: '', keyword: '', from: '', to: '', folder: 'all' });
-  allMailPage.value = 1;
-  await loadAllMail();
+  return searchAllMail();
 }
-async function setAllMailFolder(folder) {
+function setAllMailFolder(folder) {
   allMailFilters.folder = folder;
-  allMailPage.value = 1;
-  await loadAllMail();
+  return searchAllMail();
+}
+function changeAllMailPage(offset) {
+  allMailPage.value += offset;
+  selectedAllMailIds.value = [];
+  return loadAllMail();
 }
 async function openAllMessage(item) {
   allMailBusy.value = 'open';
@@ -318,6 +342,7 @@ async function runAllMailBulk(action) {
       const result = await api('/api/admin/messages/bulk', {
         method: 'POST', body: { ids: candidates.map((item) => item.id), action }
       });
+      selectedAllMailIds.value = [];
       toast(`${action === 'trash' ? '已移入回收站' : action === 'restore' ? '已恢复到收件箱' : '已永久删除'} ${result.affected} 封邮件`);
       await loadAllMail();
     } finally { allMailBusy.value = ''; }
@@ -422,6 +447,7 @@ async function saveTelegram() {
   try {
     const body = {
       telegram_enabled: telegram.enabled,
+      telegram_auto_summarize_long_mail: telegram.autoSummarizeLongMail,
       telegram_global_chat_id: telegram.chatId.trim(),
       telegram_privileged_user_ids: telegram.privilegedUserIds,
       telegram_default_mailbox_mode: telegram.defaultMailboxMode
@@ -779,7 +805,15 @@ function migrationSummary(report) {
 watch(() => route.params.tab, loadCurrent);
 watch(activeTab, revealActiveTab);
 watch(userPage, loadUsers); watch(mailboxPage, loadMailboxes); watch(deletedMailboxPage, loadMailboxes); watch(queuePage, loadQueue); watch(auditPage, loadAudit);
-watch(allMailPage, () => { if (activeTab.value === 'messages') loadAllMail(); });
+function stopAllMailRefresh() {
+  clearInterval(allMailTimer);
+  allMailTimer = undefined;
+}
+watch([activeTab, allMailAutoRefresh], ([tab, enabled]) => {
+  stopAllMailRefresh();
+  if (tab === 'messages' && enabled) allMailTimer = setInterval(() => loadAllMail({ background: true }), 15_000);
+}, { immediate: true });
+onBeforeUnmount(() => { ++allMailRequest; stopAllMailRefresh(); });
 onMounted(() => { loadCurrent(); revealActiveTab(); });
 </script>
 
@@ -978,7 +1012,13 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
       <section v-else-if="activeTab === 'messages'" class="stack">
         <div class="card panel-head admin-panel-head">
           <div><span class="eyebrow">MAIL CONTROL</span><h2>邮件管控</h2><p>跨邮箱检索所有入站邮件。批量删除会先移入回收站，可在同一页面恢复或永久清理。共 {{ allMailTotal }} 封。</p></div>
-          <span class="pill">{{ allMailTotal }} 封匹配</span>
+          <div class="all-mail-refresh">
+            <button class="btn sm" type="button" :disabled="allMailSearching || Boolean(allMailBusy)" @click="loadAllMail()"><RefreshCw :size="15" :class="{ spin: allMailSearching }" />立即刷新</button>
+            <label><input v-model="allMailAutoRefresh" type="checkbox" class="switch">自动刷新</label>
+            <small v-if="allMailPage !== 1">自动刷新仅在第一页运行</small>
+            <small v-else-if="allMailAutoRefresh && selectedAllMailIds.length">已勾选邮件，暂不自动刷新</small>
+            <small v-else-if="allMailUpdatedAt">上次更新 {{ allMailUpdatedAt }}</small>
+          </div>
         </div>
         <div class="card all-mail-filter-card">
           <form class="all-mail-filters" @submit.prevent="searchAllMail">
@@ -989,8 +1029,8 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
             <label class="field all-mail-keyword"><span>关键字</span><input v-model.trim="allMailFilters.keyword" class="input" maxlength="300" placeholder="主题、正文、验证码…"></label>
             <label class="field"><span>文件夹</span><select v-model="allMailFilters.folder" class="select"><option value="all">全部文件夹</option><option value="inbox">收件箱</option><option value="spam">垃圾邮件</option><option value="trash">回收站</option><option value="starred">已星标</option></select></label>
             <div class="all-mail-filter-actions">
-              <button class="btn primary" type="submit" :disabled="allMailBusy === 'search'"><LoaderCircle v-if="allMailBusy === 'search'" class="spin" :size="15" /><Eye v-else :size="15" />查询</button>
-              <button class="btn ghost" type="button" :disabled="allMailBusy === 'search'" @click="resetAllMailFilters">重置</button>
+              <button class="btn primary" type="submit" :disabled="allMailSearching"><LoaderCircle v-if="allMailSearching" class="spin" :size="15" /><Eye v-else :size="15" />查询</button>
+              <button class="btn ghost" type="button" :disabled="allMailSearching" @click="resetAllMailFilters">重置</button>
             </div>
           </form>
           <div class="mail-folder-tabs" aria-label="邮件文件夹">
@@ -1031,7 +1071,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
             </tbody>
           </table></div>
           <EmptyState v-if="!allMailRows.length && !loading" title="没有匹配的邮件" text="调整筛选条件，或等待新邮件进入邮局。" />
-          <div class="pager"><button class="btn sm" type="button" :disabled="allMailPage <= 1" @click="allMailPage--"><ChevronLeft :size="14" />上一页</button><span>{{ allMailPage }} / {{ allMailPages }}</span><button class="btn sm" type="button" :disabled="allMailPage >= allMailPages" @click="allMailPage++">下一页<ChevronRight :size="14" /></button></div>
+          <div class="pager"><button class="btn sm" type="button" :disabled="allMailSearching || allMailPage <= 1" @click="changeAllMailPage(-1)"><ChevronLeft :size="14" />上一页</button><span>{{ allMailPage }} / {{ allMailPages }}</span><button class="btn sm" type="button" :disabled="allMailSearching || allMailPage >= allMailPages" @click="changeAllMailPage(1)">下一页<ChevronRight :size="14" /></button></div>
         </div>
       </section>
       <section v-else-if="activeTab === 'queue'" class="stack">
@@ -1159,6 +1199,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
             <div class="form-stack">
               <label class="toggle-row"><span><strong>启用 Telegram 通知</strong><small>新邮件、验证码、发信失败等事件可推送到聊天。</small></span><input v-model="telegram.enabled" type="checkbox" class="switch"></label>
               <label class="field"><span>Bot Token <span v-if="telegram.tokenConfigured" class="pill green">已配置</span></span><input v-model.trim="telegram.token" class="input mono" type="password" autocomplete="new-password" placeholder="留空则保持现有 Token"></label>
+              <label class="toggle-row"><span><strong>超长邮件自动用 AI 总结</strong><small>每封邮件最多推送一条。启用后，超长邮件正文会发送至「系统设置 → AI 邮件助手」配置的服务；AI 未启用或失败时显示正文开头。</small></span><input v-model="telegram.autoSummarizeLongMail" type="checkbox" class="switch"></label>
               <label class="field"><span>全局通知 Chat ID</span><input v-model.trim="telegram.chatId" class="input mono" placeholder="例如 123456789 或 -100..."></label>
               <label class="field"><span>特权用户 Telegram User ID</span><textarea v-model="telegram.privilegedUserIds" class="input textarea mono" rows="4" maxlength="2000" placeholder="每行一个数字 ID，例如：&#10;123456789&#10;987654321"></textarea><small>支持换行、逗号或分号分隔，仅接受数字 Telegram User ID。关闭匿名邮箱创建后，这些用户仍可通过 /new 创建；全局 Chat 自动拥有相同权限。</small></label>
               <div class="form-grid paired-fields">
@@ -1300,7 +1341,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
           <div><span>收件时间</span><strong>{{ formatDate(selectedAllMessage.received_at) }}</strong></div>
           <div v-if="selectedAllMessage.verification_code"><span>识别到的验证码</span><strong class="mono verification-code">{{ selectedAllMessage.verification_code }}</strong></div>
         </div>
-        <div v-if="selectedAllMessage.html_body" class="admin-message-body admin-message-html" v-html="selectedAllMessage.html_body"></div>
+        <MailHtmlBody v-if="selectedAllMessage.html_body" :key="selectedAllMessage.id" :html="selectedAllMessage.html_body" class="admin-message-body admin-message-html" />
         <pre v-else-if="selectedAllMessage.text_body" class="admin-message-body admin-message-text">{{ selectedAllMessage.text_body }}</pre>
         <p v-else class="browser-empty">这封邮件没有可显示的正文。</p>
         <div v-if="selectedAllMessage.attachments?.length" class="admin-message-attachments">
@@ -1396,7 +1437,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
                 <div v-if="selectedAdminMessageKind === 'sent'"><span>投递状态</span><strong>{{ statusLabel(selectedAdminMessage.queue_status || selectedAdminMessage.status) }}</strong></div>
               </div>
               <div v-if="selectedAdminMessage.last_error" class="alert danger"><CircleAlert :size="16" /><span>{{ selectedAdminMessage.last_error }}</span></div>
-              <div v-if="selectedAdminMessage.html_body" class="admin-message-body admin-message-html" v-html="selectedAdminMessage.html_body"></div>
+              <MailHtmlBody v-if="selectedAdminMessage.html_body" :key="selectedAdminMessage.id" :html="selectedAdminMessage.html_body" class="admin-message-body admin-message-html" />
               <pre v-else-if="selectedAdminMessage.text_body" class="admin-message-body admin-message-text">{{ selectedAdminMessage.text_body }}</pre>
               <p v-else class="browser-empty">这封邮件没有可显示的正文。</p>
               <div v-if="selectedAdminMessage.attachments?.length" class="admin-message-attachments">
@@ -1693,6 +1734,9 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .admin-message-meta span { color: var(--muted); font-size: 9px; }
 .admin-message-meta strong { min-width: 0; font-size: 10px; overflow-wrap: anywhere; }
 .verification-code { color: var(--primary); letter-spacing: .08em; }
+.all-mail-refresh { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; flex-shrink: 0; }
+.all-mail-refresh label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; }
+.all-mail-refresh small { color: var(--muted); font-size: 11px; }
 .all-mail-filter-card { padding: 18px; }
 .all-mail-filters { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: end; }
 .all-mail-keyword { grid-column: span 2; }
@@ -1719,9 +1763,6 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .admin-message-detail .alert, .mailbox-browser-detail > .alert { margin: 12px 14px; }
 .admin-message-body { margin: 0; padding: 16px 14px; color: var(--ink-soft); font-size: 11px; line-height: 1.7; overflow-wrap: anywhere; }
 .admin-message-text { white-space: pre-wrap; font-family: inherit; }
-.admin-message-html :deep(img) { max-width: 100%; height: auto; }
-.admin-message-html :deep(a) { color: var(--primary); }
-.admin-message-html :deep(table) { max-width: 100%; border-collapse: collapse; }
 .admin-message-attachments { padding: 0 14px 16px; }
 .admin-message-attachments h4 { margin: 0 0 8px; display: flex; align-items: center; gap: 6px; font-size: 10px; }
 .admin-message-attachments .attachment-card { width: 100%; margin-top: 6px; }

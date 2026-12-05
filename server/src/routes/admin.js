@@ -20,8 +20,8 @@ import {
   testWebdavConnection, isPublicUrl
 } from '../backup/service.js';
 import { migrateCloudflareBackup } from '../migration/cloudflare.js';
-import { sanitizeMailHtml } from '../mail/html.js';
-import { extractStoredVerificationCode } from '../mail/parser.js';
+import { renderMailHtml, sendInlineImage } from '../mail/html.js';
+import { extractStoredVerificationCode, recoverInlineMailHtml } from '../mail/parser.js';
 
 const router = express.Router();
 router.use(requireAdmin);
@@ -499,7 +499,7 @@ router.get('/mailboxes/:id/messages', asyncRoute(async (req, res) => {
 router.get('/mailboxes/:id/messages/:messageId', asyncRoute(async (req, res) => {
   const { rows } = await query(
     `SELECT m.*,
-      (SELECT json_agg(json_build_object('id',a.id,'filename',a.filename,'content_type',a.content_type,'size_bytes',a.size_bytes))
+      (SELECT json_agg(json_build_object('id',a.id,'filename',a.filename,'content_type',a.content_type,'size_bytes',a.size_bytes,'content_id',a.content_id))
          FROM attachments a WHERE a.message_id=m.id) AS attachments
        FROM messages m WHERE m.id=$1 AND m.mailbox_id=$2`,
     [req.params.messageId, req.params.id]
@@ -512,7 +512,8 @@ router.get('/mailboxes/:id/messages/:messageId', asyncRoute(async (req, res) => 
     mail.verification_code = parsedCode;
     await query('UPDATE messages SET verification_code=$1 WHERE id=$2', [parsedCode, mail.id]);
   }
-  const safeHtmlBody = sanitizeMailHtml(html_body);
+  const html = await recoverInlineMailHtml(html_body, raw, mail.attachments);
+  const safeHtmlBody = renderMailHtml(html, mail.attachments, (id) => `/api/admin/mailboxes/${mail.mailbox_id}/messages/${mail.id}/attachments/${id}?inline=1`);
   sendData(res, { ...mail, html_body: safeHtmlBody, tags: tags.rows.map((x) => x.tag) });
 }));
 
@@ -523,6 +524,7 @@ router.get('/mailboxes/:id/messages/:messageId/attachments/:attachmentId', async
     [req.params.attachmentId, req.params.messageId, req.params.id]
   );
   if (!rows[0]) throw new ApiError(404, '附件不存在', 'not_found');
+  if (req.query.inline === '1') return sendInlineImage(res, rows[0]);
   const filename = String(rows[0].filename || 'attachment.bin').replace(/[\r\n"\\/]/g, '_');
   res.setHeader('Content-Type', 'application/octet-stream');
   res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
@@ -544,14 +546,15 @@ router.get('/mailboxes/:id/sent', asyncRoute(async (req, res) => {
 router.get('/mailboxes/:id/sent/:sentId', asyncRoute(async (req, res) => {
   const { rows } = await query(
     `SELECT sm.*,q.status AS queue_status,q.attempts,q.last_error,
-            (SELECT json_agg(json_build_object('id',a.id,'filename',a.filename,'content_type',a.content_type,'size_bytes',a.size_bytes))
+            (SELECT json_agg(json_build_object('id',a.id,'filename',a.filename,'content_type',a.content_type,'size_bytes',a.size_bytes,'content_id',a.content_id))
                FROM attachments a WHERE a.sent_message_id=sm.id) AS attachments
        FROM sent_messages sm LEFT JOIN outbound_queue q ON q.sent_message_id=sm.id
       WHERE sm.id=$1 AND sm.mailbox_id=$2`,
     [req.params.sentId, req.params.id]
   );
   if (!rows[0]) throw new ApiError(404, '发件记录不存在', 'not_found');
-  sendData(res, { ...rows[0], html_body: sanitizeMailHtml(rows[0].html_body) });
+  const mail = rows[0];
+  sendData(res, { ...mail, html_body: renderMailHtml(mail.html_body, mail.attachments, (id) => `/api/admin/mailboxes/${mail.mailbox_id}/sent/${mail.id}/attachments/${id}?inline=1`) });
 }));
 
 router.get('/mailboxes/:id/sent/:sentId/attachments/:attachmentId', asyncRoute(async (req, res) => {
@@ -561,6 +564,7 @@ router.get('/mailboxes/:id/sent/:sentId/attachments/:attachmentId', asyncRoute(a
     [req.params.attachmentId, req.params.sentId, req.params.id]
   );
   if (!rows[0]) throw new ApiError(404, '附件不存在', 'not_found');
+  if (req.query.inline === '1') return sendInlineImage(res, rows[0]);
   const filename = String(rows[0].filename || 'attachment.bin').replace(/[\r\n"\\/]/g, '_');
   res.setHeader('Content-Type', 'application/octet-stream');
   res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
@@ -669,7 +673,7 @@ const settingKeys = [
   'app_name', 'registration_enabled', 'anonymous_mailbox_enabled', 'temp_mailbox_ttl_hours',
   'max_mailbox_per_user', 'max_message_size_mb', 'outbound_enabled', 'outbound_daily_limit',
   'default_mailbox_can_send', 'default_mailbox_can_receive',
-  'telegram_enabled', 'telegram_global_chat_id', 'telegram_privileged_user_ids',
+  'telegram_enabled', 'telegram_global_chat_id', 'telegram_privileged_user_ids', 'telegram_auto_summarize_long_mail',
   'telegram_default_mailbox_mode', 'telegram_default_ttl_hours', 'backup_enabled', 'backup_encryption_enabled',
   'webdav_allow_http', 'backup_schedule', 'backup_location', 'backup_retention_days', 'web_domain', 'public_ip',
   'private_site_enabled', 'ai_enabled', 'ai_base_url', 'ai_model', 'ai_system_prompt'
@@ -709,6 +713,7 @@ router.patch('/settings', asyncRoute(async (req, res) => {
     default_mailbox_can_send: z.boolean().optional(),
     default_mailbox_can_receive: z.boolean().optional(),
     telegram_enabled: z.boolean().optional(),
+    telegram_auto_summarize_long_mail: z.boolean().optional(),
     telegram_global_chat_id: z.string().max(80).optional(),
     telegram_privileged_user_ids: z.union([z.array(z.string().max(30)).max(200), z.string().max(2000)]).optional(),
     telegram_default_mailbox_mode: z.enum(['temporary', 'permanent']).optional(),

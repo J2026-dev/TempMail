@@ -451,7 +451,7 @@ async function importSentMessages(source, report) {
     const mailbox = await mailboxByAddress(address);
     if (!mailbox || !row.raw) { report.skipped.sentMessages += 1; continue; }
     try {
-      const parsed = await simpleParser(Buffer.from(String(row.raw)));
+      const parsed = await simpleParser(Buffer.from(String(row.raw)), { skipImageLinks: true });
       const messageId = String(parsed.messageId || '');
       if (messageId) {
         const duplicate = await query('SELECT 1 FROM sent_messages WHERE mailbox_id=$1 AND message_id=$2', [mailbox.id, messageId]);

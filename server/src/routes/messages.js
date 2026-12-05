@@ -10,8 +10,8 @@ import { parseAddressList } from '../mail/mailer.js';
 import { audit } from '../audit.js';
 import { config } from '../config.js';
 import { assertMailboxCanSend } from '../mailbox-permissions.js';
-import { sanitizeMailHtml, sanitizeOutboundHtml } from '../mail/html.js';
-import { extractStoredVerificationCode } from '../mail/parser.js';
+import { renderMailHtml, sanitizeOutboundHtml, sendInlineImage } from '../mail/html.js';
+import { extractStoredVerificationCode, recoverInlineMailHtml } from '../mail/parser.js';
 
 const router = express.Router();
 const MAX_ATTACHMENTS = 10;
@@ -102,7 +102,7 @@ router.get('/:mailboxId/messages', asyncRoute(async (req, res) => {
 
 router.get('/:mailboxId/messages/:messageId', asyncRoute(async (req, res) => {
   const mailbox = await mailboxForRequest(req);
-  const { rows } = await query("SELECT m.*, (SELECT json_agg(json_build_object('id',a.id,'filename',a.filename,'content_type',a.content_type,'size_bytes',a.size_bytes)) FROM attachments a WHERE a.message_id=m.id) AS attachments FROM messages m WHERE m.id=$1 AND m.mailbox_id=$2", [req.params.messageId, mailbox.id]);
+  const { rows } = await query("SELECT m.*, (SELECT json_agg(json_build_object('id',a.id,'filename',a.filename,'content_type',a.content_type,'size_bytes',a.size_bytes,'content_id',a.content_id)) FROM attachments a WHERE a.message_id=m.id) AS attachments FROM messages m WHERE m.id=$1 AND m.mailbox_id=$2", [req.params.messageId, mailbox.id]);
   if (!rows[0]) throw new ApiError(404, '邮件不存在', 'not_found');
   const tags = await query('SELECT mt.tag FROM message_tags mt JOIN messages m ON m.id=mt.message_id WHERE mt.message_id=$1 AND m.mailbox_id=$2', [req.params.messageId, mailbox.id]);
   const { raw, ...mail } = rows[0];
@@ -111,7 +111,8 @@ router.get('/:mailboxId/messages/:messageId', asyncRoute(async (req, res) => {
     mail.verification_code = parsedCode;
     await query('UPDATE messages SET verification_code=$1 WHERE id=$2', [parsedCode, mail.id]);
   }
-  sendData(res, { ...mail, html_body: sanitizeMailHtml(mail.html_body), tags: tags.rows.map((x) => x.tag) });
+  const html = await recoverInlineMailHtml(mail.html_body, raw, mail.attachments);
+  sendData(res, { ...mail, html_body: renderMailHtml(html, mail.attachments, (id) => `/api/${mailbox.id}/attachments/${id}?inline=1`), tags: tags.rows.map((x) => x.tag) });
 }));
 
 router.patch('/:mailboxId/messages/:messageId', asyncRoute(async (req, res) => {
@@ -161,6 +162,7 @@ router.get('/:mailboxId/attachments/:attachmentId', asyncRoute(async (req, res) 
   const { rows } = await query('SELECT a.* FROM attachments a JOIN messages m ON m.id=a.message_id WHERE a.id=$1 AND m.mailbox_id=$2', [req.params.attachmentId, mailbox.id]);
   if (!rows[0]) throw new ApiError(404, '附件不存在', 'not_found');
   const item = rows[0];
+  if (req.query.inline === '1') return sendInlineImage(res, item);
   const filename = String(item.filename || 'attachment.bin').replace(/[\r\n"\\/]/g, '_');
   res.setHeader('Content-Type', 'application/octet-stream');
   res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
@@ -177,6 +179,7 @@ router.get('/:mailboxId/sent-attachments/:attachmentId', asyncRoute(async (req, 
   );
   if (!rows[0]) throw new ApiError(404, '附件不存在', 'not_found');
   const item = rows[0];
+  if (req.query.inline === '1') return sendInlineImage(res, item);
   const filename = String(item.filename || 'attachment.bin').replace(/[\r\n"\\/]/g, '_');
   res.setHeader('Content-Type', 'application/octet-stream');
   res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
@@ -299,10 +302,11 @@ router.post('/:mailboxId/forward/:messageId/drafts', requireAttachmentUpload(), 
 router.get('/:mailboxId/sent/:sentId', asyncRoute(async (req, res) => {
   const mailbox = await mailboxForRequest(req);
   const { rows } = await query(`SELECT sm.*,q.status AS queue_status,q.attempts,q.last_error,
-      (SELECT json_agg(json_build_object('id',a.id,'filename',a.filename,'content_type',a.content_type,'size_bytes',a.size_bytes)) FROM attachments a WHERE a.sent_message_id=sm.id) AS attachments
+      (SELECT json_agg(json_build_object('id',a.id,'filename',a.filename,'content_type',a.content_type,'size_bytes',a.size_bytes,'content_id',a.content_id)) FROM attachments a WHERE a.sent_message_id=sm.id) AS attachments
       FROM sent_messages sm LEFT JOIN outbound_queue q ON q.sent_message_id=sm.id WHERE sm.id=$1 AND sm.mailbox_id=$2`, [req.params.sentId, mailbox.id]);
   if (!rows[0]) throw new ApiError(404, '发件记录不存在', 'not_found');
-  sendData(res, { ...rows[0], html_body: sanitizeMailHtml(rows[0].html_body) });
+  const mail = rows[0];
+  sendData(res, { ...mail, html_body: renderMailHtml(mail.html_body, mail.attachments, (id) => `/api/${mailbox.id}/sent-attachments/${id}?inline=1`) });
 }));
 
 

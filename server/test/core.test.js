@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { isBlockedIp } from '../src/net-utils.js';
 import { dnsRecords, normalizeDomain, normalizeMailboxLocalPart, isUsableCatchAllMailbox } from '../src/domains.js';
 import { normalizeEmail, parseAddressList } from '../src/mail/mailer.js';
-import { cleanHtml, extractStoredVerificationCode, extractVerificationCode } from '../src/mail/parser.js';
-import { htmlToText } from '../src/mail/html.js';
+import { cleanHtml, extractStoredVerificationCode, extractVerificationCode, recoverInlineMailHtml } from '../src/mail/parser.js';
+import { htmlToText, inlineImageType, renderMailHtml } from '../src/mail/html.js';
 import {
   clearRateLimitBuckets, originGuard, rateLimit, rateLimitBucketCount, sessionCookieOptions
 } from '../src/http.js';
@@ -14,6 +14,7 @@ import { hashAddressPassword, verifyAddressPassword, verifyUserPassword } from '
 import {
   buildTelegramNewMailMessages,
   buildTelegramNewMailText,
+  prepareTelegramMailNotification,
   normalizeTelegramMailText
 } from '../src/telegram.js';
 import { aiChatEndpoint, aiModelsEndpoint, emailContent, telegramAiPlainText } from '../src/ai.js';
@@ -173,6 +174,24 @@ test('HTML sanitizer blocks remote tracking images', () => {
   assert.match(cleaned, /data-blocked-src="https:\/\/tracker\.example\/pixel\.gif"/);
 });
 
+test('viewer keeps remote image targets inert and resolves only known raster CID attachments', () => {
+  const stored = cleanHtml('<img src="//images.example/logo.png?x=1&amp;y=2"><img src="cid:logo%40example.com"><img src="cid:unsafe"><img src="/private"><img data-blocked-src="javascript:alert(1)">');
+  const rendered = renderMailHtml(stored, [
+    { id: 'logo-id', content_id: '<logo@example.com>', content_type: 'image/png' },
+    { id: 'unsafe-id', content_id: 'unsafe', content_type: 'image/svg+xml' }
+  ], (id) => '/api/attachments/' + id + '?inline=1');
+  assert.match(rendered, /data-blocked-src="https:\/\/images\.example\/logo\.png\?x=1&amp;y=2"/);
+  assert.match(rendered, / src="\/api\/attachments\/logo-id\?inline=1"/);
+  assert.doesNotMatch(rendered, / src="https:|unsafe-id|cid:|javascript:|\/private/);
+  assert.equal(inlineImageType('text/html'), '');
+});
+
+test('viewer can recover a CID reference stripped from a legacy stored email', async () => {
+  const raw = ['From: sender@example.com', 'To: demo@example.com', 'MIME-Version: 1.0', 'Content-Type: text/html; charset=utf-8', '', '<img src="cid:brand" alt="Logo">'].join('\r\n');
+  const recovered = await recoverInlineMailHtml('<img alt="Logo" />', raw, [{ id: '1', content_id: 'brand' }]);
+  assert.match(recovered, /src="cid:brand"/);
+});
+
 test('HTML mail text keeps action links and separates table cells', () => {
   const text = htmlToText('<p>请点击 <a href="https://example.com/login?token=a&amp;b=2">登录账户</a></p><table><tr><td>项目</td><td>账单</td></tr><tr><td>到期</td><td>2026-12-31</td></tr></table>');
   assert.match(text, /登录账户/);
@@ -242,7 +261,7 @@ test('telegram notification puts verification code first and escapes dynamic con
 
 test('telegram forwarding prefers complete HTML and cleans mail artifacts', () => {
   const plainPreview = '---------- Forwarded message ----------\n发件人: Example\n正文不完整';
-  const html = '<p>---------- Forwarded message ----------</p><p>发件人: Example &lt;no-reply@example.com&gt;</p><p>Date: 2026-12-05</p><p>Subject: &#x9a8c;&#35777;&#37038;&#20214;</p><p>To: demo@example.com</p><p>[image: Logo] &lt;https://example.com/logo.png&gt;</p><p>正文开头</p><p>' + '完整正文内容。'.repeat(800) + '</p><p>末尾内容-COMPLETE</p>';
+  const html = '<p>---------- Forwarded message ----------</p><p>发件人: Example &lt;no-reply@example.com&gt;</p><p>Date: 2026-12-05</p><p>Subject: &#x9a8c;&#35777;&#37038;&#20214;</p><p>To: demo@example.com</p><p>[image: Logo] &lt;https://example.com/logo.png&gt;</p><p>正文开头</p><p>' + '完整正文内容。'.repeat(80) + '</p><p>末尾内容-COMPLETE</p>';
   const messages = buildTelegramNewMailMessages({
     address: 'demo@example.com',
     subject: 'HTML 邮件',
@@ -258,24 +277,43 @@ test('telegram forwarding prefers complete HTML and cleans mail artifacts', () =
   assert.match(combined, /Date: 2026-12-05\n/);
   assert.match(combined, /Subject: 验证邮件\n/);
   assert.match(combined, /To: demo@example\.com\n/);
-  assert.ok(messages.length >= 2, 'long HTML body should be split into readable messages');
+  assert.equal(messages.length, 1);
   assert.ok(messages.every((message) => message.length <= 3_900));
 });
 
-test('telegram forwarding keeps long plain text complete across segments', () => {
-  const body = Array.from({ length: 1_500 }, (_, index) => `第${index + 1}行：长邮件内容`).join('\n');
+test('Telegram forwards one preview with a visible truncation notice and preserves the mail reference', () => {
   const messages = buildTelegramNewMailMessages({
-    id: '12345678-full-body',
-    address: 'demo@example.com',
-    subject: '长邮件',
-    fromAddress: 'sender@example.com',
-    text_body: `${body}\n末尾内容-LAST`
+    id: '12345678-full-body', subject: '"'.repeat(250), address: '&'.repeat(320),
+    fromName: '<'.repeat(160), fromAddress: '&'.repeat(320), text_body: '开头 &😀 ' + '&😀'.repeat(2000) + '末尾内容'
   });
-  const combined = messages.join('\n');
-  assert.match(combined, /末尾内容-LAST/);
-  assert.doesNotMatch(combined, /已显示前约/);
-  assert.ok(messages.length > 1);
-  assert.ok(messages.every((message) => message.length <= 3_900));
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /开头 &amp;😀/);
+  assert.doesNotMatch(messages[0], /末尾内容/);
+  assert.match(messages[0], /此处仅显示开头/);
+  assert.match(messages[0], /<code>12345678<\/code>/);
+  assert.ok(messages[0].length <= 3900);
+});
+
+test('Telegram asks AI only for long mail, uses cleaned HTML, and falls back to the preview if AI fails', async () => {
+  let calls = 0;
+  const item = { text_body: '短正文', html_body: '<p>HTML 开头</p><p>' + '包含补充细节。'.repeat(1000) + 'END</p>', code: '123456' };
+  const summarize = (mail) => {
+    calls++;
+    assert.match(mail.text_body, /HTML 开头.*END/s);
+    return '**账单** & <b>重点</b>';
+  };
+  assert.match(await prepareTelegramMailNotification({ text_body: '短正文' }, { summarize }), /短正文/);
+  assert.equal(calls, 0);
+  const summary = await prepareTelegramMailNotification(item, { summarize });
+  assert.equal(calls, 1);
+  assert.match(summary, /验证码：<code>123456<\/code>/);
+  assert.match(summary, /<b>AI 摘要<\/b>\n账单 &amp; 重点/);
+  assert.doesNotMatch(summary, /HTML 开头/);
+  const fallback = await prepareTelegramMailNotification(item, { summarize: () => { throw Error('timeout'); } });
+  assert.equal(fallback, buildTelegramNewMailMessages(item)[0]);
+  const oversized = await prepareTelegramMailNotification(item, { summarize: () => '&😀'.repeat(5000) });
+  assert.ok(oversized.length <= 3900);
+  assert.match(oversized, /…\n\n原邮件较长/);
 });
 
 test('telegram text normalization removes hidden controls and Markdown wrappers safely', () => {

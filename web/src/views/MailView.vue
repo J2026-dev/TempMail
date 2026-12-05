@@ -10,6 +10,7 @@ import {
 import ComposeModal from '../components/ComposeModal.vue';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import EmptyState from '../components/EmptyState.vue';
+import MailHtmlBody from '../components/MailHtmlBody.vue';
 import { api } from '../lib/api.js';
 import { appState, loadAppState } from '../lib/store.js';
 import { toast, toastError } from '../lib/toast.js';
@@ -62,7 +63,6 @@ const canSend = computed(() => canModify.value && activeMailbox.value?.can_send 
 const canCreateMailbox = computed(() => Boolean(appState.session?.userId || !appState.session?.mailboxId));
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / 40)));
 const allChecked = computed(() => messages.value.length > 0 && selectedIds.value.length === messages.value.length);
-const htmlBody = computed(() => selected.value?.html_body ? sanitizeForDisplay(selected.value.html_body) : '');
 const currentFolder = computed(() => folders.find((item) => item.id === activeFolder.value));
 const emptyCopy = computed(() => {
   if (search.value) return { title: '没有匹配的邮件', text: '换个关键词试试，或清空搜索条件。' };
@@ -78,28 +78,6 @@ function statusLabel(status) {
 function shortAddress(value) {
   if (!value) return '';
   return String(value).length > 28 ? `${String(value).slice(0, 25)}…` : String(value);
-}
-function sanitizeForDisplay(html) {
-  const doc = new DOMParser().parseFromString(String(html), 'text/html');
-  doc.querySelectorAll('script,iframe,object,embed,form,base,link,meta').forEach((node) => node.remove());
-  doc.querySelectorAll('img').forEach((image) => {
-    const note = doc.createElement('span');
-    note.className = 'blocked-image';
-    note.textContent = `[远程图片已阻止${image.getAttribute('alt') ? `：${image.getAttribute('alt')}` : ''}]`;
-    image.replaceWith(note);
-  });
-  doc.querySelectorAll('*').forEach((node) => {
-    for (const attr of [...node.attributes]) {
-      if (/^on/i.test(attr.name) || /url\s*\(/i.test(attr.value)) node.removeAttribute(attr.name);
-      if (attr.name === 'target') node.setAttribute('target', '_blank');
-      if (attr.name === 'rel') node.setAttribute('rel', 'noopener noreferrer nofollow');
-    }
-    if (node.tagName === 'A') {
-      node.setAttribute('target', '_blank');
-      node.setAttribute('rel', 'noopener noreferrer nofollow');
-    }
-  });
-  return doc.body.innerHTML;
 }
 async function copy(value, label = '内容') {
   if (!value) return;
@@ -527,7 +505,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
             <span v-if="selected.last_error || selected.error" class="danger-text">{{ selected.last_error || selected.error }}</span>
           </div>
 
-          <div v-if="htmlBody" class="mail-html" v-html="htmlBody"></div>
+          <MailHtmlBody v-if="selected.html_body" :key="selected.id" :html="selected.html_body" class="mail-html" />
           <pre v-else class="mail-text">{{ selected.text_body || '这封邮件没有可显示的正文。' }}</pre>
 
           <div v-if="selected.attachments?.length" class="attachment-section">
@@ -698,10 +676,6 @@ onBeforeUnmount(() => window.clearInterval(timer));
 .magic-callout p { margin: 3px 0 0; overflow: hidden; color: var(--primary); font-size: 9px; white-space: nowrap; text-overflow: ellipsis; }
 .delivery-strip { margin-top: 14px; padding: 9px 11px; display: flex; align-items: center; gap: 10px; border-radius: 7px; background: var(--surface-2); color: var(--muted); font-size: 9px; }
 .mail-html { margin-top: 20px; color: var(--ink-soft); font-size: 15px; line-height: 1.78; overflow-wrap: anywhere; }
-.mail-html :deep(img) { max-width: 100%; height: auto; }
-.mail-html :deep(a) { color: var(--primary); text-decoration: underline; }
-.mail-html :deep(table) { max-width: 100%; border-collapse: collapse; }
-.mail-html :deep(.blocked-image) { display: inline-block; padding: 7px 9px; border: 1px dashed var(--line); border-radius: 5px; color: var(--muted); background: var(--surface-2); font-size: 10px; }
 .mail-text { margin: 20px 0 0; padding: 0; border: 0; background: transparent; color: var(--ink-soft); font-family: inherit; font-size: 15px; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; }
 .attachment-section { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--line); }
 .attachment-section h3 { margin: 0 0 9px; display: flex; align-items: center; gap: 6px; font-size: 11px; }

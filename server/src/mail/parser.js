@@ -117,6 +117,17 @@ export function cleanHtml(html) {
   return sanitizeMailHtml(html);
 }
 
+// Older versions let mailparser replace CIDs with data URLs, then stripped them.
+// Reuse the original MIME only when a stored inline attachment may be missing.
+export async function recoverInlineMailHtml(html, raw, attachments) {
+  if (!raw || !attachments?.some((item) => item.content_id)
+      || !/<img\b(?![^>]*\s(?:src|data-blocked-src)=)[^>]*>/i.test(html || '')) return html;
+  try {
+    const parsed = await simpleParser(raw, { skipHtmlToText: true, skipTextToHtml: true, skipImageLinks: true });
+    return parsed.html || html;
+  } catch { return html; }
+}
+
 export async function resolveMailbox(address) {
   const normalized = String(address || '').trim().toLowerCase();
   const at = normalized.lastIndexOf('@');
@@ -153,7 +164,7 @@ export async function resolveMailbox(address) {
 }
 
 export async function parseAndStoreMail(rawBuffer, recipients, envelope = {}) {
-  const parsed = await simpleParser(rawBuffer, { skipHtmlToText: false, skipTextToHtml: true });
+  const parsed = await simpleParser(rawBuffer, { skipHtmlToText: false, skipTextToHtml: true, skipImageLinks: true });
   const html = cleanHtml(parsed.html || null);
   const text = String(parsed.text || '').slice(0, MAX_TEXT);
   const subject = String(parsed.subject || '(无主题)').slice(0, 500);
