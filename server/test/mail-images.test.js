@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { config } from '../src/config.js';
 import { collectRemoteImageUrls, renderMailHtml } from '../src/mail/html.js';
+import { cleanHtml, recoverMailHtml } from '../src/mail/parser.js';
 import { remoteImagePath, resolveRemoteImage, verifyRemoteImagePath, rasterImageType } from '../src/mail/remote-images.js';
 import { selectTelegramImages, telegramImageUpload } from '../src/telegram-images.js';
 
@@ -33,6 +34,40 @@ test('newsletter solid backgrounds preserve contrast without enabling CSS image 
   assert.match(rendered, /style="background:#123456;color:#fff"/);
   assert.match(rendered, /style="background-color:#abcdef"/);
   assert.doesNotMatch(rendered, /url\(|images\.example/);
+});
+
+test('historical newsletters recover card spacing, backgrounds and contrast in the reader', async (t) => {
+  t.mock.method(Date, 'now', () => 1_000);
+  const key = config.masterKey;
+  config.masterKey = Buffer.alloc(32, 7).toString('base64');
+  t.after(() => { config.masterKey = key; });
+  const source = 'https://images.example/card.png';
+  const original = `<div class="btn" style="display:flex">
+    <div style="display:grid;width:50%;padding:8px 4px 12px 4px">
+      <div style="width:500px;height:500px;background-image:url('${source}')"></div>
+      <div style="padding:8px 12px;border-radius:40px;background:#031242;display:flex;width:fit-content;margin:0 auto">
+        <span style="color:#fff">Read offer</span>
+      </div>
+    </div>
+  </div>`;
+  const stored = '<div><div style="width:500px;height:500px"></div><span style="color:#fff">Read offer</span></div>';
+  const raw = ['From: sender@example.com', 'MIME-Version: 1.0', 'Content-Type: text/html; charset=utf-8', '', original].join('\r\n');
+  const recovered = await recoverMailHtml(stored, raw, {});
+  const proxy = remoteImagePath(source, 'session-a').replace('&', '&amp;');
+  for (const html of [recovered, cleanHtml(original)]) {
+    const rendered = renderMailHtml(html, [], () => '', (url) => remoteImagePath(url, 'session-a'));
+    assert.ok(rendered.includes(`data-blocked-background="${proxy}"`));
+    for (const style of ['display:grid', 'padding:8px 4px 12px 4px', 'display:flex', 'background:#031242', 'color:#fff', 'margin:0 auto']) {
+      assert.ok(rendered.includes(style), style);
+    }
+    assert.doesNotMatch(rendered, /class="btn"|background-image:|images\.example/);
+  }
+  assert.equal(await recoverMailHtml(stored, raw, { mailHtmlLayoutVersion: 2 }), stored);
+  assert.equal(await recoverMailHtml(stored, 'x'.repeat(8 * 1024 * 1024 + 1), {}), stored);
+  const unsigned = renderMailHtml(original, [], () => '');
+  assert.match(unsigned, /data-blocked-background="unavailable"/);
+  assert.doesNotMatch(unsigned, /images\.example/);
+  assert.deepEqual(collectRemoteImageUrls(original), []);
 });
 
 test('remote image resolver rejects non-public destinations before a connection is opened', async () => {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { isBlockedIp } from '../src/net-utils.js';
 import { dnsRecords, normalizeDomain, normalizeMailboxLocalPart, isUsableCatchAllMailbox } from '../src/domains.js';
 import { normalizeEmail, parseAddressList } from '../src/mail/mailer.js';
-import { cleanHtml, extractStoredVerificationCode, extractVerificationCode, recoverInlineMailHtml } from '../src/mail/parser.js';
+import { cleanHtml, extractStoredVerificationCode, extractVerificationCode, recoverMailHtml } from '../src/mail/parser.js';
 import { htmlToText, inlineImageType, renderMailHtml } from '../src/mail/html.js';
 import {
   clearRateLimitBuckets, originGuard, rateLimit, rateLimitBucketCount, sessionCookieOptions
@@ -189,7 +189,7 @@ test('viewer keeps remote image targets inert and resolves only known raster CID
 
 test('viewer can recover a CID reference stripped from a legacy stored email', async () => {
   const raw = ['From: sender@example.com', 'To: demo@example.com', 'MIME-Version: 1.0', 'Content-Type: text/html; charset=utf-8', '', '<img src="cid:brand" alt="Logo">'].join('\r\n');
-  const recovered = await recoverInlineMailHtml('<img alt="Logo" />', raw, [{ id: '1', content_id: 'brand' }]);
+  const recovered = await recoverMailHtml('<img alt="Logo" />', raw, {});
   assert.match(recovered, /src="cid:brand"/);
 });
 

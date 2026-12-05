@@ -36,6 +36,7 @@ const allowedTags = sanitizeHtml.defaults.allowedTags.concat([
 
 const allowedAttributes = {
   '*': ['style', 'class', 'width', 'height', 'align', 'valign', 'bgcolor', 'color', 'title'],
+  div: ['data-blocked-background'],
   a: ['href', 'name', 'target', 'rel', 'title'],
   img: ['src', 'alt', 'width', 'height', 'style', 'data-blocked-src', 'title'],
   font: ['color', 'face', 'size'],
@@ -43,6 +44,14 @@ const allowedAttributes = {
   td: ['colspan', 'rowspan', 'width', 'height', 'align', 'valign', 'style', 'bgcolor'],
   th: ['colspan', 'rowspan', 'width', 'height', 'align', 'valign', 'style', 'bgcolor']
 };
+
+// Bound the spacing restored from newsletter templates; no functions or negative offsets.
+const spacingLength = '(?:0|(?:[0-9]{1,2}|[12][0-9]{2})(?:\\.[0-9]{1,2})?px|[0-5](?:\\.[0-9]{1,2})?(?:em|rem)|[0-9]{1,2}(?:\\.[0-9]{1,2})?%)';
+const padding = new RegExp(`^${spacingLength}(?:\\s+${spacingLength}){0,3}$`, 'i');
+const marginLength = `(?:${spacingLength}|auto)`;
+const margin = new RegExp(`^${marginLength}(?:\\s+${marginLength}){0,3}$`, 'i');
+const sidePadding = new RegExp(`^${spacingLength}$`, 'i');
+const sideMargin = new RegExp(`^${marginLength}$`, 'i');
 
 const allowedStyles = {
   '*': {
@@ -56,21 +65,39 @@ const allowedStyles = {
     'font-style': [/^(normal|italic|oblique)$/i],
     'text-align': [/^(left|right|center|justify)$/i],
     'text-decoration': [/^(none|underline|line-through)$/i],
-    padding: [/^[\d\s.]+(?:px|em|rem|%)?$/],
-    margin: [/^[\d\s.]+(?:px|em|rem|%)?$/],
-    width: [/^\d+(?:px|%)$/],
+    padding: [padding],
+    'padding-top': [sidePadding], 'padding-right': [sidePadding], 'padding-bottom': [sidePadding], 'padding-left': [sidePadding],
+    margin: [margin],
+    'margin-top': [sideMargin], 'margin-right': [sideMargin], 'margin-bottom': [sideMargin], 'margin-left': [sideMargin],
+    width: [/^(?:\d+(?:px|%)|auto|fit-content)$/i],
     'max-width': [/^\d+(?:px|%)$/],
     height: [/^\d+(?:px|%)$/],
-    'line-height': [/^\d+(?:\.\d+)?(?:px|em|rem|%)?$/],
+    'line-height': [/^(?:\d+(?:\.\d+)?(?:px|em|rem|%)?|normal)$/i],
     border: [/^[\d\s.#a-z-]+$/i],
     'border-color': [/^#(?:[0-9a-f]{3,8})$/i, /^rgba?\([\d\s.,%]+\)$/i, /^[a-z-]+$/i],
     'border-width': [/^\d+(?:px)?$/],
     'border-style': [/^(none|solid|dashed|dotted)$/i],
     'border-radius': [/^\d+(?:px|%)?$/],
-    display: [/^(block|inline|inline-block|table|table-row|table-cell|none)$/i],
+    display: [/^(block|inline|inline-block|table|table-row|table-cell|none|flex|inline-flex|grid|inline-grid)$/i],
+    'flex-direction': [/^(row|column)$/i],
+    'flex-wrap': [/^(wrap|nowrap)$/i],
+    'align-items': [/^(start|center|end|stretch|baseline|flex-start|flex-end)$/i],
+    'justify-content': [/^(start|center|end|flex-start|flex-end|space-between|space-around|space-evenly)$/i],
+    gap: [sidePadding],
     'vertical-align': [/^(top|middle|bottom|baseline)$/i]
   }
 };
+
+// Recognize a single inline background-image URL. Never pass the original CSS
+// URL through the style allowlist or evaluate layered/shorthand declarations.
+function inlineBackgroundUrl(style) {
+  const pattern = /(?:^|;)\s*background-image\s*:\s*url\(\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s()'";]+))\s*\)\s*(?:!important\s*)?(?=;|$)/gi;
+  let url = '';
+  for (const match of String(style || '').matchAll(pattern)) {
+    url = webImageUrl(match[1] ?? match[2] ?? match[3]);
+  }
+  return url;
+}
 
 function safeProtocol(value, protocols) {
   const input = String(value || '').trim();
@@ -87,13 +114,14 @@ function safeProtocol(value, protocols) {
  * Sanitize email HTML for browser rendering.
  *
  * Remote images are blocked by default and retained only as data-blocked-src so
- * the UI can display a privacy notice. Scripts, forms, frames, event handlers,
- * unsafe URLs, and CSS constructs such as url() are removed.
+ * the UI can display a privacy notice. Background images are likewise inert;
+ * only the browser viewer can opt in to displaying signed raster images.
+ * Scripts, forms, frames, event handlers and CSS url() are removed.
  */
 export function sanitizeMailHtml(value, options = {}) {
   if (!value) return null;
   const {
-    blockRemoteImages = true,
+    blockRemoteImages = true, forDisplay = false,
     inlineImageUrl, remoteImageUrl,
     maxLength = MAX_HTML_BYTES
   } = options;
@@ -110,6 +138,14 @@ export function sanitizeMailHtml(value, options = {}) {
     },
     allowedStyles,
     transformTags: {
+      ...(forDisplay ? { '*': (tagName, { class: _class, ...attribs }) => ({ tagName, attribs }) } : {}),
+      div: (tagName, { 'data-blocked-background': blocked, ...attribs }) => {
+        const remote = blockRemoteImages && (inlineBackgroundUrl(attribs.style) || webImageUrl(blocked));
+        if (remote) {
+          attribs['data-blocked-background'] = forDisplay ? remoteImageUrl?.(remote) || 'unavailable' : remote;
+        }
+        return { tagName, attribs };
+      },
       a: (tagName, attribs) => {
         const safe = safeProtocol(attribs.href, SAFE_LINK_PROTOCOLS);
         return {
@@ -140,7 +176,7 @@ export function renderMailHtml(value, attachments, attachmentPath, remoteImageUr
   const images = new Map((attachments || [])
     .filter((item) => item.content_id && inlineImageType(item.content_type))
     .map((item) => [contentId(item.content_id), attachmentPath(item.id)]));
-  return sanitizeMailHtml(value, { inlineImageUrl: (cid) => images.get(cid), remoteImageUrl });
+  return sanitizeMailHtml(value, { forDisplay: true, inlineImageUrl: (cid) => images.get(cid), remoteImageUrl });
 }
 
 export function collectRemoteImageUrls(value, limit = 8) {

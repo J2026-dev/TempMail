@@ -12,7 +12,7 @@ import { config } from '../config.js';
 import { assertMailboxCanSend } from '../mailbox-permissions.js';
 import { renderMailHtml, sanitizeOutboundHtml, sendInlineImage } from '../mail/html.js';
 import { remoteImagePath } from '../mail/remote-images.js';
-import { extractStoredVerificationCode, recoverInlineMailHtml } from '../mail/parser.js';
+import { extractStoredVerificationCode, recoverMailHtml } from '../mail/parser.js';
 
 const router = express.Router();
 const MAX_ATTACHMENTS = 10;
@@ -112,7 +112,7 @@ router.get('/:mailboxId/messages/:messageId', asyncRoute(async (req, res) => {
     mail.verification_code = parsedCode;
     await query('UPDATE messages SET verification_code=$1 WHERE id=$2', [parsedCode, mail.id]);
   }
-  const html = await recoverInlineMailHtml(mail.html_body, raw, mail.attachments);
+  const html = await recoverMailHtml(mail.html_body, raw, mail.headers);
   sendData(res, { ...mail, html_body: renderMailHtml(html, mail.attachments, (id) => `/api/${mailbox.id}/attachments/${id}?inline=1`, (url) => remoteImagePath(url, req.session?.id)), tags: tags.rows.map((x) => x.tag) });
 }));
 

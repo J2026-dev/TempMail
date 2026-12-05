@@ -10,6 +10,7 @@ const props = defineProps({
 const plainText = computed(() => (props.text || '').trim());
 const showText = ref(false);
 const showRemote = ref(appState.meta.autoLoadRemoteImages === true);
+const proxyImagePath = /^\/api\/mail-image\?p=[\w-]{1,5600}&s=[\w-]{43}$/;
 watch(() => [props.html, appState.meta.autoLoadRemoteImages], () => {
   showRemote.value = appState.meta.autoLoadRemoteImages === true;
 });
@@ -29,7 +30,7 @@ const rendered = computed(() => {
   let remoteCount = 0;
   for (const image of template.content.querySelectorAll('img')) {
     const remote = image.getAttribute('data-blocked-src');
-    const url = /^\/api\/mail-image\?p=[\w-]+&s=[\w-]{43}$/.test(remote || '') ? remote : '';
+    const url = proxyImagePath.test(remote || '') ? remote : '';
     const source = image.getAttribute('src');
     image.removeAttribute('data-blocked-src');
     image.removeAttribute('srcset');
@@ -44,12 +45,49 @@ const rendered = computed(() => {
       image.replaceWith(placeholder('图片不可用', image));
     }
   }
+  for (const block of template.content.querySelectorAll('div[data-blocked-background]')) {
+    const url = block.getAttribute('data-blocked-background');
+    block.removeAttribute('data-blocked-background');
+    const canLoad = proxyImagePath.test(url || '');
+    if (canLoad) remoteCount++;
+    if (block.childElementCount || block.textContent.trim()) {
+      if (canLoad && showRemote.value) {
+        block.style.backgroundImage = `url("${url}")`;
+        block.style.backgroundSize = 'cover';
+        block.style.backgroundPosition = 'center';
+      }
+      continue;
+    }
+    // Empty artwork blocks advertised fixed heights, even when nothing loaded.
+    // Render them as responsive images rather than leaving the original spacer.
+    if (!canLoad || !showRemote.value) {
+      block.remove();
+      continue;
+    }
+    const image = template.content.ownerDocument.createElement('img');
+    image.className = 'mail-decoration';
+    image.alt = '';
+    image.loading = 'lazy';
+    image.referrerPolicy = 'no-referrer';
+    image.src = url;
+    const width = block.style.getPropertyValue('width');
+    if (/^\d+px$/.test(width)) block.style.setProperty('--mail-decoration-width', width);
+    block.style.removeProperty('width');
+    block.style.removeProperty('height');
+    block.style.removeProperty('padding');
+    block.removeAttribute('width');
+    block.removeAttribute('height');
+    block.classList.add('mail-decoration-block');
+    block.replaceChildren(image);
+  }
   return { body: template.innerHTML, remoteCount };
 });
 
 function onImageError(event) {
   const image = event.target;
-  if (image?.tagName === 'IMG') image.replaceWith(placeholder('图片加载失败', image));
+  if (image?.tagName !== 'IMG') return;
+  if (image.classList.contains('mail-decoration')) image.parentElement?.remove();
+  else image.replaceWith(placeholder('图片加载失败', image));
 }
 </script>
 
@@ -76,6 +114,9 @@ function onImageError(event) {
 .mail-image-toolbar small { color: var(--muted); font-size: 12px; }
 .mail-plain-content { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 .mail-html-content { max-width: 100%; overflow-x: auto; }
+.mail-html-content :deep(div) { min-width: 0; max-width: 100%; }
+.mail-html-content :deep(.mail-decoration-block) { width: 100%; max-width: min(100%, var(--mail-decoration-width, 100%)); }
+.mail-html-content :deep(.mail-decoration) { display: block; width: 100%; height: auto; }
 .mail-html-content :deep(img) { max-width: 100%; height: auto; }
 .mail-html-content :deep(a) { color: var(--primary); text-decoration: underline; }
 .mail-html-content :deep(table) { max-width: 100%; border-collapse: collapse; }

@@ -6,7 +6,8 @@ import { eventBus } from '../events.js';
 import { sanitizeMailHtml, htmlToText } from './html.js';
 
 const MAX_TEXT = 2_000_000;
-const MAX_HTML = 5_000_000;
+const MAX_PREVIEW_RECOVERY_BYTES = 8 * 1024 * 1024;
+const MAIL_HTML_LAYOUT_VERSION = 2;
 
 function addressList(value) {
   if (!value) return [];
@@ -117,11 +118,12 @@ export function cleanHtml(html) {
   return sanitizeMailHtml(html);
 }
 
-// Older versions let mailparser replace CIDs with data URLs, then stripped them.
-// Reuse the original MIME only when a stored inline attachment may be missing.
-export async function recoverInlineMailHtml(html, raw, attachments) {
-  if (!raw || !attachments?.some((item) => item.content_id)
-      || !/<img\b(?![^>]*\s(?:src|data-blocked-src)=)[^>]*>/i.test(html || '')) return html;
+// Legacy HTML has already lost styles and may also have lost CID references.
+// Recover from the retained MIME on demand without modifying stored messages.
+// The caller must render the recovered HTML through renderMailHtml.
+export async function recoverMailHtml(html, raw, headers) {
+  if (!html || !raw || headers?.mailHtmlLayoutVersion === MAIL_HTML_LAYOUT_VERSION
+      || raw.length > MAX_PREVIEW_RECOVERY_BYTES || Buffer.byteLength(raw) > MAX_PREVIEW_RECOVERY_BYTES) return html;
   try {
     const parsed = await simpleParser(raw, { skipHtmlToText: true, skipTextToHtml: true, skipImageLinks: true });
     return parsed.html || html;
@@ -192,7 +194,7 @@ export async function parseAndStoreMail(rawBuffer, recipients, envelope = {}) {
         await client.query(
           `INSERT INTO messages (id, mailbox_id, message_id, thread_id, from_address, from_name, to_addresses, cc_addresses, subject, preview, text_body, html_body, raw, headers, verification_code, magic_link, folder, is_unread, size_bytes, received_at)
            VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11,$12,$13,$14::jsonb,$15,$16,$17,true,$18,$19)`,
-          [id, resolved.mailbox.id, messageId, threadId, fromAddress, fromName, JSON.stringify(toAddresses), JSON.stringify(addressList(parsed.cc)), subject, preview, text, html, rawBuffer.toString('utf8'), JSON.stringify({ ...headerObj, deliveredTo: resolved.originalAddress }), code, magicLink, spam ? 'spam' : 'inbox', rawBuffer.length, parsed.date || new Date()]
+          [id, resolved.mailbox.id, messageId, threadId, fromAddress, fromName, JSON.stringify(toAddresses), JSON.stringify(addressList(parsed.cc)), subject, preview, text, html, rawBuffer.toString('utf8'), JSON.stringify({ ...headerObj, deliveredTo: resolved.originalAddress, mailHtmlLayoutVersion: MAIL_HTML_LAYOUT_VERSION }), code, magicLink, spam ? 'spam' : 'inbox', rawBuffer.length, parsed.date || new Date()]
         );
         for (const attachment of parsed.attachments || []) {
           if (!attachment.content || attachment.content.length > 20 * 1024 * 1024) continue;

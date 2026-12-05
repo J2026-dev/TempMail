@@ -22,7 +22,7 @@ import {
 import { migrateCloudflareBackup } from '../migration/cloudflare.js';
 import { renderMailHtml, sendInlineImage } from '../mail/html.js';
 import { remoteImagePath } from '../mail/remote-images.js';
-import { extractStoredVerificationCode, recoverInlineMailHtml } from '../mail/parser.js';
+import { extractStoredVerificationCode, recoverMailHtml } from '../mail/parser.js';
 
 const router = express.Router();
 router.use(requireAdmin);
@@ -513,7 +513,7 @@ router.get('/mailboxes/:id/messages/:messageId', asyncRoute(async (req, res) => 
     mail.verification_code = parsedCode;
     await query('UPDATE messages SET verification_code=$1 WHERE id=$2', [parsedCode, mail.id]);
   }
-  const html = await recoverInlineMailHtml(html_body, raw, mail.attachments);
+  const html = await recoverMailHtml(html_body, raw, mail.headers);
   const safeHtmlBody = renderMailHtml(html, mail.attachments, (id) => `/api/admin/mailboxes/${mail.mailbox_id}/messages/${mail.id}/attachments/${id}?inline=1`, (url) => remoteImagePath(url, req.session?.id));
   sendData(res, { ...mail, html_body: safeHtmlBody, tags: tags.rows.map((x) => x.tag) });
 }));
