@@ -1333,9 +1333,15 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
             <div class="panel-head"><div><span class="eyebrow">SCHEDULE</span><h2>自动备份</h2></div><DatabaseBackup :size="19" /></div>
             <div class="form-stack">
               <label class="toggle-row"><span><strong>启用定时备份</strong><small>按服务器本地时间自动执行。</small></span><input v-model="backupForm.enabled" type="checkbox" class="switch"></label>
-              <div class="form-grid">
+              <div class="form-grid backup-schedule-fields">
                 <label class="field"><span>每天执行时间</span><input v-model="backupForm.schedule" class="input" type="time" required></label>
-                <label class="field"><span>本地备份自动清理</span><select v-model="backupForm.localRetentionDays" class="select"><option :value="0">不自动清理</option><option :value="1">保留 1 天</option><option :value="3">保留 3 天</option><option :value="7">保留 7 天</option></select><small>与定时备份独立，也会清理过期的手动备份与恢复前快照。</small></label>
+                <label class="field">
+                  <span>本地备份自动清理</span>
+                  <select v-model="backupForm.localRetentionDays" class="select" aria-describedby="local-backup-retention-note">
+                    <option :value="0">不自动清理</option><option :value="1">保留 1 天</option><option :value="3">保留 3 天</option><option :value="7">保留 7 天</option>
+                  </select>
+                </label>
+                <small id="local-backup-retention-note" class="backup-retention-note">独立于定时备份，也会清理过期的手动备份和恢复前快照。</small>
               </div>
               <label class="field"><span>备份目的地</span><select v-model="backupForm.location" class="select"><option value="local">本地磁盘</option><option value="webdav">WebDAV</option></select></label>
               <label class="toggle-row"><span><strong>加密备份</strong><small>使用 AES-256-GCM；恢复时必须输入备份密码。</small></span><input v-model="backupForm.encryptionEnabled" type="checkbox" class="switch"></label>
@@ -1737,6 +1743,16 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .settings-actions { grid-column: 1 / -1; display: flex; justify-content: flex-end; }
 .form-stack { display: grid; gap: 14px; margin-top: 16px; }
 .settings-card > .form-stack { flex: 1; margin-top: 0; padding: 20px; align-content: start; }
+.backup-schedule-fields { align-items: start; row-gap: 7px; }
+.backup-schedule-fields .field { min-width: 0; }
+.backup-schedule-fields .input, .backup-schedule-fields .select { height: 44px; min-width: 0; }
+.backup-schedule-fields .select { background-position: calc(100% - 16px) 50%, calc(100% - 11px) 50%; }
+.backup-retention-note { grid-column: 2; color: var(--muted); font-size: 12px; line-height: 1.55; }
+@media (max-width: 740px) {
+  .backup-schedule-fields { grid-template-columns: minmax(0, 1fr); }
+  .backup-schedule-fields .field + .field { margin-top: 7px; }
+  .backup-retention-note { grid-column: 1; }
+}
 .field { display: grid; gap: 6px; color: var(--ink-soft); font-size: 11px; }
 .field > span { display: flex; align-items: center; gap: 7px; font-weight: 600; }
 .field small { color: var(--muted); font-size: 10px; line-height: 1.5; }

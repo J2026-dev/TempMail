@@ -28,14 +28,17 @@ const folders = [
 ];
 const activeFolder = ref('inbox');
 const messages = ref([]);
-const sentRows = ref([]);
+const messageList = ref(null);
 const selected = ref(null);
 const selectedKind = ref('mail');
 const downloadingMail = ref(false);
 const selectedIds = ref([]);
 const total = ref(0);
 const page = ref(1);
+const pageSizes = [10, 30, 100];
+const pageSize = ref(30);
 const search = ref('');
+const appliedSearch = ref('');
 const loading = ref(false);
 const refreshing = ref(false);
 const busy = ref('');
@@ -63,13 +66,13 @@ const canModify = computed(() => Boolean(
 const canReceive = computed(() => canModify.value && activeMailbox.value?.can_receive !== false);
 const canSend = computed(() => canModify.value && activeMailbox.value?.can_send !== false);
 const canCreateMailbox = computed(() => Boolean(appState.session?.userId || !appState.session?.mailboxId));
-const totalPages = computed(() => Math.max(1, Math.ceil(total.value / 40)));
+const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)));
 const allChecked = computed(() => messages.value.length > 0 && selectedIds.value.length === messages.value.length);
 const currentFolder = computed(() => folders.find((item) => item.id === activeFolder.value));
 const recipientLabel = computed(() => formatRecipients(selected.value?.to_addresses, { includeNames: true }) || activeMailbox.value?.address || '—');
 const ccLabel = computed(() => formatRecipients(selected.value?.cc_addresses, { includeNames: true }));
 const emptyCopy = computed(() => {
-  if (search.value) return { title: '没有匹配的邮件', text: '换个关键词试试，或清空搜索条件。' };
+  if (appliedSearch.value) return { title: '没有匹配的邮件', text: '换个关键词试试，或清空搜索条件。' };
   if (!canReceive.value && ['inbox', 'starred'].includes(activeFolder.value)) return { title: '该邮箱已关闭收信', text: '历史邮件仍可阅读；如需接收新邮件，请联系管理员重新开启收信权限。' };
   if (activeFolder.value === 'draft') return { title: '草稿箱是空的', text: '写一半的邮件可以先保存草稿，稍后继续。' };
   if (activeFolder.value === 'sent') return { title: '还没有发件记录', text: '发送第一封邮件后，会在这里看到投递状态。' };
@@ -95,60 +98,69 @@ async function loadMailboxes() {
   if (!activeMailbox.value) return;
   if (!route.params.mailboxId) await router.replace(`/mail/${activeMailbox.value.id}`);
 }
-async function loadMessages({ silent = false, autoOpen = false } = {}) {
-  if (!activeMailbox.value) {
+async function loadMessages({ silent = false, autoOpen = false, resetScroll = false } = {}) {
+  const mailboxId = activeMailbox.value?.id;
+  const folder = activeFolder.value;
+  const size = pageSize.value;
+  const keyword = appliedSearch.value;
+  const serial = ++requestSerial;
+  const isCurrent = () => serial === requestSerial && mailboxId === activeMailbox.value?.id;
+  if (!mailboxId) {
     messages.value = [];
     total.value = 0;
+    loading.value = false;
+    refreshing.value = false;
     return;
   }
-  const serial = ++requestSerial;
-  if (silent) refreshing.value = true;
-  else loading.value = true;
+  refreshing.value = silent;
+  loading.value = !silent;
   errorText.value = '';
-  let shouldAutoOpen = false;
+  let loaded = false;
   try {
-    if (isSentFolder.value) {
-      const rows = await api(`/api/${activeMailbox.value.id}/sent`);
-      if (serial !== requestSerial) return;
-      sentRows.value = rows || [];
-      const filtered = isDraftFolder.value ? sentRows.value.filter((item) => item.status === 'draft') : sentRows.value;
-      messages.value = search.value.trim()
-        ? filtered.filter((item) => `${item.subject} ${item.from_address} ${formatRecipients(item.to_addresses, { includeNames: true })}`.toLowerCase().includes(search.value.trim().toLowerCase()))
-        : filtered;
-      total.value = messages.value.length;
-      page.value = 1;
-    } else {
-      const params = new URLSearchParams({ folder: activeFolder.value, page: String(page.value), limit: '40' });
-      if (search.value.trim()) params.set('search', search.value.trim());
-      const data = await api(`/api/${activeMailbox.value.id}/messages?${params}`);
-      if (serial !== requestSerial) return;
-      messages.value = data.items || [];
-      total.value = Number(data.total || 0);
+    const collection = isSentFolder.value ? 'sent' : 'messages';
+    const fetchPage = (number) => {
+      const params = new URLSearchParams({ folder, page: String(number), limit: String(size) });
+      if (keyword) params.set('search', keyword);
+      return api(`/api/${mailboxId}/${collection}?${params}`);
+    };
+    let requestedPage = page.value;
+    let data = await fetchPage(requestedPage);
+    if (!isCurrent()) return;
+    let lastPage = Math.max(1, Math.ceil(data.total / size));
+    while (requestedPage > lastPage) {
+      requestedPage = lastPage;
+      data = await fetchPage(requestedPage);
+      if (!isCurrent()) return;
+      lastPage = Math.max(1, Math.ceil(data.total / size));
+      resetScroll = true;
     }
-    if (!silent) selectedIds.value = [];
-    shouldAutoOpen = autoOpen;
+    if (requestedPage !== page.value) closeDetail();
+    page.value = requestedPage;
+    messages.value = data.items;
+    total.value = data.total;
+    const visibleIds = new Set(messages.value.map((item) => item.id));
+    selectedIds.value = silent ? selectedIds.value.filter((id) => visibleIds.has(id)) : [];
+    if (resetScroll && messageList.value) messageList.value.scrollTop = 0;
+    loaded = true;
   } catch (error) {
-    if (serial === requestSerial) {
+    if (isCurrent()) {
       errorText.value = error.message;
       toastError(error);
     }
   } finally {
-    if (serial === requestSerial) {
+    if (isCurrent()) {
       loading.value = false;
       refreshing.value = false;
     }
   }
-  const autoTarget = messages.value.find((item) => item.status !== 'draft');
-  if (shouldAutoOpen && autoTarget && !isDraftFolder.value && window.matchMedia('(min-width: 901px)').matches) {
+  const autoTarget = messages.value[0];
+  if (loaded && autoOpen && autoTarget && !isDraftFolder.value && window.matchMedia('(min-width: 901px)').matches) {
     await openMessage(autoTarget);
   }
 }
 async function switchFolder(id) {
   activeFolder.value = id;
-  page.value = 1;
-  closeDetail();
-  selectedIds.value = [];
-  await loadMessages({ autoOpen: true });
+  await openListPage(1, { resetTotal: true });
 }
 async function switchMailbox(id) {
   if (id === activeMailbox.value?.id) return;
@@ -249,11 +261,26 @@ async function bulk(action) {
   } catch (error) { toastError(error); }
   finally { busy.value = ''; }
 }
-async function searchNow() { page.value = 1; await loadMessages({ autoOpen: true }); }
-function changePage(next) {
-  if (next < 1 || next > totalPages.value || next === page.value) return;
+async function openListPage(next, { resetTotal = false } = {}) {
+  closeDetail();
+  selectedIds.value = [];
+  messages.value = [];
   page.value = next;
-  loadMessages({ autoOpen: true });
+  if (resetTotal) total.value = 0;
+  await loadMessages({ autoOpen: true, resetScroll: true });
+}
+function searchNow() {
+  appliedSearch.value = search.value.trim();
+  return openListPage(1, { resetTotal: true });
+}
+function changePage(next) {
+  if (loading.value || next < 1 || next > totalPages.value || next === page.value) return;
+  return openListPage(next);
+}
+function changePageSize(size) {
+  if (size === pageSize.value || !pageSizes.includes(size)) return;
+  pageSize.value = size;
+  return openListPage(1);
 }
 async function resend() {
   if (!canSend.value || !selected.value) return;
@@ -297,8 +324,7 @@ async function createMailbox() {
     showCreate.value = false;
     Object.assign(form, { prefix: '', domain: domains.value[0] || '', ttlHours: 24, permanent: false, password: '', label: '' });
     await loadMailboxes();
-    activeFolder.value = 'inbox';
-    await loadMessages({ autoOpen: true });
+    await switchFolder('inbox');
   } catch (error) { toastError(error); }
   finally { createBusy.value = false; }
 }
@@ -358,17 +384,18 @@ async function runConfirm() {
 }
 watch(() => route.params.mailboxId, async () => {
   if (!route.params.mailboxId && activeMailbox.value) await router.replace(`/mail/${activeMailbox.value.id}`);
-  else if (activeMailbox.value) { closeDetail(); await loadMessages({ autoOpen: true }); }
+  else await openListPage(1, { resetTotal: true });
 });
-watch(search, () => { if (!search.value) searchNow(); });
+watch(search, () => { if (!search.value && appliedSearch.value) searchNow(); });
 onMounted(async () => {
   await loadMailboxes();
   await loadMessages({ autoOpen: true });
   timer = window.setInterval(() => {
-    if (['inbox', 'starred', 'spam', 'trash'].includes(activeFolder.value) && !document.hidden) loadMessages({ silent: true });
+    if (page.value === 1 && !loading.value && !refreshing.value && !selectedIds.value.length && !document.hidden
+      && ['inbox', 'starred', 'spam', 'trash'].includes(activeFolder.value)) loadMessages({ silent: true });
   }, 30000);
 });
-onBeforeUnmount(() => window.clearInterval(timer));
+onBeforeUnmount(() => { window.clearInterval(timer); requestSerial++; detailSerial++; });
 </script>
 <template>
   <div class="mail-shell reader-active">
@@ -423,7 +450,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
 
       <div class="search-bar">
         <Search :size="15" />
-        <input v-model="search" type="search" :placeholder="isSentFolder ? '搜索发件人和主题…' : '搜索主题、发件人或正文摘要…'" @keydown.enter="searchNow">
+        <input v-model="search" type="search" maxlength="200" :placeholder="isSentFolder ? '搜索主题、发件人或收件人…' : '搜索主题、发件人或正文摘要…'" @keydown.enter="searchNow">
         <button v-if="search" type="button" @click="search = ''">清除</button>
       </div>
 
@@ -435,15 +462,15 @@ onBeforeUnmount(() => window.clearInterval(timer));
         <button type="button" @click="bulk('trash')"><Trash2 :size="13" />删除</button>
       </div>
 
-      <div class="message-list" :class="{ busy: loading }">
+      <div ref="messageList" class="message-list" :class="{ busy: loading }" :aria-busy="loading">
         <div v-if="loading && !messages.length" class="list-loading"><LoaderCircle class="spin" :size="22" /><span>正在取信…</span></div>
-        <div v-else-if="errorText" class="list-error"><CircleAlert :size="20" /><span>{{ errorText }}</span><button class="btn sm" @click="loadMessages()">重试</button></div>
+        <div v-else-if="errorText" class="list-error"><CircleAlert :size="20" /><span>{{ errorText }}</span><button class="btn sm" @click="loadMessages({ autoOpen: !selected, resetScroll: true })">重试</button></div>
         <EmptyState v-else-if="!messages.length" :title="emptyCopy.title" :text="emptyCopy.text">
           <button v-if="activeFolder === 'inbox' && activeMailbox && canSend" class="btn primary sm" @click="openNew"><Send :size="14" />写第一封邮件</button>
         </EmptyState>
         <template v-else>
           <div v-if="!isSentFolder" class="list-head">
-            <label v-if="canModify" class="check-wrap"><input type="checkbox" :checked="allChecked" @change="toggleAll"><span>全选</span></label>
+            <label v-if="canModify" class="check-wrap"><input type="checkbox" :checked="allChecked" @change="toggleAll"><span>全选本页</span></label>
             <span>{{ total }} 封邮件</span>
           </div>
           <article
@@ -477,10 +504,18 @@ onBeforeUnmount(() => window.clearInterval(timer));
         </template>
       </div>
 
-      <footer v-if="!isSentFolder && totalPages > 1" class="pagination">
-        <button class="icon-button" type="button" :disabled="page <= 1" @click="changePage(page - 1)"><ChevronLeft :size="16" /></button>
-        <span>{{ page }} / {{ totalPages }}</span>
-        <button class="icon-button" type="button" :disabled="page >= totalPages" @click="changePage(page + 1)"><ChevronRight :size="16" /></button>
+      <footer v-if="activeMailbox" class="pagination">
+        <label class="page-size">
+          <span>每页封数</span>
+          <select class="select" :value="pageSize" @change="changePageSize(Number($event.target.value))">
+            <option v-for="size in pageSizes" :key="size" :value="size">{{ size }} / 页</option>
+          </select>
+        </label>
+        <nav class="page-navigation" aria-label="邮件列表分页">
+          <button class="icon-button" type="button" aria-label="上一页" :disabled="loading || page <= 1" @click="changePage(page - 1)"><ChevronLeft :size="16" /></button>
+          <span aria-live="polite">{{ page }} / {{ totalPages }}</span>
+          <button class="icon-button" type="button" aria-label="下一页" :disabled="loading || page >= totalPages" @click="changePage(page + 1)"><ChevronRight :size="16" /></button>
+        </nav>
       </footer>
     </section>
 
@@ -667,7 +702,11 @@ onBeforeUnmount(() => window.clearInterval(timer));
 .star-button:hover, .star-button.starred { color: var(--amber); }
 .list-loading, .list-error { min-height: 240px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--muted); font-size: 11px; }
 .list-error { color: var(--coral); }
-.pagination { min-height: 44px; padding: 6px 12px; display: flex; align-items: center; justify-content: center; gap: 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 10px; }
+.pagination { flex: 0 0 auto; padding: 8px 12px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; border-top: 1px solid var(--line); background: var(--surface); color: var(--ink-soft); font-size: 13px; }
+.page-size, .page-navigation { display: flex; align-items: center; gap: 8px; }
+.page-size .select { width: auto; min-height: 36px; padding: 6px 29px 6px 9px; background-position: calc(100% - 16px) 50%, calc(100% - 11px) 50%; font-size: inherit; }
+.page-navigation { margin-left: auto; }
+.page-navigation > span { min-width: 3ch; text-align: center; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .reader-panel { display: flex; flex-direction: column; }
 .reader-empty { position: relative; overflow: hidden; background:
   radial-gradient(circle at 68% 34%, color-mix(in srgb, var(--primary-soft) 72%, transparent), transparent 19rem),
@@ -731,4 +770,5 @@ onBeforeUnmount(() => window.clearInterval(timer));
 @media (max-width: 1120px) { .mail-shell { grid-template-columns: 220px minmax(0, 1fr); padding: 12px; gap: 10px; } .mail-shell.reader-active { grid-template-columns: 220px minmax(0, .95fr) minmax(0, 1.05fr); } .reader-content { padding: 20px; } }
 @media (max-width: 900px) { .mail-shell, .mail-shell.reader-active { grid-template-columns: 205px minmax(0, 1fr); } .reader-panel { display: none; } .reader-panel.visible { position: fixed; inset: 68px 10px 10px; z-index: 35; border: 1px solid var(--line); border-radius: 14px; display: block; box-shadow: 0 24px 70px rgba(5, 18, 32, .22); } .message-panel.reader-open { visibility: hidden; } }
 @media (max-width: 650px) { .mail-shell, .mail-shell.reader-active { height: auto; min-height: calc(100vh - 68px); padding: 14px; grid-template-columns: 1fr; } .mail-sidebar { max-height: 260px; padding: 11px; } .mailbox-stack { max-height: 90px; } .folder-nav { grid-template-columns: repeat(3, 1fr); margin-top: 9px; padding-top: 9px; } .folder-nav button { min-height: 31px; justify-content: center; padding: 0 5px; font-size: 10px; } .folder-nav button b { display: none; } .sidebar-foot { display: none; } .message-panel { min-height: calc(100vh - 330px); } .reader-panel.visible { inset: 68px 10px 10px; } .reader-content { padding: 16px; } .reader-addresses, .attachment-grid, .form-grid { grid-template-columns: 1fr; } .reader-content h1 { font-size: 25px; } .toolbar-title h2 { font-size: 20px; } .toolbar-actions { gap: 4px; flex: 0 0 auto; } .toolbar-actions .btn { min-height: 34px; padding: 0 10px; font-size: 12px; } .mobile-back { display: none; } }
+@media (max-width: 650px) { .message-list { max-height: 52svh; } }
 </style>

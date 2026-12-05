@@ -84,7 +84,7 @@ const requireAttachmentUpload = ({ sending = false } = {}) => asyncRoute(async (
 });
 router.get('/:mailboxId/messages', asyncRoute(async (req, res) => {
   const mailbox = await mailboxForRequest(req);
-  const input = z.object({ folder: z.enum(['inbox', 'spam', 'trash', 'starred', 'all']).default('inbox'), search: z.string().max(200).default(''), unread: z.enum(['true', 'false']).optional(), page: z.coerce.number().int().min(1).default(1), limit: z.coerce.number().int().min(1).max(100).default(40) }).parse(req.query || {});
+  const input = z.object({ folder: z.enum(['inbox', 'spam', 'trash', 'starred', 'all']).default('inbox'), search: z.string().max(200).default(''), unread: z.enum(['true', 'false']).optional(), page: z.coerce.number().int().min(1).max(2147483647).default(1), limit: z.coerce.number().int().min(1).max(100).default(40) }).parse(req.query || {});
   const where = ['m.mailbox_id=$1'];
   const params = [mailbox.id];
   if (input.folder === 'starred') where.push('m.is_starred=true');
@@ -96,11 +96,19 @@ router.get('/:mailboxId/messages', asyncRoute(async (req, res) => {
     `SELECT m.id,m.message_id,m.from_address,m.from_name,m.subject,m.preview,m.verification_code,m.is_unread,m.is_starred,m.folder,m.received_at,m.size_bytes,
       (SELECT count(*)::int FROM attachments a WHERE a.message_id=m.id) AS attachment_count,
       count(*) OVER()::int AS total
-      FROM messages m WHERE ${where.join(' AND ')} ORDER BY m.received_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      FROM messages m WHERE ${where.join(' AND ')} ORDER BY m.received_at DESC, m.id DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
     params
   );
-  sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page, limit: input.limit, mailbox: { id: mailbox.id, address: mailbox.address } });
+  const total = await pageTotal(rows, input.page, 'messages m', where, params);
+  sendData(res, { items: rows, total, page: input.page, limit: input.limit, mailbox: { id: mailbox.id, address: mailbox.address } });
 }));
+
+async function pageTotal(rows, page, source, where, params) {
+  if (rows.length || page === 1) return rows[0]?.total || 0;
+  // A page can disappear while the user is browsing (e.g. after deleting the last draft).
+  const { rows: [count] } = await query(`SELECT count(*)::int AS total FROM ${source} WHERE ${where.join(' AND ')}`, params.slice(0, -2));
+  return count.total;
+}
 
 for (const [collection, sent] of [['messages', false], ['sent', true]]) {
   router.get(`/:mailboxId/${collection}/:messageId/download`, asyncRoute(async (req, res) => {
@@ -202,13 +210,33 @@ router.get('/:mailboxId/sent-attachments/:attachmentId', asyncRoute(async (req, 
 }));
 router.get('/:mailboxId/sent', asyncRoute(async (req, res) => {
   const mailbox = await mailboxForRequest(req);
+  const paginated = ['folder', 'search', 'page', 'limit'].some((key) => req.query[key] !== undefined);
+  const input = z.object({ folder: z.enum(['sent', 'draft', 'all']).default('all'), search: z.string().max(200).default(''),
+    page: z.coerce.number().int().min(1).max(2147483647).default(1), limit: z.coerce.number().int().min(1).max(100).default(100) }).parse(req.query);
+  const where = ['sm.mailbox_id=$1'];
+  const params = [mailbox.id];
+  if (input.folder === 'draft') where.push("sm.status='draft'");
+  if (input.folder === 'sent') where.push("sm.status<>'draft'");
+  if (input.search) {
+    params.push(`%${input.search}%`);
+    const i = params.length;
+    where.push(`(sm.subject ILIKE $${i} OR sm.from_address ILIKE $${i} OR EXISTS (
+      SELECT 1 FROM jsonb_array_elements(sm.to_addresses) AS recipient(value)
+      WHERE coalesce(recipient.value->>'address', recipient.value #>> '{}') ILIKE $${i}
+        OR recipient.value->>'name' ILIKE $${i}))`);
+  }
+  params.push(input.limit, (input.page - 1) * input.limit);
   const { rows } = await query(
     `SELECT sm.id,sm.from_address,sm.to_addresses,sm.subject,sm.status,sm.error,sm.created_at,sm.sent_at,
        (SELECT count(*)::int FROM attachments a WHERE a.sent_message_id=sm.id) AS attachment_count
-       FROM sent_messages sm WHERE sm.mailbox_id=$1 ORDER BY sm.created_at DESC LIMIT 100`,
-    [mailbox.id]
+       ${paginated ? ', count(*) OVER()::int AS total' : ''}
+       FROM sent_messages sm WHERE ${where.join(' AND ')}
+       ORDER BY sm.created_at DESC, sm.id DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+    params
   );
-  sendData(res, rows);
+  if (!paginated) return sendData(res, rows);
+  const total = await pageTotal(rows, input.page, 'sent_messages sm', where, params);
+  sendData(res, { items: rows, total, page: input.page, limit: input.limit });
 }));
 
 async function createOutbound(req, res, { draft = false, replyTo = null } = {}) {
