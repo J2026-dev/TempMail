@@ -171,6 +171,7 @@ diagnose() {
   web_domain="$(env_value WEB_DOMAIN)"
   mail_domain="$(env_value MAIL_DOMAIN)"
   smtp_hostname="$(env_value SMTP_HOSTNAME)"
+  smtp_hostname="${smtp_hostname:-mail.$mail_domain}"
   public_ip="$(env_value PUBLIC_IP)"
   log "容器状态"
   "${COMPOSE[@]}" ps
@@ -187,16 +188,21 @@ diagnose() {
     dig +short A "$web_domain" || true
     dig +short AAAA "$web_domain" || true
     log "DNS：MX/TXT $mail_domain"
-    echo "  预期 MX：10 $smtp_hostname（MX 主机是 $mail_domain，在面板中常写 @）"
+    echo "  预期 MX：10 $smtp_hostname（MX 主机名是 $mail_domain，在面板中常写 @）"
     dig +short MX "$mail_domain" || true
     dig +short TXT "$mail_domain" | grep -E 'v=spf1|v=DMARC1' || true
     dig +short TXT "_dmarc.$mail_domain" || true
     dig +short TXT "tempmail._domainkey.$mail_domain" || true
-    if [[ -n "$smtp_hostname" ]]; then
-      log "DNS：A/AAAA $smtp_hostname（MX 目标和 SMTP 证书名）"
-      dig +short A "$smtp_hostname" || true
-      dig +short AAAA "$smtp_hostname" || true
+    if [[ "$smtp_hostname" == "$mail_domain" ]]; then
+      echo "  主域 SPF 为 TXT $mail_domain；SMTP_HOSTNAME 与邮箱域名相同，一条 SPF 同时覆盖 HELO/EHLO，不能添加第二条同名 SPF。"
+    else
+      log "DNS：TXT $smtp_hostname（SMTP HELO/EHLO SPF，可选）"
+      dig +short TXT "$smtp_hostname" || true
+      echo "  主域 SPF 是 TXT $mail_domain；HELO SPF 是 TXT $smtp_hostname。后者缺失通常只产生 SPF_HELO_NONE，不等于主域 SPF 失败。"
     fi
+    log "DNS：A/AAAA $smtp_hostname（MX 目标和 SMTP 证书名）"
+    dig +short A "$smtp_hostname" || true
+    dig +short AAAA "$smtp_hostname" || true
     if [[ -n "$public_ip" ]]; then
       log "PTR：$public_ip（预期 $smtp_hostname）"
       dig +short -x "$public_ip" || true
@@ -228,6 +234,12 @@ diagnose() {
   else
     warn "出站 25 可能被 VPS 服务商封锁（未收到有效 SMTP 220 欢迎信息）"
   fi
+  log "发件模式"
+  echo "  直接连接收件域 MX 投递，不依赖外部发信 API。请确保 VPS 出站 25/TCP 未被封锁。"
+  log "最近失败/重试的发件队列"
+  docker exec tempmail-db psql -X -v ON_ERROR_STOP=1 -U postgres -d tempmail -P pager=off \
+    -c "SELECT sm.from_address,sm.to_addresses,sm.subject,q.status,q.attempts,q.last_error,q.updated_at FROM outbound_queue q JOIN sent_messages sm ON sm.id=q.sent_message_id WHERE q.status IN ('retry','failed') OR q.last_error IS NOT NULL ORDER BY q.updated_at DESC LIMIT 10;" \
+    || warn "无法读取发件队列；请确认数据库已启动并完成迁移"
   docker logs --tail=60 tempmail-caddy 2>&1 || true
   docker logs --tail=60 tempmail-app 2>&1 || true
   warn "PTR/rDNS 必须在 VPS 服务商控制台设置，建议指向 $smtp_hostname"

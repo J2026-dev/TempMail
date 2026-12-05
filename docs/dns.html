@@ -44,7 +44,8 @@
       <tbody>
         <tr><td>A</td><td><code>mail</code></td><td>—</td><td><code>203.0.113.10</code></td><td>解析为 <code>mail.example.com</code>，供网页与 SMTP 使用。</td></tr>
         <tr><td>MX</td><td><code>@</code></td><td><code>10</code></td><td><code>mail.example.com</code></td><td>把 <code>example.com</code> 的来信交给本机。</td></tr>
-        <tr><td>TXT</td><td><code>@</code></td><td>—</td><td><code>v=spf1 a mx ~all</code></td><td>声明本机发信授权。</td></tr>
+        <tr><td>TXT</td><td><code>@</code></td><td>—</td><td><code>v=spf1 a mx ~all</code></td><td>主域 SPF，声明本机发信授权。</td></tr>
+        <tr><td>TXT</td><td><code>mail</code></td><td>—</td><td><code>v=spf1 a -all</code></td><td>HELO/EHLO SPF；SMTP 主机名与邮箱域名不同时推荐。</td></tr>
         <tr><td>TXT</td><td><code>tempmail._domainkey</code></td><td>—</td><td><code>v=DKIM1; k=rsa; p=后台公钥</code></td><td>安装后在后台复制完整公钥。</td></tr>
         <tr><td>TXT</td><td><code>_dmarc</code></td><td>—</td><td><code>v=DMARC1; p=quarantine; rua=mailto:postmaster@example.com</code></td><td>建议先观察，再逐步收紧策略。</td></tr>
       </tbody>
@@ -56,9 +57,11 @@
     <pre><code>A     mail.example.com                     203.0.113.10
 MX    example.com                          10 mail.example.com
 TXT   example.com                          "v=spf1 a mx ~all"
+TXT   mail.example.com                     "v=spf1 a -all"
 TXT   tempmail._domainkey.example.com      "v=DKIM1; k=rsa; p=..."
 TXT   _dmarc.example.com                   "v=DMARC1; p=quarantine; ..."</code></pre>
     <p>记录值末尾的 <code>.</code> 表示绝对域名。部分面板会自动补点，不需要重复填写。</p>
+    <div class="note"><div><strong>主域 SPF 与 HELO SPF 不同。</strong><code>@</code> 的主域 SPF 授权邮箱域名发信；<code>mail</code> 的 HELO SPF 只声明 SMTP 主机名。缺失时评分可能显示 <code>SPF_HELO_NONE</code>，但主域仍可 <code>SPF_PASS</code>。如果 <code>SMTP_HOSTNAME</code> 与邮箱域名相同，只能保留一条 SPF。</div></div>
 
     <h2>4. Cloudflare 特别注意</h2>
     <div class="warning"><div><strong>SMTP 主机名必须 DNS only。</strong>承载 MX 目标的 <code>mail</code> 记录不能开启橙色云代理，否则 25 端口邮件无法直接到达 VPS。Cloudflare Email Routing 也应关闭；它会把 MX 改到 Cloudflare 自己的服务器。</div></div>
@@ -76,6 +79,7 @@ TXT   _dmarc.example.com                   "v=DMARC1; p=quarantine; ..."</code><
 A     mail.example.com      VPS 公网 IPv4
 MX    example.com           10 mail.example.com
 TXT   example.com           "v=spf1 a mx ~all"
+TXT   mail.example.com      "v=spf1 a -all"
 TXT   tempmail._domainkey.example.com  "v=DKIM1; k=rsa; p=..."
 TXT   _dmarc.example.com    "v=DMARC1; p=quarantine; ..."
 PTR   VPS IP                mail.example.com</code></pre>
@@ -106,6 +110,7 @@ tempmail status</code></pre>
     <pre><code>dig +short A mail.example.com
 dig +short MX example.com
 dig +short TXT example.com
+dig +short TXT mail.example.com
 dig +short TXT tempmail._domainkey.example.com
 dig +short TXT _dmarc.example.com
 openssl s_client -connect mail.example.com:443 -servername mail.example.com</code></pre>

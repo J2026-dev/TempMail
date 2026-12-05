@@ -118,7 +118,7 @@ router.post('/dns-check', requireAdmin, asyncRoute(async (req, res) => {
   const domain = normalizeDomain(input.domain || await getSetting('default_domain', config.defaultDomain));
   const details = await domainDetails(domain);
   if (!details) throw new ApiError(404, '域名不存在', 'domain_not_found');
-  const host = config.smtpHostname || String(await getSetting('smtp_hostname', `mail.${domain}`));
+  const host = String(config.smtpHostname || await getSetting('smtp_hostname', `mail.${domain}`)).trim().toLowerCase().replace(/\.$/, '');
   const expectedIp = input.publicIp || config.publicIp || await getSetting('public_ip', '');
   const checks = [];
   const verify = async (name, type, fn) => {
@@ -129,12 +129,25 @@ router.post('/dns-check', requireAdmin, asyncRoute(async (req, res) => {
   await verify('@', 'TXT (SPF)', async () => (await dns.resolveTxt(domain)).map((parts) => parts.join('')).filter((text) => /^v=spf1/i.test(text)));
   await verify(`${details.selector}._domainkey`, 'TXT (DKIM)', async () => (await dns.resolveTxt(`${details.selector}._domainkey.${domain}`)).map((parts) => parts.join('')).filter((text) => /^v=DKIM1/i.test(text)));
   await verify('_dmarc', 'TXT (DMARC)', async () => (await dns.resolveTxt(`_dmarc.${domain}`)).map((parts) => parts.join('')).filter((text) => /^v=DMARC1/i.test(text)));
+  if (host === domain) {
+    const spfValues = checks.find((item) => item.type === 'TXT (SPF)')?.values || [];
+    checks.push({
+      name: host,
+      type: 'TXT (HELO SPF)',
+      ok: spfValues.length > 0,
+      values: spfValues,
+      note: 'SMTP 主机名与邮箱域名相同，共用主域 SPF；不要再添加第二条同名 SPF'
+    });
+  } else {
+    await verify(host, 'TXT (HELO SPF)', async () => (await dns.resolveTxt(host)).map((parts) => parts.join('')).filter((text) => /^v=spf1/i.test(text)));
+  }
   await verify(host, 'A', () => dns.resolve4(host));
   await verify(host, 'AAAA', () => dns.resolve6(host));
   const mx = checks.find((item) => item.type === 'MX');
   const mxOk = Boolean(mx?.values?.some((item) => String(item.exchange || '').toLowerCase().replace(/\.$/, '') === host.toLowerCase()));
   const aOk = checks.some((item) => (item.type === 'A' || item.type === 'AAAA') && item.ok && (!expectedIp || item.values.includes(expectedIp)));
   const spf = checks.find((item) => item.type === 'TXT (SPF)');
+  const heloSpf = checks.find((item) => item.type === 'TXT (HELO SPF)');
   const dkim = checks.find((item) => item.type === 'TXT (DKIM)');
   const dmarc = checks.find((item) => item.type === 'TXT (DMARC)');
   const allOk = mxOk && aOk && Boolean(spf?.ok && spf.values?.length) && Boolean(dkim?.ok && dkim.values?.[0]?.includes(details.publicKey)) && Boolean(dmarc?.ok && dmarc.values?.length);
@@ -144,8 +157,22 @@ router.post('/dns-check', requireAdmin, asyncRoute(async (req, res) => {
     host,
     expectedIp: expectedIp || null,
     checks,
-    summary: { mx: mxOk, address: aOk, spf: Boolean(spf?.ok), dkim: Boolean(dkim?.ok && dkim.values?.[0]?.includes(details.publicKey)), dmarc: Boolean(dmarc?.ok), all: allOk },
-    ptr: { expected: host, note: 'PTR/rDNS 需在 VPS 服务商控制台设置，DNS 查询无法代替服务商配置。' }
+    summary: {
+      mx: mxOk,
+      address: aOk,
+      spf: Boolean(spf?.ok),
+      heloSpf: Boolean(heloSpf?.ok && heloSpf.values?.length),
+      dkim: Boolean(dkim?.ok && dkim.values?.[0]?.includes(details.publicKey)),
+      dmarc: Boolean(dmarc?.ok),
+      all: allOk
+    },
+    recommendations: host === domain || (heloSpf?.ok && heloSpf.values?.length)
+      ? []
+      : [`可选优化：为 ${host} 添加 TXT 记录 "v=spf1 a -all"，消除 SPF_HELO_NONE。主域 SPF 已通过时，这不影响当前 DKIM/SPF 认证。`],
+    ptr: {
+      expected: host,
+      note: 'PTR/rDNS 需在 VPS 服务商控制台设置，DNS 查询无法代替服务商配置。发信还要求 VPS 出站 25/TCP 未封锁。'
+    }
   });
 }));
 

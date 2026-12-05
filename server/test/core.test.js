@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isBlockedIp } from '../src/net-utils.js';
-import { normalizeDomain, normalizeMailboxLocalPart, isUsableCatchAllMailbox } from '../src/domains.js';
+import { dnsRecords, normalizeDomain, normalizeMailboxLocalPart, isUsableCatchAllMailbox } from '../src/domains.js';
 import { normalizeEmail, parseAddressList } from '../src/mail/mailer.js';
 import { cleanHtml, extractStoredVerificationCode, extractVerificationCode } from '../src/mail/parser.js';
 import {
@@ -10,7 +10,11 @@ import {
 import { canCreateMailboxFromSession, mailboxAccessRowAllows, mailboxPermissionAllows } from '../src/auth.js';
 import { agentScopeMailboxPermission, resolveMailboxCreatePermissions } from '../src/mailbox-permissions.js';
 import { hashAddressPassword, verifyAddressPassword, verifyUserPassword } from '../src/security.js';
-import { buildTelegramNewMailText } from '../src/telegram.js';
+import {
+  buildTelegramNewMailMessages,
+  buildTelegramNewMailText,
+  normalizeTelegramMailText
+} from '../src/telegram.js';
 import { aiChatEndpoint, aiModelsEndpoint, emailContent, telegramAiPlainText } from '../src/ai.js';
 import { assertUploadRequestSize, MAX_UPLOAD_REQUEST_BYTES } from '../src/routes/messages.js';
 
@@ -70,6 +74,15 @@ test('domain and email normalization reject malformed input', () => {
     parseAddressList('A@example.com, b@example.com; A@example.com\ninvalid'),
     ['a@example.com', 'b@example.com']
   );
+});
+
+test('DNS records only add a separate HELO SPF when the hostname differs from the mail domain', () => {
+  const sameHost = dnsRecords('example.com', 'tempmail', 'PUBLICKEY', 'example.com', '203.0.113.10');
+  assert.equal(sameHost.heloSpf, undefined);
+  assert.match(sameHost.spf.note, /不要重复添加/);
+  const subdomain = dnsRecords('example.com', 'tempmail', 'PUBLICKEY', 'mail.example.com', '203.0.113.10');
+  assert.equal(subdomain.heloSpf.name, 'mail.example.com');
+  assert.equal(subdomain.heloSpf.value, 'v=spf1 a -all');
 });
 
 test('mailbox member permissions do not grant manage to write members', () => {
@@ -202,10 +215,61 @@ test('telegram notification puts verification code first and escapes dynamic con
   assert.match(text, /^<b>新邮件<\/b> · <code>demo@example\.com<\/code>\n🔐 验证码：<code>076385<\/code>/);
   assert.match(text, /&lt;b&gt;登录提醒&lt;\/b&gt;/);
   assert.doesNotMatch(text, /<b>登录提醒<\/b>/);
-  assert.match(text, /验证码是 076385 请勿泄露 &amp; 及时处理。/);
+  assert.match(text, /验证码是 076385[\s\S]*请勿泄露 &amp; 及时处理。/);
   assert.equal(text.includes('\n\n\n'), false);
 });
 
+test('telegram forwarding prefers complete HTML and cleans mail artifacts', () => {
+  const plainPreview = '---------- Forwarded message ----------\n发件人: Example\n正文不完整';
+  const html = '<p>---------- Forwarded message ----------</p><p>发件人: Example &lt;no-reply@example.com&gt;</p><p>Date: 2026-12-05</p><p>Subject: &#x9a8c;&#35777;&#37038;&#20214;</p><p>To: demo@example.com</p><p>[image: Logo] &lt;https://example.com/logo.png&gt;</p><p>正文开头</p><p>' + '完整正文内容。'.repeat(800) + '</p><p>末尾内容-COMPLETE</p>';
+  const messages = buildTelegramNewMailMessages({
+    address: 'demo@example.com',
+    subject: 'HTML 邮件',
+    fromAddress: 'sender@example.com',
+    text_body: plainPreview,
+    html_body: html
+  });
+  const combined = messages.join('\n');
+  assert.match(combined, /末尾内容-COMPLETE/);
+  assert.match(combined, /\[图片：Logo\]/);
+  assert.doesNotMatch(combined, /\[image:|&lt;https:\/\/example\.com|&#x9a8c;/i);
+  assert.match(combined, /发件人: Example[^\n]*\n/);
+  assert.match(combined, /Date: 2026-12-05\n/);
+  assert.match(combined, /Subject: 验证邮件\n/);
+  assert.match(combined, /To: demo@example\.com\n/);
+  assert.ok(messages.length >= 2, 'long HTML body should be split into readable messages');
+  assert.ok(messages.every((message) => message.length <= 3_900));
+});
+
+test('telegram forwarding keeps long plain text complete across segments', () => {
+  const body = Array.from({ length: 1_500 }, (_, index) => `第${index + 1}行：长邮件内容`).join('\n');
+  const messages = buildTelegramNewMailMessages({
+    id: '12345678-full-body',
+    address: 'demo@example.com',
+    subject: '长邮件',
+    fromAddress: 'sender@example.com',
+    text_body: `${body}\n末尾内容-LAST`
+  });
+  const combined = messages.join('\n');
+  assert.match(combined, /末尾内容-LAST/);
+  assert.doesNotMatch(combined, /已显示前约/);
+  assert.ok(messages.length > 1);
+  assert.ok(messages.every((message) => message.length <= 3_900));
+});
+
+test('telegram text normalization removes hidden controls and Markdown wrappers safely', () => {
+  const cleaned = normalizeTelegramMailText('\u200b验证码是*de817b58294e5ec1f967f9b8*\u00ad，不要告诉他人\n**重点**：验证码 `076385`\n[image: 示例品牌] <https://example.com>\n* 第一项');
+  assert.equal(cleaned, '验证码是de817b58294e5ec1f967f9b8，不要告诉他人\n重点：验证码 076385\n[图片：示例品牌]\n• 第一项');
+  assert.match(normalizeTelegramMailText('密码是 a*b*c，不要删除星号'), /a\*b\*c/);
+});
+test('telegram forwarded headers and image placeholders are readable', () => {
+  const cleaned = normalizeTelegramMailText('---------- Forwarded message ---------- 发件人: 示例品牌 <noreply@example.com> Date: 2026年12月1日 09:04 Subject: Affiliate Monthly Referrals Report To: aa aa <user@example.com> [image: 示例品牌] <https://example.com> Dear aa aa, report content');
+  assert.match(cleaned, /---------- Forwarded message ----------\n发件人: 示例品牌/);
+  assert.match(cleaned, /Date: 2026年12月1日 09:04\nSubject:/);
+  assert.match(cleaned, /Subject: Affiliate Monthly Referrals Report\nTo:/);
+  assert.match(cleaned, /\[图片：示例品牌\]\nDear aa aa/);
+  assert.doesNotMatch(cleaned, /\[image:|<https:\/\/example\.com>|&lt;|&gt;/i);
+});
 test('origin guard rejects protocol changes and cross-origin requests', () => {
   const previous = process.env.PUBLIC_URL;
   process.env.PUBLIC_URL = 'https://mail.example.com';

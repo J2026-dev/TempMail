@@ -62,9 +62,11 @@ docker compose logs --tail=200</code></pre>
 tempmail logs caddy
 tempmail logs tls-sync</code></pre>
     <h3>能收信但不能发信？</h3>
-    <p>检查 VPS 服务商是否封禁出站 25/TCP、PTR 是否与 <code>SMTP_HOSTNAME</code> 一致、SPF/DKIM/DMARC 是否正确，以及发件队列错误。</p>
+    <p>项目直接从 VPS 连接收件域 MX 的 25/TCP，不依赖外部发信 API。请检查 VPS 服务商是否封禁出站 25、PTR 是否与 <code>SMTP_HOSTNAME</code> 一致、SPF/DKIM/DMARC 是否正确，以及后台发件队列中的状态、尝试次数和最后一次 SMTP 错误。</p>
     <pre><code>nc -vz gmail-smtp-in.l.google.com 25
 tempmail diagnose</code></pre>
+    <h3>邮件评分显示 <code>SPF_HELO_NONE</code>，是发信配置坏了吗？</h3>
+    <p>不一定。主域 <code>example.com</code> 的 SPF 负责授权邮箱地址发信；<code>mail.example.com</code> 的 HELO SPF 只声明 SMTP 主机名。缺失 HELO SPF 通常只产生很小的扣分，即使同时显示 <code>SPF_PASS</code> 也说明主域 SPF 已通过。若 SMTP 主机名与邮箱域名不同，可添加 <code>TXT mail.example.com = v=spf1 a -all</code>；两者同名时只能保留一条 SPF，不要重复添加。</p>
     <h3>外部邮件无法投递到本机？</h3>
     <p>检查入站 25/TCP、服务商安全组、MX、SMTP 主机名 A 记录是否为 DNS only，以及应用 SMTP 端口监听状态。</p>
 

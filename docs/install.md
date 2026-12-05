@@ -27,6 +27,7 @@
 | A | `mail` | — | `203.0.113.10` |
 | MX | `@` | `10` | `mail.example.com` |
 | TXT | `@` | — | `v=spf1 a mx ~all` |
+| TXT | `mail` | — | `v=spf1 a -all`（SMTP 主机名与邮箱域名不同时推荐） |
 | TXT | `tempmail._domainkey` | — | `v=DKIM1; k=rsa; p=<安装完成后的公钥>` |
 | TXT | `_dmarc` | — | `v=DMARC1; p=quarantine; rua=mailto:postmaster@example.com; adkim=s; aspf=s` |
 
@@ -38,6 +39,8 @@
 - PTR/rDNS 在 VPS 服务商控制台设置：`203.0.113.10 -> mail.example.com`。
 - 网页域名可以独立设置；若网页使用 `web.example.net`，需要额外给 `web.example.net` 添加指向本机的 A/AAAA 记录。
 - DKIM 公钥在安装完成后的后台「域名与 DNS」或安装摘要中查看。DNS 面板通常只填相对名称 `tempmail._domainkey`。
+- `@` 的主域 SPF 用于授权 `@example.com` 发信；`mail` 的 HELO SPF 是可选优化。邮件评分中的 `SPF_HELO_NONE` 不等于主域 `SPF_PASS` 失败。
+- 如果 `SMTP_HOSTNAME` 与邮箱域名相同，只能保留一条 SPF，不要在同一名称重复添加。
 
 详细的分服务商写法、完整域名写法和验证命令见 [DNS 与邮件送达](dns.md)。
 
@@ -139,6 +142,8 @@ HTTPS 申请要求：
 ```
 
 仍然必须在 VPS 服务商安全组中放行同样的入站端口。出站 25/TCP 用于外部投递。
+
+项目直接从 VPS 连接收件域 MX 发送邮件，不依赖外部发信 API。若网页显示已排队但收件人未收到，请先运行 `tempmail diagnose`，再在后台「发件队列」查看状态、尝试次数和最后一次 SMTP 错误。常见的发信条件是：出站 25/TCP 未被封锁、PTR 与 `SMTP_HOSTNAME` 一致、主域 SPF 通过、DKIM 签名有效。
 
 ## 8. 升级与排障
 

@@ -41,7 +41,7 @@ export function encryptedDkim(keys) { return encryptSecret(keys.privateKey); }
 export function dnsRecords(domain, selector, publicKey, smtpHostname = '', publicIp = '') {
   const mailHost = String(smtpHostname || `mail.${domain}`).trim().toLowerCase().replace(/\.$/, '');
   const ip = String(publicIp || '').trim();
-  return {
+  const records = {
     mx: {
       type: 'MX',
       name: '@',
@@ -52,7 +52,9 @@ export function dnsRecords(domain, selector, publicKey, smtpHostname = '', publi
       type: 'TXT',
       name: '@',
       value: 'v=spf1 a mx ~all',
-      note: `@ 代表 ${domain}；一个域名只保留一条 SPF`
+      note: mailHost === domain
+        ? `@ 代表 ${domain}；一条 SPF 同时覆盖主域和 SMTP HELO/EHLO，不要重复添加第二条`
+        : `@ 代表 ${domain}；一个域名只保留一条 SPF`
     },
     dkim: {
       type: 'TXT',
@@ -73,4 +75,13 @@ export function dnsRecords(domain, selector, publicKey, smtpHostname = '', publi
       note: `指向本机；MX 目标和 STARTTLS 都使用此主机名，PTR/rDNS 也设为 ${mailHost}`
     }
   };
+  if (mailHost !== domain) {
+    records.heloSpf = {
+      type: 'TXT',
+      name: mailHost,
+      value: 'v=spf1 a -all',
+      note: `可选但推荐；用于 SMTP HELO/EHLO 主机名 ${mailHost}，与 @ 的主域 SPF 是两条独立记录`
+    };
+  }
+  return records;
 }

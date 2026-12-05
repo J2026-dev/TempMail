@@ -393,7 +393,7 @@ async function updateDomain(domain, body) {
 }
 function dnsLines(domain) {
   const records = domain.records || {};
-  return ['mx', 'spf', 'dkim', 'dmarc', 'mailHost'].filter((key) => records[key]).map((key) => {
+  return ['mx', 'mailHost', 'spf', 'heloSpf', 'dkim', 'dmarc'].filter((key) => records[key]).map((key) => {
     const item = records[key];
     return `${item.name}\t${item.type}\t${item.value}`;
   }).join('\n');

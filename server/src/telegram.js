@@ -8,6 +8,240 @@ import { assertMailboxCanSend } from './mailbox-permissions.js';
 import { summarizeEmail, telegramAiPlainText } from './ai.js';
 import { TELEGRAM_COMMANDS, generateTelegramMailboxPrefix, isTelegramPrivileged, parseTelegramNewMailboxArgs, resolveTelegramMailboxSelector } from './telegram-policy.js';
 import { extractStoredVerificationCode } from './mail/parser.js';
+import { htmlToText } from './mail/html.js';
+
+const TELEGRAM_MESSAGE_LIMIT = 3_900;
+const TELEGRAM_MAX_MAIL_SEGMENTS = 12;
+const TELEGRAM_MIN_BODY_CHUNK = 400;
+
+function decodedMailEntity(hex, decimal) {
+  const codePoint = Number.parseInt(hex || decimal, hex ? 16 : 10);
+  if (!Number.isInteger(codePoint) || codePoint < 1 || codePoint > 0x10ffff) return '';
+  try { return String.fromCodePoint(codePoint); } catch { return ''; }
+}
+
+/**
+ * Prefer the representation that contains the most usable mail content. Some
+ * senders provide a deliberately short text/plain part while the text/html part
+ * contains the complete message, so blindly preferring text_body truncates the
+ * Telegram forward.
+ */
+function mailBodyForTelegram(item = {}) {
+  const text = String(item.text_body || item.textBody || item.text || '').trim();
+  const html = String(item.html_body || item.htmlBody || '').trim();
+  const htmlText = html ? htmlToText(html).trim() : '';
+  const preview = String(item.preview || '').trim();
+  if (!text) return htmlText || preview;
+  if (!htmlText) return text;
+
+  const textScore = normalizeTelegramMailText(text).replace(/\s+/g, '').length;
+  const htmlScore = normalizeTelegramMailText(htmlText).replace(/\s+/g, '').length;
+  if (textScore < 160 && htmlScore > textScore + 80) return htmlText;
+  if (htmlScore > textScore * 1.15) return htmlText;
+  return text;
+}
+
+/**
+ * Convert common mail/Markdown artifacts into readable Telegram plain text.
+ * The output is always escaped before it is inserted into an HTML message.
+ */
+export function normalizeTelegramMailText(value = '') {
+  let text = String(value || '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\u00a0/g, ' ')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+    .replace(/\p{Cf}/gu, '');
+  text = text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&(?:ensp|emsp|thinsp);/gi, ' ')
+    .replace(/&(?:zwnj|zwj|lrm|rlm|shy);/gi, '')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'")
+    .replace(/&hellip;/gi, '…')
+    .replace(/&(?:ndash|mdash);/gi, '—')
+    .replace(/&copy;/gi, '©')
+    .replace(/&reg;/gi, '®')
+    .replace(/&trade;/gi, '™')
+    .replace(/&middot;/gi, '·')
+    .replace(/&#(?:x([0-9a-f]+)|([0-9]+));/gi, (_, hex, decimal) => decodedMailEntity(hex, decimal))
+    .replace(/&amp;/gi, '&');
+
+  // Some senders put HTML in text/plain. Remove markup before cleaning the
+  // generated image placeholders; escapeHtml() still protects the final output.
+  text = text.replace(/<!--[\s\S]*?-->/g, ' ');
+  text = text.replace(/<(script|style|head|title)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ');
+  text = text.replace(/<br\s*\/?>/gi, '\n');
+  text = text.replace(/<\/(?:p|div|li|tr|h[1-6]|table|blockquote)>/gi, '\n');
+  text = text.replace(/<\/?[a-z][a-z0-9]*(?:\s+[^<>]*)?\/?>/gi, ' ');
+
+  // Plain-text versions of HTML mail often contain generated image placeholders.
+  text = text.replace(/!\[([^\]]*)\]\([^)\n]*\)/g, (_, alt) => `\n${alt.trim() ? `[图片：${alt.trim()}]` : '[图片]'}\n`);
+  text = text.replace(/\[image:\s*([^\]]*)\]\s*(?:<?https?:\/\/[^\s>]+>?)?/gi, (_, alt) => `\n${alt.trim() ? `[图片：${alt.trim()}]` : '[图片]'}\n`);
+  text = text.replace(/\[cid:[^\]]+\]/gi, '[图片]');
+  text = text.replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)(?:\s+["'][^"']*["'])?\)/g, '$1 ($2)');
+  text = text.replace(/<(https?:\/\/[^>\s]+)>/gi, '$1');
+
+  // Preserve quoted/forwarded headers as distinct lines rather than one long paragraph.
+  text = text.replace(/([-–—_]{2,}\s*(?:Forwarded message|Original message|转发邮件|原始邮件)\s*[-–—_]{2,})/gi, '\n$1\n');
+  const headerNames = 'From|Sent|Date|To|Cc|Bcc|Subject|Reply-To|Sender|发件人|发送时间|发件时间|日期|时间|收件人|抄送|密送|主题';
+  text = text.replace(new RegExp(`\\s+(?=(?:${headerNames})\\s*[:：])`, 'gi'), '\n');
+  text = text.replace(/((?:^|\n)To\s*[:：][^\n]*?<[^>\n]+>)[ \t]+(?=\S)/gi, '$1\n');
+  text = text.replace(/^\s*>\s?/gm, '');
+
+  // Markdown wrappers are not rendered in Telegram HTML mode. Remove only
+  // paired emphasis markers so passwords and verification codes stay intact.
+  text = text.replace(/\*\*\*([^*\n]+)\*\*\*/g, '$1');
+  text = text.replace(/\*\*([^*\n]+)\*\*/g, '$1');
+  text = text.replace(/(^|[\s(])\*([^*\n]{1,160})\*(?=$|[\s).,，。；;:：!?！？])/gm, '$1$2');
+  // Covers verification tokens wrapped in single Markdown stars mid-sentence,
+  // e.g. "验证码是*token*，..." while preserving multiplication/passwords such
+  // as "a*b*c" where the closing star is followed by another word character.
+  text = text.replace(/\*([A-Za-z0-9+/=_-]{6,})\*(?=$|[\s,，。；;.!?！？:：)\]】])/gu, '$1');
+  text = text.replace(/__([^_\n]+)__/g, '$1');
+  text = text.replace(/~~([^~\n]+)~~/g, '$1');
+  text = text.replace(/`([^`\n]+)`/g, '$1');
+  text = text.replace(/\*\*/g, '');
+  text = text.replace(/^\s{0,3}#{1,6}\s+/gm, '');
+  text = text.replace(/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/gm, '');
+  text = text.replace(/^\s*[-+]\s+/gm, '• ');
+  text = text.replace(/^\s*\*\s+/gm, '• ');
+
+  return text
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/\n+(?=\[图片(?:：[^\]]*)?\])/g, '\n')
+    .replace(/(\[图片(?:：[^\]]*)?\])\n[ \t]*/g, '$1\n')
+    .replace(/(\[图片(?:：[^\]]*)?\])\n{2,}/g, '$1\n')
+    .trim();
+}
+
+/**
+ * Split text before HTML escaping. Telegram counts the final HTML string, so
+ * the limit is checked against escaped text rather than raw characters.
+ */
+export function splitTelegramPlainText(value, maxEscapedLength = 2_000) {
+  const limit = Math.max(80, Number(maxEscapedLength) || 2_000);
+  const normalized = normalizeTelegramMailText(value);
+  if (!normalized) return [];
+  const chunks = [];
+  let current = '';
+  let currentLength = 0;
+
+  const flush = () => {
+    const clean = current.replace(/^\n+|\n+$/g, '');
+    if (clean) chunks.push(clean);
+    current = '';
+    currentLength = 0;
+  };
+
+  const appendLongLine = (line) => {
+    for (const char of line) {
+      const encodedLength = escapeHtml(char).length;
+      if (current && currentLength + encodedLength > limit) flush();
+      current += char;
+      currentLength += encodedLength;
+    }
+  };
+
+  for (const line of normalized.split('\n')) {
+    const lineLength = escapeHtml(line).length;
+    if (current && currentLength + 1 + lineLength <= limit) {
+      current += `\n${line}`;
+      currentLength += 1 + lineLength;
+      continue;
+    }
+    flush();
+    if (lineLength <= limit) {
+      current = line;
+      currentLength = lineLength;
+    } else {
+      appendLongLine(line);
+    }
+  }
+  flush();
+  return chunks;
+}
+function telegramMailHeader(item = {}) {
+  const address = String(item.address || '未知邮箱').slice(0, 320);
+  const subject = String(item.subject || '(无主题)').slice(0, 240);
+  const sender = item.fromName
+    ? `${String(item.fromName).slice(0, 160)} <${String(item.fromAddress || '未知').slice(0, 320)}>`
+    : String(item.fromAddress || '未知').slice(0, 480);
+  const lines = [
+    `<b>新邮件</b> · <code>${escapeHtml(address)}</code>`,
+    item.code ? `🔐 验证码：<code>${escapeHtml(String(item.code).slice(0, 80))}</code>` : '',
+    `<b>${escapeHtml(subject)}</b>`,
+    `来自 ${escapeHtml(sender)}`
+  ];
+  return lines.filter(Boolean);
+}
+
+export function buildTelegramNewMailMessages(item = {}) {
+  const body = mailBodyForTelegram(item);
+  const firstHeader = telegramMailHeader(item).join('\n');
+  const bodyLimit = Math.max(TELEGRAM_MIN_BODY_CHUNK, TELEGRAM_MESSAGE_LIMIT - escapeHtml(firstHeader).length - 220);
+  const allChunks = splitTelegramPlainText(body, bodyLimit);
+  const chunks = allChunks.length ? allChunks : ['(邮件没有可读取的正文)'];
+  const shown = chunks.slice(0, TELEGRAM_MAX_MAIL_SEGMENTS);
+  const truncated = chunks.length > shown.length;
+  const displayedCharacters = shown.reduce((sum, chunk) => sum + Array.from(chunk).length, 0);
+
+  return shown.map((chunk, index) => {
+    const continuation = index > 0;
+    const lines = continuation
+      ? [
+          `<b>新邮件</b> · <code>${escapeHtml(String(item.address || '未知邮箱').slice(0, 320))}</code>`,
+          `<b>正文续 ${index + 1}/${shown.length}</b>`
+        ]
+      : [firstHeader];
+    lines.push('', escapeHtml(chunk));
+    if (index === shown.length - 1) {
+      if (truncated) {
+        lines.push('', `邮件较长，Telegram 已显示前约 ${displayedCharacters.toLocaleString('zh-CN')} 个字符。完整正文请登录网页查看。`);
+      }
+      if (item.id) {
+        lines.push('', `邮件编号：<code>${escapeHtml(String(item.id).slice(0, 8))}</code> · 回复本消息并发送 /ai 可单独总结`);
+      }
+    }
+    return lines.join('\n');
+  });
+}
+
+export function splitTelegramHtml(value, limit = TELEGRAM_MESSAGE_LIMIT) {
+  const source = String(value || '').trim();
+  if (!source) return [];
+  const max = Math.max(200, Number(limit) || TELEGRAM_MESSAGE_LIMIT);
+  if (source.length <= max) return [source];
+  const chunks = [];
+  let current = '';
+  const flush = () => {
+    if (current.trim()) chunks.push(current.trim());
+    current = '';
+  };
+  for (const line of source.split('\n')) {
+    const candidate = current ? `${current}\n${line}` : line;
+    if (candidate.length <= max) {
+      current = candidate;
+      continue;
+    }
+    flush();
+    if (line.length <= max) {
+      current = line;
+    } else {
+      // Long HTML lines are rare in bot output. Sending them as escaped plain
+      // text avoids cutting a tag or entity in half.
+      for (const part of splitTelegramPlainText(line, Math.max(200, max - 100))) {
+        chunks.push(escapeHtml(part));
+      }
+    }
+  }
+  flush();
+  return chunks;
+}
 
 function splitCommand(text) {
   const match = String(text || '').match(/^\/([a-zA-Z0-9_]+)(?:@[^\s]+)?(?:\s+([\s\S]*))?$/);
@@ -15,17 +249,7 @@ function splitCommand(text) {
 }
 
 export function buildTelegramNewMailText(item = {}) {
-  const preview = String(item.preview || '').replace(/\s+/g, ' ').trim();
-  const previewText = preview.slice(0, 300);
-  const lines = [
-    `<b>新邮件</b> · <code>${escapeHtml(item.address || '未知邮箱')}</code>`
-  ];
-  if (item.code) lines.push(`🔐 验证码：<code>${escapeHtml(item.code)}</code>`);
-  lines.push(`<b>${escapeHtml(item.subject || '(无主题)')}</b>`);
-  lines.push(`来自 ${escapeHtml(item.fromAddress || '未知')}`);
-  if (previewText) lines.push('', `${escapeHtml(previewText)}${preview.length > 300 ? '…' : ''}`);
-  if (item.id) lines.push('', `邮件编号：<code>${escapeHtml(String(item.id).slice(0, 8))}</code> · 回复本消息并发送 /ai 可单独总结`);
-  return lines.join('\n');
+  return buildTelegramNewMailMessages(item).join('\n\n');
 }
 export class TelegramService {
   constructor() {
@@ -60,8 +284,21 @@ export class TelegramService {
 
   async send(chatId, text, options = {}) {
     if (!chatId || !text) return;
-    try { await this.api('sendMessage', { chat_id: chatId, text: String(text).slice(0, 4000), parse_mode: 'HTML', disable_web_page_preview: true, ...options }); }
-    catch (error) { console.warn('[telegram] 发送失败', error.message); }
+    const { textLimit = TELEGRAM_MESSAGE_LIMIT, ...telegramOptions } = options;
+    const chunks = splitTelegramHtml(text, textLimit);
+    try {
+      for (const chunk of chunks) {
+        await this.api('sendMessage', {
+          chat_id: chatId,
+          text: chunk,
+          parse_mode: 'HTML',
+          disable_web_page_preview: true,
+          ...telegramOptions
+        });
+      }
+    } catch (error) {
+      console.warn('[telegram] 发送失败', error.message);
+    }
   }
 
   async linkedMailboxes(telegramUserId) {
@@ -126,12 +363,37 @@ export class TelegramService {
   }
 
   async notifyNewMessage(item) {
-    const text = buildTelegramNewMailText(item);
     const { rows } = await query('SELECT telegram_user_id FROM telegram_links WHERE mailbox_id=$1 AND notify_enabled=true', [item.mailboxId]);
     const global = await getSetting('telegram_global_chat_id', '');
     const targets = new Set(rows.map((row) => String(row.telegram_user_id)));
     if (global) targets.add(String(global));
-    for (const target of targets) await this.send(target, text);
+    if (!targets.size) return;
+
+    const { rows: messageRows } = await query(
+      `SELECT msg.id,msg.subject,msg.from_address,msg.from_name,msg.text_body,msg.html_body,
+              msg.verification_code,msg.received_at,m.address
+         FROM messages msg JOIN mailboxes m ON m.id=msg.mailbox_id
+        WHERE msg.id=$1 AND msg.mailbox_id=$2 LIMIT 1`,
+      [item.id, item.mailboxId]
+    );
+    const message = messageRows[0] || item;
+    const code = message.verification_code
+      || extractStoredVerificationCode(message.subject, message.text_body, message.html_body)
+      || item.code
+      || '';
+    const mail = {
+      ...message,
+      address: message.address || item.address,
+      code,
+      fromAddress: message.from_address || item.fromAddress,
+      fromName: message.from_name || '',
+      text_body: message.text_body || '',
+      html_body: message.html_body || ''
+    };
+    const messages = buildTelegramNewMailMessages(mail);
+    for (const target of targets) {
+      for (const text of messages) await this.send(target, text);
+    }
   }
 
   allowCommand(key, limit, windowMs, now = Date.now()) {

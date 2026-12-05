@@ -40,6 +40,7 @@
         <tr><td>A</td><td><code>mail</code></td><td>VPS 公网 IPv4</td></tr>
         <tr><td>MX</td><td><code>@</code></td><td><code>10 mail.example.com</code></td></tr>
         <tr><td>TXT</td><td><code>@</code></td><td><code>v=spf1 a mx ~all</code></td></tr>
+        <tr><td>TXT</td><td><code>mail</code></td><td><code>v=spf1 a -all</code>（SMTP 主机名与邮箱域名不同时推荐）</td></tr>
       </tbody>
     </table></div>
     <div class="warning"><div><strong>Cloudflare 用户：</strong><code>mail</code> 记录必须为 <strong>DNS only</strong>，不能开启橙色云代理；同时关闭 Email Routing。DKIM 公钥和 PTR 可在安装完成后再配置。</div></div>
@@ -51,6 +52,7 @@ bash /tmp/tempmail-install.sh</code></pre>
     <p>安装结束后可以直接运行 <code>tempmail</code> 打开 root 运维菜单。常用命令包括 <code>tempmail status</code>、<code>tempmail diagnose</code>、<code>tempmail logs</code>、<code>tempmail update</code>、<code>tempmail updates</code>、<code>tempmail rollback latest</code> 和 <code>tempmail backup create local</code>。</p>
 
     <h2>4. 完成 DNS 与 HTTPS</h2>
+    <p>主域 <code>@</code> 的 SPF 负责授权邮箱域名发信；<code>mail</code> 的 HELO SPF 是可选优化。邮件评分出现 <code>SPF_HELO_NONE</code> 只表示 SMTP 主机名没有独立 SPF，不等同于主域 <code>SPF_PASS</code> 失败。如果 <code>SMTP_HOSTNAME</code> 与邮箱域名相同，只能保留一条 SPF。</p>
     <p>安装完成后在管理后台「域名与 DNS」页面复制 DKIM 公钥，并补充以下记录：</p>
     <div class="table-wrap"><table>
       <thead><tr><th>类型</th><th>名称</th><th>值</th></tr></thead>
@@ -77,7 +79,7 @@ tempmail https</code></pre>
       <li><code>dig +short MX example.com</code> 返回 <code>10 mail.example.com.</code>。</li>
       <li><code>https://mail.example.com</code> 返回有效证书和 200 状态。</li>
       <li>向新邮箱地址发送测试邮件，网页与 Telegram 均能收到。</li>
-      <li>从网页发送一封邮件，发件队列显示「已发送」。</li>
+      <li>从网页发送一封邮件，发件队列显示「已发送」。如果失败，查看队列中的尝试次数与 SMTP 错误；项目直接使用 VPS 出站 25/TCP，不需要外部发信 API。</li>
       <li>管理员可以查看审计记录、邮箱与邮件回收站。</li>
       <li>创建备份后能通过校验；恢复操作前还会自动生成安全快照。</li>
     </ul>
