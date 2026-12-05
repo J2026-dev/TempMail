@@ -1,0 +1,143 @@
+import express from 'express';
+import { z } from 'zod';
+import { query } from '../db.js';
+import { config } from '../config.js';
+import { authenticateUser } from '../bootstrap.js';
+import { canCreateMailboxFromSession } from '../auth.js';
+import {
+  asyncRoute, sendData, ApiError, rateLimit, sessionCookieOptions,
+  newCsrfToken, csrfValid, hashSessionToken
+} from '../http.js';
+import { hashAddressPassword, verifyAddressPassword, randomToken, hashUserPassword } from '../security.js';
+import { getSetting } from '../settings.js';
+import { getDefaultMailboxPermissions } from '../mailbox-permissions.js';
+import { audit } from '../audit.js';
+import { normalizeDomain, normalizeMailboxLocalPart } from '../domains.js';
+
+const router = express.Router();
+
+export async function createSession(res, { userId = null, mailboxId = null, req }) {
+  const token = randomToken(32);
+  const csrf = newCsrfToken();
+  const ttlHours = config.sessionTtlHours;
+  await query(
+    `INSERT INTO sessions (token_hash, csrf_token, user_id, mailbox_id, ip, user_agent, expires_at)
+     VALUES ($1,$2,$3,$4,$5,$6,now()+($7 || ' hours')::interval)`,
+    [hashSessionToken(token), csrf, userId, mailboxId, req.ip || '', String(req.get('user-agent') || '').slice(0, 500), String(ttlHours)]
+  );
+  res.cookie('tm_session', token, sessionCookieOptions(ttlHours));
+  return csrf;
+}
+
+router.post('/login', rateLimit({ windowMs: 15 * 60_000, limit: 20 }), asyncRoute(async (req, res) => {
+  const input = z.object({ type: z.enum(['user', 'mailbox']).default('user'), email: z.string().trim().min(3).max(320), password: z.string().min(1).max(256) }).parse(req.body || {});
+  let session;
+  if (input.type === 'user') {
+    const user = await authenticateUser(input.email, input.password);
+    if (!user) throw new ApiError(401, '账户或密码错误', 'invalid_credentials');
+    const csrf = await createSession(res, { userId: user.id, req });
+    await query('UPDATE users SET last_login_at=now() WHERE id=$1', [user.id]);
+    session = { userId: user.id, role: user.role, email: user.email, csrf };
+  } else {
+    const address = input.email.toLowerCase();
+    const { rows } = await query(
+      `SELECT m.* FROM mailboxes m JOIN domains d ON d.id=m.domain_id
+        WHERE lower(m.address)=$1 AND m.deleted_at IS NULL AND m.disabled=false
+          AND (m.expires_at IS NULL OR m.expires_at>now()) AND d.status='active'`,
+      [address]
+    );
+    const mailbox = rows[0];
+    if (!mailbox || !(await verifyAddressPassword(input.password, mailbox.password_hash))) throw new ApiError(401, '邮箱或密码错误', 'invalid_credentials');
+    if (!String(mailbox.password_hash).startsWith('scrypt$')) {
+      await query('UPDATE mailboxes SET password_hash=$2,updated_at=now() WHERE id=$1', [mailbox.id, await hashAddressPassword(input.password)]);
+    }
+    const csrf = await createSession(res, { mailboxId: mailbox.id, req });
+    session = { mailboxId: mailbox.id, address: mailbox.address, csrf };
+  }
+  await audit(req, 'auth.login', { metadata: { type: input.type } });
+  sendData(res, session);
+}));
+
+router.post('/register', rateLimit({ windowMs: 60 * 60_000, limit: 5 }), asyncRoute(async (req, res) => {
+  const enabled = await getSetting('registration_enabled', false);
+  if (!enabled) throw new ApiError(403, '当前未开放账户注册', 'registration_disabled');
+  const input = z.object({ email: z.string().email().max(320), password: z.string().min(10).max(256), displayName: z.string().max(80).optional() }).parse(req.body || {});
+  const exists = await query('SELECT 1 FROM users WHERE lower(email)=lower($1)', [input.email]);
+  if (exists.rows[0]) throw new ApiError(409, '该邮箱账户已存在', 'email_exists');
+  const { rows } = await query('INSERT INTO users (email,password_hash,display_name) VALUES ($1,$2,$3) RETURNING id,email,role', [input.email.toLowerCase(), await hashUserPassword(input.password), input.displayName || '']);
+  const csrf = await createSession(res, { userId: rows[0].id, req });
+  sendData(res, { userId: rows[0].id, email: rows[0].email, role: rows[0].role, csrf }, 201);
+}));
+
+router.post('/temp', rateLimit({ windowMs: 60 * 60_000, limit: 15 }), asyncRoute(async (req, res) => {
+  if (!canCreateMailboxFromSession(req.session)) {
+    throw new ApiError(403, '邮箱专用会话不能创建新邮箱，请退出后以匿名访客身份创建，或使用账户登录', 'mailbox_session_create_forbidden');
+  }
+  if (!req.session?.userId && !(await getSetting('anonymous_mailbox_enabled', true))) {
+    throw new ApiError(403, '匿名创建暂未开放，请使用邮箱或密码登录', 'temp_disabled');
+  }
+  const input = z.object({
+    prefix: z.string().trim().max(64).optional().default(''),
+    domain: z.string().trim().max(253).optional().default(''),
+    ttlHours: z.coerce.number().int().min(1).max(720).optional(),
+    permanent: z.boolean().optional(),
+    password: z.string().min(4).max(128).optional()
+  }).parse(req.body || {});
+  const defaultDomain = String(await getSetting('default_domain', process.env.DEFAULT_DOMAIN || '')).toLowerCase();
+  let domainName;
+  try { domainName = normalizeDomain(input.domain || defaultDomain); }
+  catch { throw new ApiError(400, '邮箱域名格式无效', 'invalid_domain'); }
+  const domains = await query("SELECT * FROM domains WHERE lower(name)=$1 AND status='active'", [domainName]);
+  const domain = domains.rows[0];
+  if (!domain) throw new ApiError(400, '邮箱域名不可用', 'domain_unavailable');
+  let prefix;
+  try {
+    prefix = input.prefix
+      ? normalizeMailboxLocalPart(input.prefix)
+      : randomToken(6).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10);
+  } catch {
+    throw new ApiError(400, '邮箱前缀格式无效', 'invalid_prefix');
+  }
+  const address = `${prefix}@${domainName}`;
+  const exists = await query('SELECT 1 FROM mailboxes WHERE lower(address)=$1 AND deleted_at IS NULL', [address]);
+  if (exists.rows[0]) throw new ApiError(409, '该邮箱已存在', 'mailbox_exists');
+  if (req.session?.userId) {
+    const { rows: count } = await query('SELECT count(*)::int AS n FROM mailboxes WHERE owner_user_id=$1 AND deleted_at IS NULL', [req.session.userId]);
+    const max = Number(await getSetting('max_mailbox_per_user', 10));
+    if (count[0].n >= max) throw new ApiError(429, '邮箱数量已达到账户上限', 'mailbox_quota');
+  }
+  const ttlHours = input.ttlHours || Number(await getSetting('temp_mailbox_ttl_hours', 24));
+  const plainPassword = input.password || randomToken(9);
+  const expiresAt = input.permanent ? null : new Date(Date.now() + Number(ttlHours) * 3600 * 1000);
+  const permissions = await getDefaultMailboxPermissions();
+  const { rows } = await query(
+    `INSERT INTO mailboxes (address, local_part, domain_id, owner_user_id, password_hash, label, expires_at, can_send, can_receive)
+     VALUES ($1,$2,$3,$4,$5,$6,$7::timestamptz,$8,$9) RETURNING *`,
+    [address, prefix, domain.id, req.session?.userId || null, await hashAddressPassword(plainPassword), '', expiresAt, permissions.canSend, permissions.canReceive]
+  );
+  let csrf = req.session?.csrf_token;
+  if (!req.session) csrf = await createSession(res, { mailboxId: rows[0].id, req });
+  await audit(req, 'mailbox.create_temp', { targetType: 'mailbox', targetId: rows[0].id, metadata: { address, permanent: Boolean(input.permanent) } });
+  sendData(res, { mailbox: { id: rows[0].id, address, expiresAt: rows[0].expires_at, permanent: !rows[0].expires_at, canSend: rows[0].can_send, canReceive: rows[0].can_receive }, password: plainPassword, csrf }, 201);
+}));
+
+router.get('/me', asyncRoute(async (req, res) => {
+  if (!req.session) return sendData(res, { authenticated: false });
+  const mailboxes = req.session.userId
+    ? (await query(`SELECT id,address,label,expires_at,disabled,can_send,can_receive,created_at FROM mailboxes WHERE owner_user_id=$1 AND deleted_at IS NULL ORDER BY created_at DESC`, [req.session.userId])).rows
+    : (await query(`SELECT id,address,label,expires_at,disabled,can_send,can_receive,created_at FROM mailboxes WHERE id=$1 AND deleted_at IS NULL`, [req.session.mailboxId])).rows;
+  sendData(res, { authenticated: true, session: req.session, mailboxes });
+}));
+
+router.post('/logout', asyncRoute(async (req, res) => {
+  if (req.session) await query('DELETE FROM sessions WHERE id=$1', [req.session.id]);
+  res.clearCookie('tm_session', sessionCookieOptions());
+  sendData(res, { loggedOut: true });
+}));
+
+router.post('/csrf-check', asyncRoute(async (req, res) => {
+  if (!req.session || !csrfValid(req.session, req.get('x-csrf-token'))) throw new ApiError(403, 'CSRF 校验失败', 'csrf_failed');
+  sendData(res, { valid: true });
+}));
+
+export default router;

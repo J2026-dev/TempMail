@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Temp Mail 功能一览：临时与永久邮箱、网页邮局、Telegram Bot、AI 摘要、管理后台、备份与迁移。">
+  <title>功能一览 · Temp Mail 文档</title>
+  <link rel="stylesheet" href="assets/docs.css">
+</head>
+<body>
+<a class="skip-link" href="#main">跳到正文</a>
+<header class="topbar">
+  <a class="brand" href="index.html"><span class="brand-mark">TM</span><span>Temp Mail<small>SELF-HOSTED POST</small></span></a>
+  <div class="top-actions">
+    <a class="hide-mobile" href="https://github.com/J2026-dev/TempMail">GitHub</a>
+    <a class="hide-mobile" href="quick-start.html">部署指南</a>
+    <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-label="打开文档导航">☰</button>
+  </div>
+</header>
+<div class="shell">
+  <aside class="sidebar" data-docs-nav></aside>
+  <main class="doc-main" id="main"><article class="doc-content">
+    <p class="eyebrow">FEATURES</p>
+    <h1>一套能长期使用的邮局</h1>
+    <p class="lead">Temp Mail 不只是“看一眼验证码”的临时页面。它同时提供临时邮箱、永久邮箱、网页收发信、Telegram 通知、AI 摘要和可审计的管理后台。</p>
+
+    <div class="card-grid">
+      <a class="card-link" href="#mailbox"><strong>邮箱</strong><span>临时、永久、随机或自定义前缀，多邮箱绑定与协作。</span></a>
+      <a class="card-link" href="#mail"><strong>邮件</strong><span>收件、发件、草稿、回复、转发、附件、星标与搜索。</span></a>
+      <a class="card-link" href="#telegram"><strong>Telegram</strong><span>多地址绑定、验证码提取、Bot 新建邮箱、全局管理员转发。</span></a>
+      <a class="card-link" href="#admin"><strong>管理</strong><span>域名、用户、邮箱权限、邮件管控、审计和私密站点。</span></a>
+    </div>
+
+    <h2 id="mailbox">邮箱与账户</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>能力</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>临时邮箱</td><td>按有效期自动过期，适合注册、验证码和一次性收信。</td></tr>
+        <tr><td>永久邮箱</td><td>创建时选择永久状态，或由用户/管理员之后调整有效期。</td></tr>
+        <tr><td>自定义前缀</td><td>可使用可读前缀，也可自动生成；地址冲突由数据库统一约束。</td></tr>
+        <tr><td>邮箱密码</td><td>邮箱可单独设置访问密码，网页支持账户登录与邮箱登录。</td></tr>
+        <tr><td>收发权限</td><td>收信与发件权限可独立控制，管理员还能设置新邮箱默认权限。</td></tr>
+        <tr><td>多邮箱绑定</td><td>网页账户和 Telegram 用户均可管理多个邮箱地址。</td></tr>
+        <tr><td>协作与别名</td><td>支持邮箱成员协作与别名，细粒度区分读写和邮箱管理权限。</td></tr>
+        <tr><td>邮箱回收站</td><td>删除的邮箱保留 30 天，可在后台按来源查看并一键恢复。</td></tr>
+      </tbody>
+    </table></div>
+
+    <h2 id="mail">网页邮件体验</h2>
+    <ul>
+      <li>收件箱默认打开第一封邮件，没有选中邮件时显示明确的空状态。</li>
+      <li>支持搜索、星标、草稿、附件、回复、转发和发件箱。</li>
+      <li>HTML 邮件经过清洗，默认阻止远程追踪图片。</li>
+      <li>附件大小、数量、Multipart 请求体和上传并发均有限制。</li>
+      <li>发件通过本机 SMTP 队列投递，不依赖第三方发信 API。</li>
+      <li>域名配置 DKIM、SPF、DMARC 和 PTR 后可向常规邮箱服务发信。</li>
+    </ul>
+
+    <h2 id="telegram">Telegram 与 AI</h2>
+    <ul>
+      <li>新邮件通知包含收件地址、发件人、主题和识别到的验证码。</li>
+      <li>Bot 支持 <code>/new</code>、<code>/bind</code>、<code>/address</code>、<code>/inbox</code>、<code>/code</code>、<code>/send</code>、<code>/ai</code> 等命令；<code>/new</code> 可指定 30m、12h、7d 或永久。</li>
+      <li>输入 <code>/</code> 会显示命令菜单；省略前缀时生成 6 位字母数字混合地址。</li>
+      <li>关闭匿名创建后，管理员与配置的特权 Telegram 用户仍可用 Bot 创建邮箱。</li>
+      <li>全局管理员默认接收全部新邮件；若同时绑定具体邮箱，系统会去重，不重复通知。</li>
+      <li>AI 使用后台配置的 OpenAI 兼容 <code>/chat/completions</code> 接口，API Key 加密保存且不回显。</li>
+      <li>回复某条新邮件通知并发送 <code>/ai</code> 可只总结该封邮件，输出会自动清理 Telegram 无法渲染的 Markdown。</li>
+    </ul>
+    <p><a href="telegram.html">查看 Telegram 与 AI 配置 →</a></p>
+
+    <h2 id="admin">管理后台</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>模块</th><th>关键能力</th></tr></thead>
+      <tbody>
+        <tr><td>域名与 DNS</td><td>网页域名、邮箱域名、SMTP 主机名、DKIM 公钥、MX/SPF/DMARC 检查和 HTTPS 状态。</td></tr>
+        <tr><td>用户与邮箱</td><td>查看、筛选、修改权限、密码、有效期、永久状态和邮箱内容。</td></tr>
+        <tr><td>邮件管控</td><td>按收件人、发件人、日期和关键字筛选全部邮件，支持批量删除与回收站恢复。</td></tr>
+        <tr><td>邮箱回收站</td><td>查看删除来源、邮件数、恢复截止时间并执行恢复。</td></tr>
+        <tr><td>发件队列</td><td>查看投递状态、重试失败任务并排查 SMTP 问题。</td></tr>
+        <tr><td>审计与日志</td><td>记录关键管理操作，允许管理员手动清理日志。</td></tr>
+        <tr><td>私密站点</td><td>用独立密码页面保护整个网站，而非浏览器原生 Basic Auth。</td></tr>
+        <tr><td>系统设置</td><td>应用名称、默认权限、注册与匿名创建、Telegram、AI、备份等。</td></tr>
+      </tbody>
+    </table></div>
+
+    <h2 id="ops">备份、迁移与运维</h2>
+    <ul>
+      <li>备份使用 PostgreSQL custom dump，并由 <code>MASTER_KEY</code> 做 HMAC 签名。</li>
+      <li>支持可选 AES-256-GCM 密码加密、本地存储、WebDAV 异地存储和定时计划。</li>
+      <li>上传备份可在校验后一键恢复；恢复前自动生成安全快照。</li>
+      <li>支持 Cloudflare Dashboard 的 D1“Schema + Data”SQL、Wrangler SQL、SQLite 和 JSON 导出。</li>
+      <li>root 快捷命令 <code>tempmail</code> 提供状态、日志、HTTPS、诊断、更新、域名、备份和管理员密码菜单。</li>
+    </ul>
+    <p><a href="backup.html">备份与恢复</a> · <a href="migration.html">Cloudflare 迁移</a></p>
+
+    <div class="note"><div><strong>设计取舍：</strong>本项目优先保证自托管、可维护和可控，不提供“保证到达收件箱”的商业发信承诺。域名信誉、IP 信誉、PTR、退信处理和投诉治理需要部署者持续维护。</div></div>
+    <div class="pager-links"><a href="quick-start.html">← 快速安装</a><a href="dns.html">下一篇：DNS 与 HTTPS →</a></div>
+    <footer class="footer">Temp Mail · <a href="https://github.com/J2026-dev/TempMail">GitHub 仓库</a></footer>
+  </article></main>
+</div>
+<script src="assets/docs.js"></script>
+</body>
+</html>

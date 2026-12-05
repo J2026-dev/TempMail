@@ -1,0 +1,248 @@
+import 'dotenv/config';
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+import express from 'express';
+import { config, validateConfig } from './config.js';
+import { query, migrate, closeDb } from './db.js';
+import { loadSession } from './auth.js';
+import { asyncRoute, clientIp, originGuard, csrfGuard } from './http.js';
+import { getSetting } from './settings.js';
+import { bootstrap } from './bootstrap.js';
+import { createSmtpServer } from './mail/smtp.js';
+import { startOutboundWorker, stopOutboundWorker } from './mail/queue.js';
+import { TelegramService } from './telegram.js';
+import { startBackupScheduler, stopBackupScheduler } from './backup/service.js';
+import authRoutes from './routes/auth.js';
+import mailboxRoutes from './routes/mailboxes.js';
+import messageRoutes from './routes/messages.js';
+import telegramRoutes from './routes/telegram.js';
+import setupRoutes from './routes/setup.js';
+import adminRoutes from './routes/admin.js';
+import keyRoutes from './routes/keys.js';
+import agentRoutes from './routes/agent.js';
+import siteRoutes, { siteAccessGuard } from './routes/site.js';
+
+function parseCookies(header) {
+  const cookies = {};
+  for (const part of String(header || '').split(';')) {
+    const index = part.indexOf('=');
+    if (index < 0) continue;
+    const key = part.slice(0, index).trim();
+    const value = part.slice(index + 1).trim();
+    if (!key) continue;
+    try { cookies[key] = decodeURIComponent(value); } catch { cookies[key] = value; }
+  }
+  return cookies;
+}
+
+function securityHeaders(req, res, next) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('Content-Security-Policy', [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self' data:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'"
+  ].join('; '));
+  if (config.isProduction) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  if (req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
+  next();
+}
+
+function adminNetworkGuard(req, res, next) {
+  if (!config.adminIpAllowlist.length) return next();
+  if (config.adminIpAllowlist.includes(clientIp(req))) return next();
+  res.status(403).json({ ok: false, error: { code: 'admin_ip_denied', message: '当前 IP 不允许访问管理后台' } });
+}
+
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', config.trustProxy
+  ? (config.trustedProxyIps.length ? config.trustedProxyIps : 1)
+  : false);
+app.use(securityHeaders);
+app.use(express.json({ limit: '2mb' }));
+app.use(express.urlencoded({ extended: false, limit: '2mb' }));
+app.use((req, res, next) => { req.cookies = parseCookies(req.get('cookie')); next(); });
+app.use(originGuard);
+
+app.get('/health', asyncRoute(async (req, res) => {
+  await query('SELECT 1');
+  res.json({ ok: true, status: 'healthy', version: config.version, time: new Date().toISOString() });
+}));
+
+app.get('/api/meta', asyncRoute(async (req, res) => {
+  const [appName, setupCompleted, registrationEnabled, anonymousEnabled] = await Promise.all([
+    getSetting('app_name', config.appName),
+    getSetting('setup_completed', false),
+    getSetting('registration_enabled', false),
+    getSetting('anonymous_mailbox_enabled', true)
+  ]);
+  res.json({
+    ok: true,
+    data: {
+      appName,
+      setupCompleted: Boolean(setupCompleted),
+      registrationEnabled: Boolean(registrationEnabled),
+      anonymousEnabled: Boolean(anonymousEnabled),
+      maxUploadMb: config.maxUploadMb,
+      version: config.version,
+      publicUrl: config.publicUrl
+    }
+  });
+}));
+
+app.use(loadSession);
+app.use('/api/site', siteRoutes);
+app.use('/api', siteAccessGuard);
+app.use('/api/agent', agentRoutes);
+app.use('/api', csrfGuard);
+app.use('/api/auth', authRoutes);
+app.use('/api/mailboxes', mailboxRoutes);
+app.use('/api/admin', adminNetworkGuard, adminRoutes);
+app.use('/api', messageRoutes);
+app.use('/api/telegram', telegramRoutes);
+app.use('/api/setup', setupRoutes);
+app.use('/api/keys', keyRoutes);
+
+app.use('/api', (req, res) => res.status(404).json({ ok: false, error: { code: 'not_found', message: 'API 路由不存在' } }));
+
+const webRoot = path.resolve(config.webRoot);
+if (fs.existsSync(path.join(webRoot, 'index.html'))) {
+  app.use(express.static(webRoot, { index: false, maxAge: config.isProduction ? '1h' : 0 }));
+  app.get('*', (req, res) => res.sendFile(path.join(webRoot, 'index.html')));
+} else {
+  app.get('/', (req, res) => res.status(503).json({ ok: false, error: { code: 'web_not_built', message: '前端尚未构建，请运行 npm run build' } }));
+}
+
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  let status = Number(error.status || error.statusCode) || 500;
+  let code = error.code || 'internal_error';
+  let message = error.message || '服务器内部错误';
+  if (error.name === 'ZodError') {
+    status = 400;
+    code = 'validation_failed';
+    message = error.issues?.[0]?.message || '请求参数无效';
+  } else if (error.code === 'LIMIT_FILE_SIZE') {
+    status = 413;
+    code = 'file_too_large';
+    message = '上传文件超过大小限制';
+  } else if (error.code === 'LIMIT_FILE_COUNT' || error.code === 'LIMIT_UNEXPECTED_FILE' ||
+      error.code === 'LIMIT_FIELD_COUNT' || error.code === 'LIMIT_PART_COUNT') {
+    status = 400;
+    code = 'invalid_upload';
+    message = '上传文件数量、字段或分段过多';
+  } else if (error.code === 'LIMIT_FIELD_VALUE') {
+    status = 413;
+    code = 'field_too_large';
+    message = '上传表单字段超过大小限制';
+  } else if (error.code === '22P02') {
+    status = 400;
+    code = 'invalid_id';
+    message = '编号格式无效';
+  }
+  if (status >= 500) console.error(`[http] ${req.method} ${req.originalUrl}`, error);
+  if (config.isProduction && status >= 500) message = '服务器内部错误';
+  res.status(status).json({ ok: false, error: { code, message } });
+});
+
+let httpServer;
+let smtpServer;
+let stopping = false;
+let smtpTlsWatchTimer;
+const telegram = new TelegramService();
+
+function smtpTlsSignature() {
+  const signature = {};
+  for (const [name, filename] of [['key', config.smtpTlsKeyPath], ['cert', config.smtpTlsCertPath]]) {
+    if (!filename) continue;
+    try {
+      const stat = fs.statSync(filename);
+      signature[name] = `${stat.mtimeMs}:${stat.size}`;
+    } catch {}
+  }
+  return signature;
+}
+
+function startSmtpTlsWatcher() {
+  if (!config.smtpTlsKeyPath || !config.smtpTlsCertPath) return;
+  const loaded = smtpTlsSignature();
+  smtpTlsWatchTimer = setInterval(() => {
+    const current = smtpTlsSignature();
+    if (!current.key || !current.cert) return;
+    if (current.key !== loaded.key || current.cert !== loaded.cert) {
+      console.log('[smtp] TLS 证书已更新，重启应用以加载新证书');
+      shutdown('smtp_tls_updated');
+    }
+  }, 60_000);
+  smtpTlsWatchTimer.unref?.();
+}
+
+async function start() {
+  const problems = validateConfig();
+  if (config.isProduction && problems.length) throw new Error(`配置无效：${problems.join('；')}`);
+  if (problems.length) console.warn(`[config] ${problems.join('；')}`);
+  await migrate();
+  await bootstrap();
+
+  httpServer = http.createServer(app);
+  httpServer.headersTimeout = 15_000;
+  httpServer.requestTimeout = 5 * 60_000;
+  httpServer.keepAliveTimeout = 65_000;
+  await new Promise((resolve, reject) => {
+    httpServer.once('error', reject);
+    httpServer.listen(config.port, '0.0.0.0', resolve);
+  });
+
+  smtpServer = createSmtpServer();
+  await new Promise((resolve, reject) => {
+    smtpServer.once('error', reject);
+    smtpServer.listen(config.smtpPort, config.smtpHost, resolve);
+  });
+
+  startOutboundWorker();
+  await startBackupScheduler();
+  telegram.start();
+  startSmtpTlsWatcher();
+  console.log(`[http] listening on :${config.port}`);
+  console.log(`[smtp] listening on ${config.smtpHost}:${config.smtpPort}`);
+}
+
+async function shutdown(signal) {
+  if (stopping) return;
+  stopping = true;
+  console.log(`[shutdown] ${signal}`);
+  stopOutboundWorker();
+  stopBackupScheduler();
+  telegram.stop();
+  if (smtpTlsWatchTimer) clearInterval(smtpTlsWatchTimer);
+  await Promise.allSettled([
+    new Promise((resolve) => httpServer ? httpServer.close(resolve) : resolve()),
+    new Promise((resolve) => smtpServer ? smtpServer.close(resolve) : resolve())
+  ]);
+  await closeDb().catch(() => {});
+  process.exit(0);
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('unhandledRejection', (error) => console.error('[process] unhandled rejection', error));
+process.on('uncaughtException', (error) => { console.error('[process] uncaught exception', error); shutdown('uncaughtException'); });
+
+start().catch(async (error) => {
+  console.error('[startup]', error);
+  await closeDb().catch(() => {});
+  process.exit(1);
+});

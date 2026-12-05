@@ -1,0 +1,93 @@
+import { randomToken, sha256, safeEqualText } from './security.js';
+import { config } from './config.js';
+
+export class ApiError extends Error {
+  constructor(status, message, code = 'request_error', details) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export const asyncRoute = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+export function sendData(res, data, status = 200) {
+  res.status(status).json({ ok: true, data });
+}
+
+export function clientIp(req) {
+  return String(req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+}
+
+const buckets = new Map();
+const MAX_RATE_LIMIT_BUCKETS = 10_000;
+const RATE_LIMIT_SWEEP_MS = 60_000;
+let lastRateLimitSweep = 0;
+
+function sweepRateLimitBuckets(now, force = false) {
+  if (!force && now - lastRateLimitSweep < RATE_LIMIT_SWEEP_MS && buckets.size < MAX_RATE_LIMIT_BUCKETS) return;
+  lastRateLimitSweep = now;
+  for (const [id, bucket] of buckets) {
+    if (now >= bucket.reset) buckets.delete(id);
+  }
+}
+
+export function rateLimit({ windowMs = 60000, limit = 30, key = (req) => clientIp(req) } = {}) {
+  return (req, res, next) => {
+    const now = Date.now();
+    sweepRateLimitBuckets(now);
+    const id = sha256(`${req.method}:${req.path}:${key(req)}`);
+    let bucket = buckets.get(id);
+    if (!bucket || now >= bucket.reset) bucket = { count: 0, reset: now + windowMs };
+    if (!buckets.has(id) && buckets.size >= MAX_RATE_LIMIT_BUCKETS) {
+      buckets.delete(buckets.keys().next().value);
+    }
+    bucket.count += 1;
+    buckets.set(id, bucket);
+    if (bucket.count > limit) return next(new ApiError(429, '请求过于频繁，请稍后再试', 'rate_limited'));
+    next();
+  };
+}
+
+export function clearRateLimitBuckets() {
+  buckets.clear();
+  lastRateLimitSweep = 0;
+}
+
+export function rateLimitBucketCount() {
+  return buckets.size;
+}
+
+export function originGuard(req, res, next) {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
+  const origin = req.get('origin');
+  if (!origin) return next();
+  try {
+    const expected = new URL(process.env.PUBLIC_URL || `${req.protocol}://${req.get('host')}`);
+    const actual = new URL(origin);
+    if (actual.origin !== expected.origin) return next(new ApiError(403, '请求来源校验失败', 'origin_denied'));
+  } catch { return next(new ApiError(403, '请求来源无效', 'origin_denied')); }
+  next();
+}
+
+export function sessionCookieOptions(ttlHours = config.sessionTtlHours) {
+  const prod = process.env.NODE_ENV === 'production';
+  const safeTtlHours = Math.max(1, Math.min(Number(ttlHours) || config.sessionTtlHours, 24 * 365));
+  return { httpOnly: true, sameSite: 'lax', secure: prod, path: '/', maxAge: safeTtlHours * 3600 * 1000 };
+}
+
+export function newCsrfToken() { return randomToken(24); }
+export function hashSessionToken(token) { return sha256(token); }
+export function csrfValid(session, token) { return Boolean(session?.csrf_token && safeEqualText(session.csrf_token, token)); }
+
+export function csrfGuard(req, res, next) {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
+  if (!req.session) return next();
+  if (csrfValid(req.session, req.get('x-csrf-token'))) return next();
+  return next(new ApiError(403, 'CSRF 校验失败，请刷新页面后重试', 'csrf_failed'));
+}
+
+export function asyncHandler(handler) {
+  return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
+}

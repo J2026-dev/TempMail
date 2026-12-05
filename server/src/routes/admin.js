@@ -1,0 +1,1018 @@
+import express from 'express';
+import multer from 'multer';
+import fs from 'node:fs/promises';
+import crypto from 'node:crypto';
+import { z } from 'zod';
+import { query, transaction } from '../db.js';
+import { config } from '../config.js';
+import { asyncRoute, sendData, ApiError } from '../http.js';
+import { requireAdmin } from '../auth.js';
+import { getSetting, getSettings, setSetting, setSettings } from '../settings.js';
+import { normalizeDomain, generateDkim, encryptedDkim, dnsRecords, isUsableCatchAllMailbox } from '../domains.js';
+import { encryptSecret, decryptSecret, hashUserPassword, hashAddressPassword } from '../security.js';
+import { audit } from '../audit.js';
+import { assertMailboxCanSend } from '../mailbox-permissions.js';
+import { listAiModels, testAiConnection, validateAiBaseUrl } from '../ai.js';
+import { TELEGRAM_COMMANDS, normalizeTelegramUserIds } from '../telegram-policy.js';
+import {
+  backupStatus, createBackup, listLocalBackups, listRemoteBackups,
+  readLocalBackup, restoreBackupPath, restoreLocalBackup, restoreRemoteBackup,
+  testWebdavConnection, isPublicUrl
+} from '../backup/service.js';
+import { migrateCloudflareBackup } from '../migration/cloudflare.js';
+import { sanitizeMailHtml } from '../mail/html.js';
+import { extractStoredVerificationCode } from '../mail/parser.js';
+
+const router = express.Router();
+router.use(requireAdmin);
+
+const uploadStorage = multer.diskStorage({
+  destination: async (req, file, callback) => {
+    try {
+      await fs.mkdir(config.backupDir, { recursive: true, mode: 0o700 });
+      callback(null, config.backupDir);
+    } catch (error) {
+      callback(error);
+    }
+  },
+  filename: (req, file, callback) => callback(null, `.upload-${crypto.randomUUID()}`)
+});
+const upload = multer({
+  storage: uploadStorage,
+  limits: { fileSize: Math.max(32, Number(process.env.MAX_MIGRATION_MB || 256)) * 1024 * 1024, files: 1 }
+});
+const backupUpload = multer({
+  storage: uploadStorage,
+  limits: { fileSize: Math.max(32, Number(process.env.MAX_RESTORE_MB || 2048)) * 1024 * 1024, files: 1 }
+});
+
+async function removeUploadedFile(file) {
+  if (file?.path) await fs.rm(file.path, { force: true }).catch(() => {});
+}
+
+router.get('/overview', asyncRoute(async (req, res) => {
+  const { rows } = await query(`
+    SELECT
+      (SELECT count(*)::int FROM users) AS users,
+      (SELECT count(*)::int FROM users WHERE status='active') AS active_users,
+      (SELECT count(*)::int FROM mailboxes WHERE deleted_at IS NULL) AS mailboxes,
+      (SELECT count(*)::int FROM messages) AS messages,
+      (SELECT count(*)::int FROM messages WHERE is_unread=true) AS unread_messages,
+      (SELECT count(*)::int FROM sent_messages) AS sent_messages,
+      (SELECT count(*)::int FROM outbound_queue WHERE status IN ('queued','retry','sending')) AS queued_outbound,
+      (SELECT count(*)::int FROM domains WHERE status='active') AS active_domains,
+      (SELECT coalesce(sum(size_bytes),0)::bigint FROM attachments) AS attachment_bytes,
+      (SELECT CASE WHEN status='failed' THEN 1 ELSE 0 END FROM backup_jobs ORDER BY created_at DESC LIMIT 1) AS failed_backups
+  `);
+  const recent = await query('SELECT id,action,target_type,target_id,created_at FROM audit_logs ORDER BY created_at DESC LIMIT 8');
+  sendData(res, { stats: rows[0], recentAudit: recent.rows, version: config.version });
+}));
+
+const dateOnly = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine((value) => {
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}, '日期格式必须为 YYYY-MM-DD');
+
+router.get('/messages', asyncRoute(async (req, res) => {
+  const input = z.object({
+    recipient: z.string().trim().max(200).default(''),
+    sender: z.string().trim().max(200).default(''),
+    keyword: z.string().trim().max(300).default(''),
+    from: dateOnly.optional(),
+    to: dateOnly.optional(),
+    folder: z.enum(['inbox', 'spam', 'trash', 'starred', 'all']).default('all'),
+    page: z.coerce.number().int().min(1).default(1),
+    limit: z.coerce.number().int().min(1).max(100).default(30)
+  }).parse(req.query || {});
+
+  const params = [];
+  const where = [];
+  if (input.recipient) {
+    params.push(`%${input.recipient}%`);
+    const i = params.length;
+    where.push(`(
+      mb.address ILIKE $${i}
+      OR m.headers->>'deliveredTo' ILIKE $${i}
+      OR EXISTS (
+        SELECT 1 FROM jsonb_array_elements(m.to_addresses) recipient
+         WHERE recipient->>'address' ILIKE $${i}
+      )
+    )`);
+  }
+  if (input.sender) {
+    params.push(`%${input.sender}%`);
+    where.push(`(m.from_address ILIKE $${params.length} OR m.from_name ILIKE $${params.length})`);
+  }
+  if (input.keyword) {
+    params.push(`%${input.keyword}%`);
+    const i = params.length;
+    where.push(`(
+      m.subject ILIKE $${i}
+      OR m.preview ILIKE $${i}
+      OR m.text_body ILIKE $${i}
+      OR m.from_address ILIKE $${i}
+      OR m.from_name ILIKE $${i}
+      OR m.verification_code ILIKE $${i}
+    )`);
+  }
+  if (input.from) {
+    params.push(input.from);
+    where.push(`m.received_at >= $${params.length}::date`);
+  }
+  if (input.to) {
+    params.push(input.to);
+    where.push(`m.received_at < ($${params.length}::date + interval '1 day')`);
+  }
+  if (input.folder === 'starred') where.push('m.is_starred=true');
+  else if (input.folder !== 'all') {
+    params.push(input.folder);
+    where.push(`m.folder=$${params.length}`);
+  }
+
+  params.push(input.limit, (input.page - 1) * input.limit);
+  const { rows } = await query(
+    `SELECT m.id,m.mailbox_id,mb.address AS mailbox_address,mb.deleted_at AS mailbox_deleted_at,
+            d.name AS domain,m.message_id,m.from_address,m.from_name,m.to_addresses,m.cc_addresses,
+            m.subject,m.preview,m.verification_code,m.folder,m.is_unread,m.is_starred,
+            m.size_bytes,m.received_at,
+            (SELECT count(*)::int FROM attachments a WHERE a.message_id=m.id) AS attachment_count,
+            count(*) OVER()::int AS total
+       FROM messages m
+       JOIN mailboxes mb ON mb.id=m.mailbox_id
+       JOIN domains d ON d.id=mb.domain_id
+      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+      ORDER BY m.received_at DESC
+      LIMIT $${params.length - 1} OFFSET $${params.length}`,
+    params
+  );
+  sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page, limit: input.limit });
+}));
+
+router.post('/messages/bulk', asyncRoute(async (req, res) => {
+  const input = z.object({
+    ids: z.array(z.string().uuid()).min(1).max(500),
+    action: z.enum(['trash', 'restore', 'delete'])
+  }).parse(req.body || {});
+  const ids = [...new Set(input.ids)];
+  let rows;
+  if (input.action === 'trash') {
+    ({ rows } = await query(
+      "UPDATE messages SET folder='trash' WHERE id=ANY($1::uuid[]) AND folder<>'trash' RETURNING id",
+      [ids]
+    ));
+  } else if (input.action === 'restore') {
+    ({ rows } = await query(
+      "UPDATE messages SET folder='inbox' WHERE id=ANY($1::uuid[]) AND folder='trash' RETURNING id",
+      [ids]
+    ));
+  } else {
+    ({ rows } = await query(
+      "DELETE FROM messages WHERE id=ANY($1::uuid[]) AND folder='trash' RETURNING id",
+      [ids]
+    ));
+  }
+  const actionName = { trash: 'bulk_trash', restore: 'bulk_restore', delete: 'bulk_delete' }[input.action];
+  await audit(req, `admin.message.${actionName}`, {
+    targetType: 'message',
+    metadata: { requested: ids.length, affected: rows.length, ids: rows.map((row) => row.id) }
+  });
+  sendData(res, { action: input.action, affected: rows.length, ids: rows.map((row) => row.id) });
+}));
+
+router.get('/users', asyncRoute(async (req, res) => {
+  const input = z.object({ search: z.string().max(200).default(''), page: z.coerce.number().int().min(1).default(1), limit: z.coerce.number().int().min(1).max(100).default(30) }).parse(req.query || {});
+  const params = [];
+  let where = '1=1';
+  if (input.search) { params.push(`%${input.search}%`); where += ` AND (u.email ILIKE $${params.length} OR u.display_name ILIKE $${params.length})`; }
+  params.push(input.limit, (input.page - 1) * input.limit);
+  const { rows } = await query(
+    `SELECT u.id,u.email,u.role,u.status,u.display_name,u.last_login_at,u.created_at,
+      (SELECT count(*)::int FROM mailboxes m WHERE m.owner_user_id=u.id AND m.deleted_at IS NULL) AS mailbox_count,
+      count(*) OVER()::int AS total
+     FROM users u WHERE ${where} ORDER BY u.created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+    params
+  );
+  sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page });
+}));
+
+router.patch('/users/:id', asyncRoute(async (req, res) => {
+  const input = z.object({
+    role: z.enum(['admin', 'user']).optional(),
+    status: z.enum(['active', 'disabled']).optional(),
+    displayName: z.string().max(80).optional(),
+    password: z.string().min(10).max(256).optional()
+  }).parse(req.body || {});
+  if (req.params.id === req.session.userId && input.role === 'user') throw new ApiError(400, '不能撤销自己的管理员权限', 'self_demote');
+  if (req.params.id === req.session.userId && input.status === 'disabled') throw new ApiError(400, '不能停用当前账户', 'self_disable');
+  const fields = [];
+  const values = [];
+  let i = 1;
+  if (input.role) { fields.push(`role=$${i++}`); values.push(input.role); }
+  if (input.status) { fields.push(`status=$${i++}`); values.push(input.status); }
+  if (input.displayName !== undefined) { fields.push(`display_name=$${i++}`); values.push(input.displayName); }
+  const passwordHash = input.password ? await hashUserPassword(input.password) : null;
+  if (passwordHash) { fields.push(`password_hash=$${i++}`); values.push(passwordHash); }
+  if (!fields.length) return sendData(res, { updated: false });
+  values.push(req.params.id);
+  const revokeSessions = Boolean(passwordHash || input.status === 'disabled');
+  const user = await transaction(async (client) => {
+    const { rows } = await client.query(`UPDATE users SET ${fields.join(',')},updated_at=now() WHERE id=$${i} RETURNING id,email,role,status,display_name`, values);
+    if (!rows[0]) throw new ApiError(404, '用户不存在', 'not_found');
+    if (revokeSessions) await client.query('DELETE FROM sessions WHERE user_id=$1', [req.params.id]);
+    return rows[0];
+  });
+  await audit(req, 'admin.user.update', { targetType: 'user', targetId: req.params.id, metadata: { role: input.role, status: input.status, passwordReset: Boolean(input.password) } });
+  sendData(res, { ...user, sessionsRevoked: revokeSessions });
+}));
+
+router.get('/domains', asyncRoute(async (req, res) => {
+  const smtpHostname = config.smtpHostname || String(await getSetting('smtp_hostname', ''));
+  const publicIp = config.publicIp || String(await getSetting('public_ip', ''));
+  const { rows } = await query(`
+    SELECT d.*, cm.address AS catch_all_address,
+      (SELECT count(*)::int FROM mailboxes m WHERE m.domain_id=d.id AND m.deleted_at IS NULL) AS mailbox_count,
+      (SELECT count(*)::int FROM messages x JOIN mailboxes m ON m.id=x.mailbox_id WHERE m.domain_id=d.id) AS message_count
+    FROM domains d LEFT JOIN mailboxes cm ON cm.id=d.catch_all_mailbox_id
+    ORDER BY d.created_at DESC`);
+  sendData(res, rows.map((row) => ({
+    id: row.id, name: row.name, status: row.status, selector: row.dkim_selector,
+    publicKey: row.dkim_public_key, dnsVerifiedAt: row.dns_verified_at, mailboxCount: row.mailbox_count,
+    messageCount: row.message_count, catchAllMailboxId: row.catch_all_mailbox_id || null,
+    catchAllAddress: row.catch_all_address || '', createdAt: row.created_at,
+    records: dnsRecords(row.name, row.dkim_selector, row.dkim_public_key || '', smtpHostname, publicIp)
+  })));
+}));
+
+router.post('/domains', asyncRoute(async (req, res) => {
+  const input = z.object({ name: z.string().trim().min(3).max(253), status: z.enum(['active', 'pending', 'disabled']).default('pending') }).parse(req.body || {});
+  const name = normalizeDomain(input.name);
+  const keys = generateDkim();
+  const smtpHostname = config.smtpHostname || String(await getSetting('smtp_hostname', `mail.${name}`));
+  const publicIp = config.publicIp || String(await getSetting('public_ip', ''));
+  const { rows } = await query(
+    `INSERT INTO domains(name,status,dkim_selector,dkim_private_key_enc,dkim_public_key)
+     VALUES($1,$2,'tempmail',$3,$4) RETURNING id,name,status,dkim_selector,dkim_public_key,created_at`,
+    [name, input.status, encryptedDkim(keys), keys.publicKey]
+  );
+  await audit(req, 'admin.domain.create', { targetType: 'domain', targetId: rows[0].id, metadata: { name } });
+  sendData(res, { ...rows[0], records: dnsRecords(name, 'tempmail', keys.publicKey, smtpHostname, publicIp) }, 201);
+}));
+
+router.get('/domains/:id/mailboxes', asyncRoute(async (req, res) => {
+  const { rows } = await query(
+    `SELECT m.id,m.address,m.label,m.expires_at,m.can_receive
+       FROM mailboxes m JOIN domains d ON d.id=m.domain_id
+      WHERE d.id=$1 AND m.domain_id=d.id AND m.deleted_at IS NULL AND m.disabled=false
+        AND m.can_receive=true
+        AND (m.expires_at IS NULL OR m.expires_at > now())
+      ORDER BY m.address`,
+    [req.params.id]
+  );
+  sendData(res, rows);
+}));
+
+router.patch('/domains/:id', asyncRoute(async (req, res) => {
+  const input = z.object({
+    status: z.enum(['active', 'pending', 'disabled']).optional(),
+    selector: z.string().regex(/^[a-z0-9-]{1,32}$/i).optional(),
+    catchAllMailboxId: z.string().uuid().nullable().optional()
+  }).parse(req.body || {});
+  const fields = [];
+  const values = [];
+  let i = 1;
+  if (input.status) { fields.push(`status=$${i++}`); values.push(input.status); }
+  if (input.selector) { fields.push(`dkim_selector=$${i++}`); values.push(input.selector.toLowerCase()); }
+  if (input.catchAllMailboxId !== undefined) {
+    if (input.catchAllMailboxId) {
+      const { rows } = await query(
+        `SELECT m.id,m.domain_id,m.deleted_at,m.disabled,m.expires_at,m.can_receive
+           FROM mailboxes m WHERE m.id=$1`,
+        [input.catchAllMailboxId]
+      );
+      if (!rows[0] || !isUsableCatchAllMailbox(rows[0], req.params.id)) {
+        throw new ApiError(400, 'Catch-all 目标必须是该域名下可用的邮箱', 'invalid_catch_all_mailbox');
+      }
+    }
+    fields.push(`catch_all_mailbox_id=$${i++}`); values.push(input.catchAllMailboxId || null);
+  }
+  if (!fields.length) return sendData(res, { updated: false });
+  values.push(req.params.id);
+  const { rows } = await query(`UPDATE domains SET ${fields.join(',')},updated_at=now() WHERE id=$${i} RETURNING id,name,status,dkim_selector,catch_all_mailbox_id`, values);
+  if (!rows[0]) throw new ApiError(404, '域名不存在', 'not_found');
+  await audit(req, 'admin.domain.update', { targetType: 'domain', targetId: req.params.id, metadata: input });
+  sendData(res, { ...rows[0], catchAllMailboxId: rows[0].catch_all_mailbox_id || null });
+}));
+
+router.delete('/domains/:id', asyncRoute(async (req, res) => {
+  const { rows } = await query('SELECT count(*)::int AS n FROM mailboxes WHERE domain_id=$1', [req.params.id]);
+  if (rows[0].n > 0) throw new ApiError(409, '该域名仍有邮箱，不能删除；请先停用或迁移邮箱', 'domain_in_use');
+  await query('DELETE FROM domains WHERE id=$1', [req.params.id]);
+  await audit(req, 'admin.domain.delete', { targetType: 'domain', targetId: req.params.id });
+  sendData(res, { deleted: true });
+}));
+
+router.get('/mailboxes', asyncRoute(async (req, res) => {
+  const input = z.object({ search: z.string().max(200).default(''), page: z.coerce.number().int().min(1).default(1), limit: z.coerce.number().int().min(1).max(100).default(30) }).parse(req.query || {});
+  const params = [];
+  let where = 'm.deleted_at IS NULL';
+  if (input.search) { params.push(`%${input.search}%`); where += ` AND (m.address ILIKE $${params.length} OR m.label ILIKE $${params.length})`; }
+  params.push(input.limit, (input.page - 1) * input.limit);
+  const { rows } = await query(
+    `SELECT m.id,m.address,m.label,m.disabled,m.can_send,m.can_receive,m.expires_at,m.created_at,u.email AS owner_email,d.name AS domain,
+      (SELECT count(*)::int FROM messages x WHERE x.mailbox_id=m.id) AS message_count,
+      count(*) OVER()::int AS total
+     FROM mailboxes m JOIN domains d ON d.id=m.domain_id LEFT JOIN users u ON u.id=m.owner_user_id
+     WHERE ${where} ORDER BY m.created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+    params
+  );
+  sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page });
+}));
+
+router.get('/mailboxes/deleted', asyncRoute(async (req, res) => {
+  const input = z.object({
+    search: z.string().max(200).default(''),
+    page: z.coerce.number().int().min(1).default(1),
+    limit: z.coerce.number().int().min(1).max(100).default(30)
+  }).parse(req.query || {});
+  const params = [];
+  let where = "m.deleted_at IS NOT NULL AND m.deleted_at > now() - interval '30 days'";
+  if (input.search) {
+    params.push(`%${input.search}%`);
+    where += ` AND (m.address ILIKE $${params.length} OR m.label ILIKE $${params.length})`;
+  }
+  params.push(input.limit, (input.page - 1) * input.limit);
+  const { rows } = await query(
+    `SELECT m.id,m.address,m.label,m.deleted_at,m.deleted_reason,m.deleted_by_type,m.deleted_by_id,
+            m.expires_at,m.created_at,u.email AS owner_email,d.name AS domain,
+            (m.deleted_at + interval '30 days') AS restore_until,
+            (SELECT count(*)::int FROM messages x WHERE x.mailbox_id=m.id) AS message_count,
+            count(*) OVER()::int AS total
+       FROM mailboxes m JOIN domains d ON d.id=m.domain_id LEFT JOIN users u ON u.id=m.owner_user_id
+      WHERE ${where}
+      ORDER BY m.deleted_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+    params
+  );
+  sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page, retentionDays: 30 });
+}));
+
+router.post('/mailboxes/:id/restore', asyncRoute(async (req, res) => {
+  const id = z.string().uuid().parse(req.params.id);
+  const restored = await transaction(async (client) => {
+    const { rows } = await client.query(
+      `SELECT m.id,m.address,m.deleted_at,m.expires_at,d.status AS domain_status,
+              (m.deleted_at + interval '30 days') AS restore_until
+         FROM mailboxes m JOIN domains d ON d.id=m.domain_id
+        WHERE m.id=$1 FOR UPDATE OF m`,
+      [id]
+    );
+    const mailbox = rows[0];
+    if (!mailbox) throw new ApiError(404, '邮箱不存在', 'not_found');
+    if (!mailbox.deleted_at) throw new ApiError(409, '该邮箱当前不在回收站中', 'not_deleted');
+    if (new Date(mailbox.restore_until).getTime() <= Date.now()) {
+      throw new ApiError(410, '该邮箱已超过 30 天恢复期限', 'restore_expired');
+    }
+    if (mailbox.domain_status !== 'active') {
+      throw new ApiError(409, '邮箱域名当前不可用，请先启用域名后再恢复', 'domain_unavailable');
+    }
+    const collision = await client.query(
+      `SELECT 1 FROM mailboxes WHERE lower(address)=lower($1) AND deleted_at IS NULL
+       UNION ALL
+       SELECT 1 FROM aliases WHERE lower(address)=lower($1)
+       LIMIT 1`,
+      [mailbox.address]
+    );
+    if (collision.rows[0]) throw new ApiError(409, '该邮箱地址已被重新占用，无法恢复', 'address_in_use');
+    const updated = await client.query(
+      `UPDATE mailboxes
+          SET deleted_at=NULL,disabled=false,deleted_reason='',deleted_by_type='',deleted_by_id='',updated_at=now()
+        WHERE id=$1 AND deleted_at IS NOT NULL
+        RETURNING id,address,label,expires_at,disabled,created_at,updated_at`,
+      [id]
+    );
+    if (!updated.rows[0]) throw new ApiError(409, '邮箱状态已变化，请刷新后重试', 'mailbox_state_changed');
+    return updated.rows[0];
+  });
+  await audit(req, 'admin.mailbox.restore', {
+    targetType: 'mailbox', targetId: id, metadata: { address: restored.address }
+  });
+  sendData(res, { ...restored, restored: true });
+}));
+
+router.get('/mailboxes/:id', asyncRoute(async (req, res) => {
+  const { rows } = await query(
+    `SELECT m.id,m.address,m.local_part,m.label,m.disabled,m.can_send,m.can_receive,m.expires_at,m.created_at,m.updated_at,
+            u.id AS owner_user_id,u.email AS owner_email,d.id AS domain_id,d.name AS domain,
+            (SELECT count(*)::int FROM messages x WHERE x.mailbox_id=m.id) AS message_count,
+            (SELECT count(*)::int FROM messages x WHERE x.mailbox_id=m.id AND x.is_unread=true) AS unread_count,
+            (SELECT count(*)::int FROM sent_messages x WHERE x.mailbox_id=m.id) AS sent_count,
+            (SELECT count(*)::int FROM aliases x WHERE x.mailbox_id=m.id) AS alias_count,
+            (SELECT count(*)::int FROM telegram_links x WHERE x.mailbox_id=m.id) AS telegram_link_count
+       FROM mailboxes m JOIN domains d ON d.id=m.domain_id LEFT JOIN users u ON u.id=m.owner_user_id
+      WHERE m.id=$1 AND m.deleted_at IS NULL`,
+    [req.params.id]
+  );
+  if (!rows[0]) throw new ApiError(404, '邮箱不存在', 'not_found');
+  sendData(res, { ...rows[0], permanent: !rows[0].expires_at });
+}));
+
+router.patch('/mailboxes/:id', asyncRoute(async (req, res) => {
+  const input = z.object({
+    label: z.string().max(80).optional(),
+    disabled: z.boolean().optional(),
+    canSend: z.boolean().optional(),
+    canReceive: z.boolean().optional(),
+    expiresAt: z.string().datetime().nullable().optional(),
+    permanent: z.boolean().optional(),
+    password: z.string().min(4).max(128).optional()
+  }).strict().parse(req.body || {});
+  const fields = [];
+  const values = [];
+  let i = 1;
+  if (input.label !== undefined) { fields.push(`label=$${i++}`); values.push(input.label); }
+  if (input.disabled !== undefined) { fields.push(`disabled=$${i++}`); values.push(input.disabled); }
+  if (input.canSend !== undefined) { fields.push(`can_send=$${i++}`); values.push(input.canSend); }
+  if (input.canReceive !== undefined) { fields.push(`can_receive=$${i++}`); values.push(input.canReceive); }
+  if (input.password !== undefined) { fields.push(`password_hash=$${i++}`); values.push(await hashAddressPassword(input.password)); }
+  if (input.permanent === true) { fields.push(`expires_at=$${i++}`); values.push(null); }
+  else if (input.expiresAt !== undefined) { fields.push(`expires_at=$${i++}`); values.push(input.expiresAt); }
+  if (!fields.length) return sendData(res, { updated: false });
+  values.push(req.params.id);
+  const revokeSessions = input.password !== undefined || input.disabled === true || input.expiresAt !== undefined || input.permanent === true;
+  const updated = await transaction(async (client) => {
+    const { rows } = await client.query(
+      `UPDATE mailboxes SET ${fields.join(',')},updated_at=now()
+        WHERE id=$${i} AND deleted_at IS NULL
+        RETURNING id,address,label,disabled,can_send,can_receive,expires_at,updated_at`,
+      values
+    );
+    if (!rows[0]) throw new ApiError(404, '邮箱不存在', 'not_found');
+    if (revokeSessions) await client.query('DELETE FROM sessions WHERE mailbox_id=$1', [req.params.id]);
+    return rows[0];
+  });
+  await audit(req, 'admin.mailbox.update', {
+    targetType: 'mailbox',
+    targetId: req.params.id,
+    metadata: {
+      address: updated.address,
+      disabled: input.disabled,
+      canSend: input.canSend,
+      canReceive: input.canReceive,
+      permanent: input.permanent,
+      expiresAt: input.expiresAt,
+      passwordReset: input.password !== undefined
+    }
+  });
+  sendData(res, { ...updated, permanent: !updated.expires_at, sessionsRevoked: revokeSessions });
+}));
+
+router.get('/mailboxes/:id/messages', asyncRoute(async (req, res) => {
+  const input = z.object({
+    folder: z.enum(['inbox', 'spam', 'trash', 'starred', 'all']).default('inbox'),
+    search: z.string().max(200).default(''),
+    page: z.coerce.number().int().min(1).default(1),
+    limit: z.coerce.number().int().min(1).max(100).default(30)
+  }).parse(req.query || {});
+  const mailbox = await query('SELECT id,address FROM mailboxes WHERE id=$1 AND deleted_at IS NULL', [req.params.id]);
+  if (!mailbox.rows[0]) throw new ApiError(404, '邮箱不存在', 'not_found');
+  const params = [req.params.id];
+  const where = ['m.mailbox_id=$1'];
+  if (input.folder === 'starred') where.push('m.is_starred=true');
+  else if (input.folder !== 'all') { params.push(input.folder); where.push(`m.folder=$${params.length}`); }
+  if (input.search) {
+    params.push(`%${input.search}%`);
+    where.push(`(m.subject ILIKE $${params.length} OR m.from_address ILIKE $${params.length} OR m.preview ILIKE $${params.length})`);
+  }
+  params.push(input.limit, (input.page - 1) * input.limit);
+  const { rows } = await query(
+    `SELECT m.id,m.message_id,m.from_address,m.from_name,m.to_addresses,m.subject,m.preview,
+            m.verification_code,m.is_unread,m.is_starred,m.folder,m.received_at,m.size_bytes,
+            (SELECT count(*)::int FROM attachments a WHERE a.message_id=m.id) AS attachment_count,
+            count(*) OVER()::int AS total
+       FROM messages m WHERE ${where.join(' AND ')}
+      ORDER BY m.received_at DESC
+      LIMIT $${params.length - 1} OFFSET $${params.length}`,
+    params
+  );
+  sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page, mailbox: mailbox.rows[0] });
+}));
+
+router.get('/mailboxes/:id/messages/:messageId', asyncRoute(async (req, res) => {
+  const { rows } = await query(
+    `SELECT m.*,
+      (SELECT json_agg(json_build_object('id',a.id,'filename',a.filename,'content_type',a.content_type,'size_bytes',a.size_bytes))
+         FROM attachments a WHERE a.message_id=m.id) AS attachments
+       FROM messages m WHERE m.id=$1 AND m.mailbox_id=$2`,
+    [req.params.messageId, req.params.id]
+  );
+  if (!rows[0]) throw new ApiError(404, '邮件不存在', 'not_found');
+  const tags = await query('SELECT mt.tag FROM message_tags mt JOIN messages m ON m.id=mt.message_id WHERE mt.message_id=$1 AND m.mailbox_id=$2', [req.params.messageId, req.params.id]);
+  const { raw, html_body, ...mail } = rows[0];
+  const parsedCode = extractStoredVerificationCode(mail.subject, mail.text_body, html_body);
+  if ((mail.verification_code || null) !== (parsedCode || null)) {
+    mail.verification_code = parsedCode;
+    await query('UPDATE messages SET verification_code=$1 WHERE id=$2', [parsedCode, mail.id]);
+  }
+  const safeHtmlBody = sanitizeMailHtml(html_body);
+  sendData(res, { ...mail, html_body: safeHtmlBody, tags: tags.rows.map((x) => x.tag) });
+}));
+
+router.get('/mailboxes/:id/messages/:messageId/attachments/:attachmentId', asyncRoute(async (req, res) => {
+  const { rows } = await query(
+    `SELECT a.* FROM attachments a JOIN messages m ON m.id=a.message_id
+      WHERE a.id=$1 AND m.id=$2 AND m.mailbox_id=$3`,
+    [req.params.attachmentId, req.params.messageId, req.params.id]
+  );
+  if (!rows[0]) throw new ApiError(404, '附件不存在', 'not_found');
+  const filename = String(rows[0].filename || 'attachment.bin').replace(/[\r\n"\\/]/g, '_');
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.send(rows[0].data);
+}));
+
+router.get('/mailboxes/:id/sent', asyncRoute(async (req, res) => {
+  const { rows } = await query(
+    `SELECT sm.id,sm.from_address,sm.to_addresses,sm.subject,sm.status,sm.error,sm.created_at,sm.sent_at,
+            (SELECT count(*)::int FROM attachments a WHERE a.sent_message_id=sm.id) AS attachment_count
+       FROM sent_messages sm WHERE sm.mailbox_id=$1 ORDER BY sm.created_at DESC LIMIT 100`,
+    [req.params.id]
+  );
+  sendData(res, rows);
+}));
+
+router.get('/mailboxes/:id/sent/:sentId', asyncRoute(async (req, res) => {
+  const { rows } = await query(
+    `SELECT sm.*,q.status AS queue_status,q.attempts,q.last_error,
+            (SELECT json_agg(json_build_object('id',a.id,'filename',a.filename,'content_type',a.content_type,'size_bytes',a.size_bytes))
+               FROM attachments a WHERE a.sent_message_id=sm.id) AS attachments
+       FROM sent_messages sm LEFT JOIN outbound_queue q ON q.sent_message_id=sm.id
+      WHERE sm.id=$1 AND sm.mailbox_id=$2`,
+    [req.params.sentId, req.params.id]
+  );
+  if (!rows[0]) throw new ApiError(404, '发件记录不存在', 'not_found');
+  sendData(res, { ...rows[0], html_body: sanitizeMailHtml(rows[0].html_body) });
+}));
+
+router.get('/mailboxes/:id/sent/:sentId/attachments/:attachmentId', asyncRoute(async (req, res) => {
+  const { rows } = await query(
+    `SELECT a.* FROM attachments a JOIN sent_messages sm ON sm.id=a.sent_message_id
+      WHERE a.id=$1 AND sm.id=$2 AND sm.mailbox_id=$3`,
+    [req.params.attachmentId, req.params.sentId, req.params.id]
+  );
+  if (!rows[0]) throw new ApiError(404, '附件不存在', 'not_found');
+  const filename = String(rows[0].filename || 'attachment.bin').replace(/[\r\n"\\/]/g, '_');
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.send(rows[0].data);
+}));
+
+router.delete('/mailboxes/:id', asyncRoute(async (req, res) => {
+  const deleted = await transaction(async (client) => {
+    const { rows } = await client.query(
+      `UPDATE mailboxes
+          SET deleted_at=now(),disabled=true,deleted_reason='admin_delete',
+              deleted_by_type='admin',deleted_by_id=$2,updated_at=now()
+        WHERE id=$1 AND deleted_at IS NULL RETURNING address`,
+      [req.params.id, String(req.session.userId || '')]
+    );
+    if (!rows[0]) throw new ApiError(404, '邮箱不存在', 'not_found');
+    await client.query('UPDATE domains SET catch_all_mailbox_id=NULL,updated_at=now() WHERE catch_all_mailbox_id=$1', [req.params.id]);
+    await client.query('DELETE FROM sessions WHERE mailbox_id=$1', [req.params.id]);
+    return rows[0];
+  });
+  await audit(req, 'admin.mailbox.delete', { targetType: 'mailbox', targetId: req.params.id, metadata: { address: deleted.address } });
+  sendData(res, { deleted: true });
+}));
+
+router.get('/queue', asyncRoute(async (req, res) => {
+  const input = z.object({ status: z.string().max(20).optional(), page: z.coerce.number().int().min(1).default(1), limit: z.coerce.number().int().min(1).max(100).default(30) }).parse(req.query || {});
+  const params = [];
+  let where = '1=1';
+  if (input.status) { params.push(input.status); where += ` AND q.status=$${params.length}`; }
+  params.push(input.limit, (input.page - 1) * input.limit);
+  const { rows } = await query(
+    `SELECT q.id,q.status,q.attempts,q.max_attempts,q.next_attempt_at,q.last_error,q.created_at,q.updated_at,
+      sm.id AS sent_message_id,sm.from_address,sm.to_addresses,sm.subject,sm.sent_at,
+      count(*) OVER()::int AS total
+     FROM outbound_queue q JOIN sent_messages sm ON sm.id=q.sent_message_id
+     WHERE ${where} ORDER BY q.created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+    params
+  );
+  sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page });
+}));
+
+router.post('/queue/:id/retry', asyncRoute(async (req, res) => {
+  const pending = await query(
+    `SELECT sm.mailbox_id FROM outbound_queue q
+       JOIN sent_messages sm ON sm.id=q.sent_message_id
+      WHERE q.id=$1 AND q.status IN ('failed','retry')`,
+    [req.params.id]
+  );
+  if (!pending.rows[0]) throw new ApiError(409, '该任务当前不可重试', 'queue_not_retryable');
+  await assertMailboxCanSend(pending.rows[0].mailbox_id);
+  const { rows } = await query(
+    `UPDATE outbound_queue SET status='queued',attempts=0,next_attempt_at=now(),last_error=NULL,locked_at=NULL,updated_at=now()
+     WHERE id=$1 AND status IN ('failed','retry') RETURNING sent_message_id`,
+    [req.params.id]
+  );
+  if (!rows[0]) throw new ApiError(409, '该任务当前不可重试', 'queue_not_retryable');
+  await query("UPDATE sent_messages SET status='queued',error=NULL,updated_at=now() WHERE id=$1", [rows[0].sent_message_id]);
+  await audit(req, 'admin.queue.retry', { targetType: 'outbound_queue', targetId: req.params.id });
+  sendData(res, { queued: true });
+}));
+
+router.post('/queue/:id/cancel', asyncRoute(async (req, res) => {
+  const { rows } = await query(
+    `UPDATE outbound_queue SET status='failed',last_error='管理员取消发送',updated_at=now()
+     WHERE id=$1 AND status IN ('queued','retry') RETURNING sent_message_id`,
+    [req.params.id]
+  );
+  if (!rows[0]) throw new ApiError(409, '仅排队中的任务可以取消', 'queue_not_cancellable');
+  await query("UPDATE sent_messages SET status='failed',error='管理员取消发送',updated_at=now() WHERE id=$1", [rows[0].sent_message_id]);
+  await audit(req, 'admin.queue.cancel', { targetType: 'outbound_queue', targetId: req.params.id });
+  sendData(res, { cancelled: true });
+}));
+
+router.get('/audit', asyncRoute(async (req, res) => {
+  const input = z.object({ action: z.string().max(100).default(''), page: z.coerce.number().int().min(1).default(1), limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(req.query || {});
+  const params = [];
+  let where = '1=1';
+  if (input.action) { params.push(`%${input.action}%`); where += ` AND action ILIKE $${params.length}`; }
+  params.push(input.limit, (input.page - 1) * input.limit);
+  const { rows } = await query(
+    `SELECT *,count(*) OVER()::int AS total FROM audit_logs WHERE ${where} ORDER BY created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+    params
+  );
+  sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page });
+}));
+
+router.delete('/audit', asyncRoute(async (req, res) => {
+  const result = await query('DELETE FROM audit_logs');
+  await audit(req, 'admin.audit.clear', { targetType: 'audit_logs', metadata: { deleted: result.rowCount } });
+  sendData(res, { deleted: result.rowCount });
+}));
+
+router.delete('/audit/older', asyncRoute(async (req, res) => {
+  const input = z.object({ days: z.coerce.number().int().min(1).max(3650) }).parse(req.query || {});
+  const result = await query(
+    "DELETE FROM audit_logs WHERE created_at < now() - ($1 || ' days')::interval",
+    [String(input.days)]
+  );
+  await audit(req, 'admin.audit.prune', { targetType: 'audit_logs', metadata: { days: input.days, deleted: result.rowCount } });
+  sendData(res, { deleted: result.rowCount, days: input.days });
+}));
+
+const settingKeys = [
+  'app_name', 'registration_enabled', 'anonymous_mailbox_enabled', 'temp_mailbox_ttl_hours',
+  'max_mailbox_per_user', 'max_message_size_mb', 'outbound_enabled', 'outbound_daily_limit',
+  'default_mailbox_can_send', 'default_mailbox_can_receive',
+  'telegram_enabled', 'telegram_global_chat_id', 'telegram_privileged_user_ids',
+  'telegram_default_mailbox_mode', 'telegram_default_ttl_hours', 'backup_enabled', 'backup_encryption_enabled',
+  'webdav_allow_http', 'backup_schedule', 'backup_location', 'backup_retention_days', 'web_domain', 'public_ip',
+  'private_site_enabled', 'ai_enabled', 'ai_base_url', 'ai_model', 'ai_system_prompt'
+];
+
+router.get('/settings', asyncRoute(async (req, res) => {
+  const values = await getSettings([
+    ...settingKeys, 'telegram_token_enc', 'telegram_bot_username', 'webdav_url', 'webdav_username',
+    'webdav_password_enc', 'backup_password_enc', 'private_site_password_hash', 'ai_api_key_enc'
+  ]);
+  const settings = Object.fromEntries(settingKeys.map((key) => [key, values[key]]));
+  sendData(res, {
+    settings,
+    secrets: {
+      telegramTokenConfigured: Boolean(values.telegram_token_enc),
+      telegramBotUsername: values.telegram_bot_username || '',
+      webdavUrl: values.webdav_url || '',
+      webdavUsername: values.webdav_username || '',
+      webdavPasswordConfigured: Boolean(values.webdav_password_enc),
+      backupPasswordConfigured: Boolean(values.backup_password_enc),
+      privateSitePasswordConfigured: Boolean(values.private_site_password_hash),
+      aiApiKeyConfigured: Boolean(values.ai_api_key_enc)
+    }
+  });
+}));
+
+router.patch('/settings', asyncRoute(async (req, res) => {
+  const input = z.object({
+    app_name: z.string().trim().min(1).max(80).optional(),
+    registration_enabled: z.boolean().optional(),
+    anonymous_mailbox_enabled: z.boolean().optional(),
+    temp_mailbox_ttl_hours: z.coerce.number().int().min(1).max(720).optional(),
+    max_mailbox_per_user: z.coerce.number().int().min(1).max(100).optional(),
+    max_message_size_mb: z.coerce.number().int().min(1).max(100).optional(),
+    outbound_enabled: z.boolean().optional(),
+    outbound_daily_limit: z.coerce.number().int().min(1).max(10000).optional(),
+    default_mailbox_can_send: z.boolean().optional(),
+    default_mailbox_can_receive: z.boolean().optional(),
+    telegram_enabled: z.boolean().optional(),
+    telegram_global_chat_id: z.string().max(80).optional(),
+    telegram_privileged_user_ids: z.union([z.array(z.string().max(30)).max(200), z.string().max(2000)]).optional(),
+    telegram_default_mailbox_mode: z.enum(['temporary', 'permanent']).optional(),
+    telegram_default_ttl_hours: z.coerce.number().int().min(1).max(720).optional(),
+    telegram_bot_token: z.string().max(300).optional(),
+    backup_enabled: z.boolean().optional(),
+    backup_encryption_enabled: z.boolean().optional(),
+    webdav_allow_http: z.boolean().optional(),
+    webdav_url: z.string().max(500).optional(),
+    webdav_username: z.string().max(200).optional(),
+    webdav_password: z.string().max(500).optional(),
+    backup_password: z.string().max(500).optional(),
+    backup_schedule: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
+    backup_location: z.enum(['local', 'webdav']).optional(),
+    backup_retention_days: z.coerce.number().int().min(1).max(365).optional(),
+    private_site_enabled: z.boolean().optional(),
+    private_site_password: z.string().max(256).optional(),
+    ai_enabled: z.boolean().optional(),
+    ai_base_url: z.string().max(500).optional(),
+    ai_model: z.string().max(160).optional(),
+    ai_api_key: z.string().max(500).optional(),
+    ai_system_prompt: z.string().max(2000).optional()
+  }).strict().parse(req.body || {});
+
+  const values = {};
+  for (const key of settingKeys) if (input[key] !== undefined) values[key] = input[key];
+  if (input.telegram_privileged_user_ids !== undefined) {
+    values.telegram_privileged_user_ids = normalizeTelegramUserIds(input.telegram_privileged_user_ids);
+  }
+  if (input.telegram_bot_token !== undefined) {
+    values.telegram_token_enc = input.telegram_bot_token ? encryptSecret(input.telegram_bot_token) : null;
+    if (!input.telegram_bot_token) values.telegram_enabled = false;
+  }
+  if (input.webdav_url !== undefined) {
+    if (input.webdav_url) {
+      const allowHttp = input.webdav_allow_http ?? Boolean(await getSetting('webdav_allow_http', false));
+      await isPublicUrl(input.webdav_url, { allowHttp });
+      values.webdav_url = input.webdav_url.replace(/\/$/, '');
+    } else values.webdav_url = '';
+  }
+  if (input.webdav_username !== undefined) values.webdav_username = input.webdav_username;
+  if (input.webdav_password !== undefined) values.webdav_password_enc = input.webdav_password ? encryptSecret(input.webdav_password) : null;
+  if (input.backup_password !== undefined) values.backup_password_enc = input.backup_password ? encryptSecret(input.backup_password) : null;
+  if (input.ai_base_url !== undefined) values.ai_base_url = input.ai_base_url ? await validateAiBaseUrl(input.ai_base_url) : '';
+  if (input.ai_api_key !== undefined) values.ai_api_key_enc = input.ai_api_key ? encryptSecret(input.ai_api_key) : null;
+
+  if (values.telegram_enabled === true) {
+    const token = input.telegram_bot_token || await getSetting('telegram_token_enc', '');
+    if (!token) throw new ApiError(400, '请先填写 Telegram Bot Token', 'telegram_token_required');
+  }
+  if (values.backup_location === 'webdav' || values.backup_enabled === true) {
+    const target = values.backup_location ?? await getSetting('backup_location', 'local');
+    const url = values.webdav_url ?? await getSetting('webdav_url', '');
+    if (target === 'webdav' && !url) throw new ApiError(400, '使用 WebDAV 备份前请先配置 WebDAV 地址', 'webdav_required');
+  }
+  if (input.private_site_password && input.private_site_password.length < 8) {
+    throw new ApiError(400, '站点访问密码至少需要 8 个字符', 'private_site_password_too_short');
+  }
+  if (values.private_site_enabled === true) {
+    const configured = input.private_site_password !== undefined
+      ? Boolean(input.private_site_password)
+      : Boolean(await getSetting('private_site_password_hash', ''));
+    if (!configured) throw new ApiError(400, '启用私密站点前请先设置访问密码', 'private_site_password_required');
+  }
+  if (values.ai_enabled === true) {
+    const baseUrl = values.ai_base_url ?? await getSetting('ai_base_url', '');
+    const model = input.ai_model ?? await getSetting('ai_model', '');
+    const apiKeyConfigured = input.ai_api_key !== undefined
+      ? Boolean(input.ai_api_key)
+      : Boolean(await getSetting('ai_api_key_enc', ''));
+    if (!baseUrl || !model || !apiKeyConfigured) {
+      throw new ApiError(400, '启用 AI 前请完整配置 Base URL、模型和 API Key', 'ai_config_incomplete');
+    }
+  }
+
+  const privatePasswordChanged = input.private_site_password !== undefined;
+  const privatePasswordHash = privatePasswordChanged
+    ? (input.private_site_password ? await hashUserPassword(input.private_site_password) : '')
+    : null;
+  const revokeSiteSessions = privatePasswordChanged || values.private_site_enabled === false;
+  await transaction(async (client) => {
+    if (Object.keys(values).length) await setSettings(values, client);
+    if (privatePasswordChanged) {
+      if (privatePasswordHash) {
+        await client.query(
+          `INSERT INTO settings(key,value,updated_at) VALUES('private_site_password_hash',$1::jsonb,now())
+           ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()`,
+          [JSON.stringify(privatePasswordHash)]
+        );
+      } else {
+        await client.query("DELETE FROM settings WHERE key='private_site_password_hash'");
+      }
+    }
+    if (revokeSiteSessions) await client.query('DELETE FROM site_access_sessions');
+  });
+
+  await audit(req, 'admin.settings.update', {
+    targetType: 'settings',
+    metadata: {
+      keys: privatePasswordChanged ? [...Object.keys(values), 'private_site_password'] : Object.keys(values),
+      secretUpdated: Boolean(input.telegram_bot_token || input.webdav_password || input.backup_password || input.ai_api_key || input.private_site_password)
+    }
+  });
+  sendData(res, {
+    updated: privatePasswordChanged ? [...Object.keys(values), 'private_site_password'] : Object.keys(values),
+    siteSessionsRevoked: revokeSiteSessions
+  });
+}));
+
+function aiRouteError(error, fallbackCode) {
+  const upstreamStatus = Number(error?.status);
+  const status = upstreamStatus >= 400 && upstreamStatus <= 599 ? upstreamStatus : 502;
+  return new ApiError(status, error?.message || 'AI 服务请求失败', error?.code || fallbackCode);
+}
+
+router.post('/ai/models', asyncRoute(async (req, res) => {
+  const input = z.object({
+    baseUrl: z.string().max(500).optional(),
+    apiKey: z.string().max(500).optional()
+  }).parse(req.body || {});
+  try {
+    const result = await listAiModels(input);
+    await audit(req, 'admin.ai.models', { targetType: 'settings', metadata: { count: result.models.length } });
+    sendData(res, result);
+  } catch (error) {
+    throw aiRouteError(error, 'ai_models_failed');
+  }
+}));
+
+router.post('/ai/test', asyncRoute(async (req, res) => {
+  const input = z.object({
+    baseUrl: z.string().max(500).optional(),
+    model: z.string().max(160).optional(),
+    apiKey: z.string().max(500).optional()
+  }).parse(req.body || {});
+  try {
+    const result = await testAiConnection(input);
+    await audit(req, 'admin.ai.test', { targetType: 'settings', metadata: { model: result.model } });
+    sendData(res, { connected: true, ...result });
+  } catch (error) {
+    throw aiRouteError(error, 'ai_test_failed');
+  }
+}));
+
+router.post('/telegram/test', asyncRoute(async (req, res) => {
+  const input = z.object({ token: z.string().max(300).optional(), chatId: z.string().max(80).optional() }).parse(req.body || {});
+  const token = input.token || decryptSecret(await getSetting('telegram_token_enc', ''));
+  if (!token) throw new ApiError(400, '尚未配置 Bot Token', 'telegram_token_required');
+  const response = await fetch(`https://api.telegram.org/bot${token}/getMe`, { signal: AbortSignal.timeout(15000) });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok || !body.ok) throw new ApiError(502, body.description || 'Telegram 连接失败', 'telegram_test_failed');
+  if (body.result?.username) await setSetting('telegram_bot_username', body.result.username);
+  const commands = await fetch(`https://api.telegram.org/bot${token}/setMyCommands`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ commands: TELEGRAM_COMMANDS }), signal: AbortSignal.timeout(15000)
+  });
+  const commandsBody = await commands.json().catch(() => ({}));
+  if (!commands.ok || !commandsBody.ok) throw new ApiError(502, commandsBody.description || 'Telegram 命令菜单同步失败', 'telegram_commands_failed');
+  if (input.chatId) {
+    const send = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chat_id: input.chatId, text: 'Temp Mail 通知测试成功。', disable_web_page_preview: true }),
+      signal: AbortSignal.timeout(15000)
+    });
+    const sendBody = await send.json().catch(() => ({}));
+    if (!send.ok || !sendBody.ok) throw new ApiError(502, sendBody.description || '测试消息发送失败', 'telegram_send_failed');
+  }
+  sendData(res, { connected: true, bot: body.result });
+}));
+
+router.post('/webdav/test', asyncRoute(async (req, res) => {
+  const input = z.object({
+    url: z.string().max(500).optional(),
+    username: z.string().max(200).optional(),
+    password: z.string().max(500).optional()
+  }).parse(req.body || {});
+  const rawUrl = input.url || await getSetting('webdav_url', '');
+  if (!rawUrl) throw new ApiError(400, '尚未配置 WebDAV 地址', 'webdav_required');
+  const username = input.username ?? await getSetting('webdav_username', '');
+  const password = input.password ?? decryptSecret(await getSetting('webdav_password_enc', ''));
+  try {
+    const result = await testWebdavConnection({
+      url: rawUrl,
+      username,
+      password,
+      allowHttp: Boolean(await getSetting('webdav_allow_http', false))
+    });
+    sendData(res, result);
+  } catch (error) {
+    throw new ApiError(502, error.message || 'WebDAV 连接失败', 'webdav_test_failed');
+  }
+}));
+router.get('/backups', asyncRoute(async (req, res) => {
+  const [status, local, remote] = await Promise.all([backupStatus(), listLocalBackups(), listRemoteBackups()]);
+  sendData(res, { ...status, local, remote });
+}));
+
+router.post('/backups', asyncRoute(async (req, res) => {
+  const input = z.object({ destination: z.enum(['local', 'webdav']).optional(), password: z.string().max(500).optional() }).parse(req.body || {});
+  const destination = input.destination || await getSetting('backup_location', 'local');
+  const encryptEnabled = Boolean(await getSetting('backup_encryption_enabled', false));
+  const password = input.password || (encryptEnabled ? decryptSecret(await getSetting('backup_password_enc', '')) : '');
+  if (encryptEnabled && !password) throw new ApiError(400, '已启用备份加密，但未设置备份密码', 'backup_password_required');
+  const result = await createBackup({ createdBy: req.session.userId, destination, encryptionPassword: password });
+  await audit(req, 'admin.backup.create', { targetType: 'backup', targetId: result.id, metadata: { destination, encrypted: result.encrypted } });
+  sendData(res, result, 201);
+}));
+
+router.get('/backups/local/:filename', asyncRoute(async (req, res) => {
+  const full = readLocalBackup(req.params.filename);
+  await audit(req, 'admin.backup.download', { targetType: 'backup', metadata: { filename: req.params.filename } });
+  res.download(full, req.params.filename);
+}));
+
+router.delete('/backups/local/:filename', asyncRoute(async (req, res) => {
+  const fs = await import('node:fs/promises');
+  const full = readLocalBackup(req.params.filename);
+  await fs.rm(full, { force: true });
+  await fs.rm(`${full}.json`, { force: true });
+  await audit(req, 'admin.backup.delete', { targetType: 'backup', metadata: { filename: req.params.filename } });
+  sendData(res, { deleted: true });
+}));
+
+router.post('/backups/local/:filename/restore', asyncRoute(async (req, res) => {
+  const input = z.object({ password: z.string().max(500).optional() }).parse(req.body || {});
+  const result = await restoreLocalBackup(req.params.filename, input.password || '', req.session.userId);
+  await audit(req, 'admin.backup.restore.local', {
+    targetType: 'backup', metadata: { filename: req.params.filename, safetyBackup: result.safetyBackup }
+  });
+  sendData(res, {
+    restored: true,
+    safetyBackup: result.safetyBackup,
+    message: '恢复完成。当前会话可能已失效，请重新登录，并建议重启 tempmail-app。'
+  });
+}));
+
+router.post('/backups/webdav/:filename/restore', asyncRoute(async (req, res) => {
+  const input = z.object({ password: z.string().max(500).optional() }).parse(req.body || {});
+  const result = await restoreRemoteBackup(req.params.filename, input.password || '', req.session.userId);
+  await audit(req, 'admin.backup.restore.webdav', {
+    targetType: 'backup', metadata: { filename: req.params.filename, safetyBackup: result.safetyBackup }
+  });
+  sendData(res, {
+    restored: true,
+    safetyBackup: result.safetyBackup,
+    message: '恢复完成。当前会话可能已失效，请重新登录，并建议重启 tempmail-app。'
+  });
+}));
+router.post('/backups/restore', backupUpload.single('backup'), asyncRoute(async (req, res) => {
+  if (!req.file?.path) throw new ApiError(400, '请选择备份文件', 'backup_required');
+  try {
+    const password = String(req.body?.password || '');
+    const result = await restoreBackupPath(req.file.path, { password, createdBy: req.session.userId });
+    await audit(req, 'admin.backup.restore.upload', {
+      targetType: 'database', metadata: { size: req.file.size, safetyBackup: result.safetyBackup }
+    });
+    sendData(res, {
+      restored: true, safetyBackup: result.safetyBackup,
+      message: '恢复完成，请重新登录并建议重启 tempmail-app。'
+    });
+  } finally {
+    await removeUploadedFile(req.file);
+  }
+}));
+
+async function saveMigrationJob(req, report, status, error = null) {
+  if (req.params.jobId) {
+    await query('UPDATE migration_jobs SET status=$2,report=$3::jsonb,error=$4,completed_at=now() WHERE id=$1', [req.params.jobId, status, JSON.stringify(report), error]).catch(() => {});
+    return req.params.jobId;
+  }
+  const { rows } = await query(
+    'INSERT INTO migration_jobs(source,filename,status,report,created_by,completed_at) VALUES($1,$2,$3,$4::jsonb,$5,now()) RETURNING id',
+    ['cloudflare_temp_email', report.fileName || 'unknown', status, JSON.stringify({ ...report, error }), req.session.userId]
+  );
+  return rows[0].id;
+}
+
+router.post('/migration/analyze', upload.single('file'), asyncRoute(async (req, res) => {
+  if (!req.file?.path) throw new ApiError(400, '请选择 Cloudflare Temp Email 导出文件', 'file_required');
+  try {
+    const report = await migrateCloudflareBackup(req.file.path, { fileName: req.file.originalname, dryRun: true });
+    const id = await saveMigrationJob(req, report, 'analyzed');
+    await audit(req, 'admin.migration.analyze', { targetType: 'migration_job', targetId: id, metadata: { fileName: req.file.originalname } });
+    sendData(res, { id, report });
+  } finally {
+    await removeUploadedFile(req.file);
+  }
+}));
+
+router.post('/migration/import', upload.single('file'), asyncRoute(async (req, res) => {
+  if (!req.file?.path) throw new ApiError(400, '请选择 Cloudflare Temp Email 导出文件', 'file_required');
+  try {
+    const report = await migrateCloudflareBackup(req.file.path, { fileName: req.file.originalname, dryRun: false });
+    const id = await saveMigrationJob(req, report, 'completed');
+    await audit(req, 'admin.migration.import', { targetType: 'migration_job', targetId: id, metadata: { fileName: req.file.originalname } });
+    sendData(res, { id, report });
+  } finally {
+    await removeUploadedFile(req.file);
+  }
+}));
+
+router.get('/migration/jobs', asyncRoute(async (req, res) => {
+  const { rows } = await query('SELECT id,source,filename,status,report,created_at,completed_at FROM migration_jobs ORDER BY created_at DESC LIMIT 30');
+  sendData(res, rows);
+}));
+
+export default router;

@@ -1,0 +1,753 @@
+import { query, transaction } from './db.js';
+import { decryptSecret, escapeHtml, randomToken, hashAddressPassword } from './security.js';
+import { getSetting, setSetting } from './settings.js';
+import { getDefaultMailboxPermissions } from './mailbox-permissions.js';
+import { eventBus } from './events.js';
+import { parseAddressList } from './mail/mailer.js';
+import { assertMailboxCanSend } from './mailbox-permissions.js';
+import { summarizeEmail, telegramAiPlainText } from './ai.js';
+import { TELEGRAM_COMMANDS, generateTelegramMailboxPrefix, isTelegramPrivileged, parseTelegramNewMailboxArgs, resolveTelegramMailboxSelector } from './telegram-policy.js';
+import { extractStoredVerificationCode } from './mail/parser.js';
+
+function splitCommand(text) {
+  const match = String(text || '').match(/^\/([a-zA-Z0-9_]+)(?:@[^\s]+)?(?:\s+([\s\S]*))?$/);
+  return match ? { command: match[1].toLowerCase(), args: (match[2] || '').trim() } : null;
+}
+
+export function buildTelegramNewMailText(item = {}) {
+  const preview = String(item.preview || '').replace(/\s+/g, ' ').trim();
+  const previewText = preview.slice(0, 300);
+  const lines = [
+    `<b>新邮件</b> · <code>${escapeHtml(item.address || '未知邮箱')}</code>`
+  ];
+  if (item.code) lines.push(`🔐 验证码：<code>${escapeHtml(item.code)}</code>`);
+  lines.push(`<b>${escapeHtml(item.subject || '(无主题)')}</b>`);
+  lines.push(`来自 ${escapeHtml(item.fromAddress || '未知')}`);
+  if (previewText) lines.push('', `${escapeHtml(previewText)}${preview.length > 300 ? '…' : ''}`);
+  if (item.id) lines.push('', `邮件编号：<code>${escapeHtml(String(item.id).slice(0, 8))}</code> · 回复本消息并发送 /ai 可单独总结`);
+  return lines.join('\n');
+}
+export class TelegramService {
+  constructor() {
+    this.timer = null;
+    this.busy = false;
+    this.offset = 0;
+    this.token = '';
+    this.botName = '';
+    this.lastError = '';
+    this.newMailboxAttempts = new Map();
+    this.commandAttempts = new Map();
+    this.commandsSynced = false;
+  }
+
+  async tokenFromDb() {
+    if (!(await getSetting('telegram_enabled', false))) return '';
+    return decryptSecret(await getSetting('telegram_token_enc', ''));
+  }
+
+  async api(method, payload = {}) {
+    if (!this.token) throw new Error('Telegram 未配置');
+    const response = await fetch(`https://api.telegram.org/bot${this.token}/${method}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(35000)
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok || !body.ok) throw new Error(body.description || `Telegram HTTP ${response.status}`);
+    return body.result;
+  }
+
+  async send(chatId, text, options = {}) {
+    if (!chatId || !text) return;
+    try { await this.api('sendMessage', { chat_id: chatId, text: String(text).slice(0, 4000), parse_mode: 'HTML', disable_web_page_preview: true, ...options }); }
+    catch (error) { console.warn('[telegram] 发送失败', error.message); }
+  }
+
+  async linkedMailboxes(telegramUserId) {
+    const { rows } = await query(
+      `SELECT m.id,m.address,m.expires_at,m.owner_user_id,m.can_send,m.can_receive,l.notify_enabled,l.updated_at
+         FROM telegram_links l JOIN mailboxes m ON m.id=l.mailbox_id
+        WHERE l.telegram_user_id=$1 AND m.deleted_at IS NULL AND m.disabled=false
+          AND (m.expires_at IS NULL OR m.expires_at>now())
+        ORDER BY l.updated_at DESC, m.address ASC`,
+      [String(telegramUserId)]
+    );
+    return rows;
+  }
+
+  async resolveLinkedMailbox(telegramUserId, selector = '') {
+    const mailboxes = await this.linkedMailboxes(telegramUserId);
+    return { ...resolveTelegramMailboxSelector(mailboxes, selector), mailboxes };
+  }
+
+  async linkedMailbox(telegramUserId, selector = '') {
+    const result = await this.resolveLinkedMailbox(telegramUserId, selector);
+    return result.mailbox;
+  }
+
+  mailboxSelectionFailure(selection = {}) {
+    if (selection.reason === 'empty') return '尚未绑定邮箱。请登录网页生成绑定码后发送 /bind 绑定码，或使用 /new 创建邮箱。';
+    if (selection.reason === 'index_out_of_range') return `邮箱序号超出范围，当前共 ${selection.total} 个有效绑定。发送 /address 查看列表。`;
+    if (selection.reason === 'address_not_found') return '没有找到该邮箱绑定。发送 /address 查看已绑定邮箱。';
+    return '请先选择一个有效邮箱。';
+  }
+
+  async selectMailbox(chatId, telegramUserId, selector = '') {
+    const selection = await this.resolveLinkedMailbox(telegramUserId, selector);
+    if (!selection.mailbox) {
+      await this.send(chatId, this.mailboxSelectionFailure(selection));
+      return null;
+    }
+    return selection.mailbox;
+  }
+
+  async linkMailbox(telegramUserId, username, mailboxId, client = null) {
+    const run = client ? client.query.bind(client) : query;
+    await run(
+      `INSERT INTO telegram_links(telegram_user_id,telegram_username,mailbox_id)
+       VALUES($1,$2,$3)
+       ON CONFLICT(telegram_user_id,mailbox_id)
+       DO UPDATE SET telegram_username=EXCLUDED.telegram_username,notify_enabled=true,updated_at=now()`,
+      [String(telegramUserId), String(username || ''), mailboxId]
+    );
+  }
+
+  formatMailboxLine(mailbox, index, isCurrent = false) {
+    const permissions = [
+      mailbox.can_receive === false ? '不可收信' : '可收信',
+      mailbox.can_send === false ? '不可发信' : '可发信',
+      mailbox.notify_enabled === false ? '通知关闭' : '通知开启'
+    ].join(' · ');
+    const expiry = mailbox.expires_at
+      ? `至 ${new Date(mailbox.expires_at).toLocaleString('zh-CN')}`
+      : '永久';
+    return `${isCurrent ? '⭐ ' : ''}${index}. <code>${escapeHtml(mailbox.address)}</code>\n   ${escapeHtml(expiry)} · ${escapeHtml(permissions)}`;
+  }
+
+  async notifyNewMessage(item) {
+    const text = buildTelegramNewMailText(item);
+    const { rows } = await query('SELECT telegram_user_id FROM telegram_links WHERE mailbox_id=$1 AND notify_enabled=true', [item.mailboxId]);
+    const global = await getSetting('telegram_global_chat_id', '');
+    const targets = new Set(rows.map((row) => String(row.telegram_user_id)));
+    if (global) targets.add(String(global));
+    for (const target of targets) await this.send(target, text);
+  }
+
+  allowCommand(key, limit, windowMs, now = Date.now()) {
+    if (this.commandAttempts.size > 10_000) {
+      for (const [bucketKey, bucket] of this.commandAttempts) {
+        if (now >= bucket.reset) this.commandAttempts.delete(bucketKey);
+      }
+      while (this.commandAttempts.size >= 10_000) {
+        this.commandAttempts.delete(this.commandAttempts.keys().next().value);
+      }
+    }
+    let bucket = this.commandAttempts.get(key);
+    if (!bucket || now >= bucket.reset) {
+      bucket = { count: 0, reset: now + windowMs };
+      this.commandAttempts.set(key, bucket);
+    }
+    bucket.count += 1;
+    return bucket.count <= limit;
+  }
+
+  async handleUpdate(update) {
+    const message = update.message || update.edited_message;
+    if (!message?.text || !message.chat?.id) return;
+    const chatId = String(message.chat.id);
+    const userId = message.from?.id ? String(message.from.id) : chatId;
+    const username = message.from?.username || '';
+    const replyText = message.reply_to_message?.text || message.reply_to_message?.caption || '';
+    const parsed = splitCommand(message.text);
+    if (!parsed) return;
+    const { command, args } = parsed;
+    if (!this.allowCommand(`all:${userId}`, 40, 60_000)) {
+      return this.send(chatId, '命令过于频繁，请稍后再试。');
+    }
+    if (command === 'bind' && !this.allowCommand(`bind:${userId}`, 8, 10 * 60_000)) {
+      return this.send(chatId, '绑定尝试过于频繁，请稍后再试。');
+    }
+    if (command === 'send' && !this.allowCommand(`send:${userId}`, 10, 60_000)) {
+      return this.send(chatId, '发信命令过于频繁，请稍后再试。');
+    }
+    if (command === 'ai' && !this.allowCommand(`ai:${userId}`, 6, 60_000)) {
+      return this.send(chatId, 'AI 总结请求过于频繁，请稍后再试。');
+    }
+    if (command === 'start') {
+      if (args) return this.handleBind(chatId, userId, username, args);
+      return this.send(chatId, [
+        '<b>Temp Mail</b>',
+        '输入 <code>/</code> 可随时打开 Telegram 命令菜单。一个 Telegram 账户可以绑定多个邮箱。',
+        '',
+        '/new [前缀] [12h|7d|30m|permanent] — 按后台默认策略创建，或指定临时有效期/永久邮箱',
+        '/address — 查看全部绑定邮箱及当前邮箱',
+        '/bind 绑定码 — 追加绑定网页中的邮箱',
+        '/use 邮箱|序号 — 切换当前操作的邮箱',
+        '/unbind [邮箱|序号|all] — 解除当前、指定或全部绑定',
+        '/delete [邮箱|序号] — 删除 Bot 创建且未归属网页账户的邮箱',
+        '/mails [邮箱|序号] 或 /inbox — 查看指定邮箱最近邮件',
+        '/code [邮箱|序号] — 获取指定邮箱最新验证码',
+        '/ai [邮箱|序号] [邮件序号] — AI 总结；也可回复某条新邮件通知并发送 /ai',
+        '/send [邮箱|序号] | 收件人 | 主题 | 正文 — 发送邮件',
+        '/status [邮箱|序号] — 查看有效期和发信额度',
+        '/admin — 查看 Bot 管理员状态',
+        '/cleaninvalidaddress — 清理失效绑定',
+        '/trash — 查看 30 天回收站',
+        '/restore 地址或ID — 一键恢复删除项'
+      ].join('\n'));
+    }
+    if (command === 'bind') return this.handleBind(chatId, userId, username, args);
+    if (command === 'new') return this.handleNew(chatId, userId, username, args);
+    if (command === 'inbox' || command === 'mails') return this.handleInbox(chatId, userId, args);
+    if (command === 'address') return this.handleAddress(chatId, userId);
+    if (command === 'use') return this.handleUse(chatId, userId, args);
+    if (command === 'code') return this.handleCode(chatId, userId, args);
+    if (command === 'ai') return this.handleAi(chatId, userId, args, replyText);
+    if (command === 'send') return this.handleSend(chatId, userId, args);
+    if (command === 'admin') return this.handleAdmin(chatId);
+    if (command === 'delete') return this.handleDelete(chatId, userId, args).catch((error) => this.send(chatId, `删除失败：${escapeHtml(error.message)}`));
+    if (command === 'cleaninvalidaddress') return this.handleCleanInvalidAddress(chatId, userId).catch((error) => this.send(chatId, `清理失败：${escapeHtml(error.message)}`));
+    if (command === 'trash') return this.handleTrash(chatId, userId).catch((error) => this.send(chatId, `读取回收站失败：${escapeHtml(error.message)}`));
+    if (command === 'restore') return this.handleRestore(chatId, userId, username, args).catch((error) => this.send(chatId, `恢复失败：${escapeHtml(error.message)}`));
+    if (command === 'unbind') return this.handleUnbind(chatId, userId, args);
+    if (command === 'status') return this.handleStatus(chatId, userId, args);
+    return this.send(chatId, '未知命令。输入 <code>/</code> 查看可用命令。');
+  }
+
+  async handleBind(chatId, userId, username, code) {
+    if (!code) return this.send(chatId, '用法：/bind 绑定码');
+    const mailbox = await transaction(async (client) => {
+      const { rows } = await client.query(
+        `SELECT c.id,c.code,c.mailbox_id,m.address
+           FROM telegram_bind_codes c
+           JOIN mailboxes m ON m.id=c.mailbox_id
+           JOIN domains d ON d.id=m.domain_id
+          WHERE c.code=$1 AND c.used_at IS NULL AND c.expires_at>now()
+            AND m.deleted_at IS NULL AND m.disabled=false
+            AND (m.expires_at IS NULL OR m.expires_at>now()) AND d.status='active'
+          FOR UPDATE OF c`,
+        [code.trim().toUpperCase()]
+      );
+      if (!rows[0]) return null;
+      await this.linkMailbox(userId, username, rows[0].mailbox_id, client);
+      await client.query('UPDATE telegram_bind_codes SET used_at=now() WHERE id=$1', [rows[0].id]);
+      return rows[0];
+    });
+    if (!mailbox) return this.send(chatId, '绑定码无效、已过期，或对应邮箱当前不可用。');
+    return this.send(chatId, `绑定成功：<code>${escapeHtml(mailbox.address)}</code>\n该邮箱已设为当前邮箱，之后的新邮件会自动转发到这里。`);
+  }
+
+  async handleAddress(chatId, userId) {
+    const mailboxes = await this.linkedMailboxes(userId);
+    if (!mailboxes.length) {
+      return this.send(chatId, '尚未绑定邮箱。请在网页生成绑定码后发送 /bind 绑定码。');
+    }
+    const visible = mailboxes.slice(0, 20).map((mailbox, index) => this.formatMailboxLine(mailbox, index + 1, index === 0));
+    if (mailboxes.length > visible.length) visible.push(`……另有 ${mailboxes.length - visible.length} 个邮箱，请在网页设置中管理。`);
+    return this.send(chatId, [
+      '<b>已绑定邮箱</b>',
+      `共 ${mailboxes.length} 个，⭐ 为当前邮箱。`,
+      '',
+      ...visible,
+      '',
+      '使用 <code>/use 序号或邮箱地址</code> 切换当前邮箱。'
+    ].join('\n'));
+  }
+
+  async handleUse(chatId, userId, args) {
+    const selector = String(args || '').trim();
+    if (!selector) return this.send(chatId, '用法：/use 邮箱地址或序号。发送 /address 查看全部绑定。');
+    const selection = await this.resolveLinkedMailbox(userId, selector);
+    if (!selection.mailbox) return this.send(chatId, this.mailboxSelectionFailure(selection));
+    await query(
+      'UPDATE telegram_links SET notify_enabled=true,updated_at=now() WHERE telegram_user_id=$1 AND mailbox_id=$2',
+      [userId, selection.mailbox.id]
+    );
+    return this.send(chatId, `当前邮箱已切换为：<code>${escapeHtml(selection.mailbox.address)}</code>`);
+  }
+
+  async handleUnbind(chatId, userId, args) {
+    const selector = String(args || '').trim();
+    if (['all', '全部'].includes(selector.toLowerCase())) {
+      const result = await query('DELETE FROM telegram_links WHERE telegram_user_id=$1', [userId]);
+      return this.send(chatId, result.rowCount
+        ? `已解除全部 ${result.rowCount} 个邮箱绑定。`
+        : '当前没有可解除的邮箱绑定。');
+    }
+    const selection = await this.resolveLinkedMailbox(userId, selector);
+    if (!selection.mailbox) return this.send(chatId, this.mailboxSelectionFailure(selection));
+    await query(
+      'DELETE FROM telegram_links WHERE telegram_user_id=$1 AND mailbox_id=$2',
+      [userId, selection.mailbox.id]
+    );
+    const remaining = selection.total - 1;
+    return this.send(chatId, `已解除绑定：<code>${escapeHtml(selection.mailbox.address)}</code>\n${remaining ? `剩余 ${remaining} 个绑定，可用 /use 切换。` : '当前没有其他邮箱绑定。'}`);
+  }
+
+  async handleStatus(chatId, userId, args) {
+    const mailbox = await this.selectMailbox(chatId, userId, args);
+    if (!mailbox) return;
+    const [usage, dailyLimit] = await Promise.all([
+      query('SELECT sent_count FROM outbound_usage WHERE mailbox_id=$1 AND day=CURRENT_DATE', [mailbox.id]),
+      getSetting('outbound_daily_limit', 100)
+    ]);
+    const permissions = [
+      mailbox.can_receive === false ? '不可收信' : '可收信',
+      mailbox.can_send === false ? '不可发信' : '可发信',
+      mailbox.notify_enabled === false ? '通知关闭' : '通知开启'
+    ].join(' · ');
+    return this.send(chatId, [
+      `<b>邮箱状态</b> · <code>${escapeHtml(mailbox.address)}</code>`,
+      `有效期：${mailbox.expires_at ? escapeHtml(new Date(mailbox.expires_at).toLocaleString('zh-CN')) : '永久有效'}`,
+      `权限：${escapeHtml(permissions)}`,
+      `今日发信：${Number(usage.rows[0]?.sent_count || 0)} / ${Number(dailyLimit)}`
+    ].join('\n'));
+  }
+
+  async handleNew(chatId, userId, username, args) {
+    const [anonymousEnabled, globalChatId, privilegedUserIds, defaultMode, configuredTtl, globalTtl] = await Promise.all([
+      getSetting('anonymous_mailbox_enabled', true),
+      getSetting('telegram_global_chat_id', ''),
+      getSetting('telegram_privileged_user_ids', []),
+      getSetting('telegram_default_mailbox_mode', 'temporary'),
+      getSetting('telegram_default_ttl_hours', null),
+      getSetting('temp_mailbox_ttl_hours', 24)
+    ]);
+    const privileged = isTelegramPrivileged({ chatId, userId, globalChatId, privilegedUserIds });
+    if (!anonymousEnabled && !privileged) {
+      return this.send(chatId, '管理员已关闭匿名邮箱创建。请先在网页注册账户并创建邮箱，再使用 /bind 绑定；如需开放 Bot 创建权限，请联系站点管理员。');
+    }
+    const options = parseTelegramNewMailboxArgs(args, {
+      defaultMode,
+      defaultTtlHours: configuredTtl ?? globalTtl
+    });
+    if (options.error) return this.send(chatId, escapeHtml(options.error));
+
+    const now = Date.now();
+    if (this.newMailboxAttempts.size > 5000) {
+      for (const [key, stamps] of this.newMailboxAttempts) {
+        if (!stamps.some((stamp) => now - stamp < 60 * 60_000)) this.newMailboxAttempts.delete(key);
+      }
+      while (this.newMailboxAttempts.size > 5000) {
+        this.newMailboxAttempts.delete(this.newMailboxAttempts.keys().next().value);
+      }
+    }
+    const recent = (this.newMailboxAttempts.get(userId) || []).filter((stamp) => now - stamp < 60 * 60_000);
+    if (recent.length >= 5) return this.send(chatId, '新建邮箱过于频繁，请稍后再试。');
+    recent.push(now);
+    this.newMailboxAttempts.set(userId, recent);
+
+    const prefixInput = options.prefix;
+    const requestedLocal = prefixInput ? prefixInput.toLowerCase() : '';
+    if (prefixInput && !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(requestedLocal)) {
+      return this.send(chatId, '前缀需以字母或数字开头，只能包含小写字母、数字、点、下划线或连字符，最长 64 位。');
+    }
+
+    const domain = await getSetting('default_domain', process.env.DEFAULT_DOMAIN || '');
+    if (!domain) return this.send(chatId, '管理员尚未配置默认邮箱域名。');
+    const domainResult = await query('SELECT id FROM domains WHERE lower(name)=lower($1) AND status=$2 LIMIT 1', [domain, 'active']);
+    if (!domainResult.rows[0]) return this.send(chatId, '创建失败：默认邮箱域名当前不可用。');
+
+    const password = randomToken(9);
+    const passwordHash = await hashAddressPassword(password);
+    const permissions = await getDefaultMailboxPermissions();
+    const expiresAt = options.permanent ? null : new Date(Date.now() + options.ttlHours * 3600_000);
+    const attempts = requestedLocal ? 1 : 12;
+    let created = null;
+
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      const local = requestedLocal || generateTelegramMailboxPrefix();
+      const address = `${local}@${domain}`;
+      const exists = await query(
+        `SELECT 1 FROM mailboxes WHERE lower(address)=$1 AND deleted_at IS NULL
+         UNION ALL
+         SELECT 1 FROM aliases WHERE lower(address)=$1
+         LIMIT 1`,
+        [address]
+      );
+      if (exists.rows[0]) {
+        if (requestedLocal) return this.send(chatId, '该地址已存在，请换一个前缀。');
+        continue;
+      }
+      const inserted = await query(
+        `INSERT INTO mailboxes(address,local_part,domain_id,password_hash,label,expires_at,can_send,can_receive)
+         VALUES($1,$2,$3,$4,'Telegram',$5::timestamptz,$6,$7)
+         ON CONFLICT DO NOTHING
+         RETURNING id,address,expires_at,can_send,can_receive`,
+        [address, local, domainResult.rows[0].id, passwordHash, expiresAt, permissions.canSend, permissions.canReceive]
+      );
+      if (inserted.rows[0]) {
+        created = inserted.rows[0];
+        break;
+      }
+    }
+    if (!created) return this.send(chatId, '随机地址连续冲突，请稍后重试或指定一个前缀。');
+
+    await this.linkMailbox(userId, username, created.id);
+    return this.send(
+      chatId,
+      `${options.permanent ? '永久邮箱' : '临时邮箱'}已创建：\n<code>${escapeHtml(created.address)}</code>\n密码：<code>${escapeHtml(password)}</code>\n到期：${created.expires_at ? escapeHtml(new Date(created.expires_at).toLocaleString('zh-CN')) : '永久有效'}\n之后可直接使用 /new [前缀] [12h|7d|permanent] 指定有效期。`
+    );
+  }
+
+  async handleInbox(chatId, userId, args) {
+    const mailbox = await this.selectMailbox(chatId, userId, args);
+    if (!mailbox) return;
+    const { rows } = await query(
+      "SELECT subject,from_address,verification_code,received_at FROM messages WHERE mailbox_id=$1 AND folder='inbox' ORDER BY received_at DESC LIMIT 5",
+      [mailbox.id]
+    );
+    if (!rows.length) return this.send(chatId, `<code>${escapeHtml(mailbox.address)}</code> 的收件箱为空。`);
+    const text = rows.map((row, i) => `${i + 1}. <b>${escapeHtml(row.subject)}</b>\n${escapeHtml(row.from_address)} · ${escapeHtml(new Date(row.received_at).toLocaleString('zh-CN'))}${row.verification_code ? `\n验证码 <code>${escapeHtml(row.verification_code)}</code>` : ''}`).join('\n\n');
+    return this.send(chatId, `<b>${escapeHtml(mailbox.address)}</b>\n\n${text}`);
+  }
+
+  async handleCode(chatId, userId, args) {
+    const mailbox = await this.selectMailbox(chatId, userId, args);
+    if (!mailbox) return;
+    const { rows } = await query("SELECT id,subject,text_body,html_body,verification_code FROM messages WHERE mailbox_id=$1 AND folder='inbox' ORDER BY received_at DESC LIMIT 20", [mailbox.id]);
+    let latest = null;
+    for (const row of rows) {
+      const parsedCode = extractStoredVerificationCode(row.subject, row.text_body, row.html_body);
+      if ((row.verification_code || null) !== (parsedCode || null)) {
+        await query('UPDATE messages SET verification_code=$1 WHERE id=$2', [parsedCode, row.id]);
+      }
+      if (parsedCode) { latest = { ...row, verification_code: parsedCode }; break; }
+    }
+    return this.send(chatId, latest ? `验证码：<code>${escapeHtml(latest.verification_code)}</code>\n${escapeHtml(latest.subject)}` : '最近没有识别到验证码。');
+  }
+
+  replyMailReference(replyText = '') {
+    const match = String(replyText || '').match(/邮件编号[：:]\s*([a-f0-9]{8,36})/i);
+    return match ? match[1].toLowerCase() : '';
+  }
+
+  async findAiReplyMail(chatId, userId, reference) {
+    const { rows } = await query(
+      `SELECT msg.id,msg.mailbox_id,msg.from_address,msg.subject,msg.text_body,msg.html_body,msg.received_at,m.address
+         FROM messages msg JOIN mailboxes m ON m.id=msg.mailbox_id
+        WHERE msg.id::text LIKE $1 AND msg.folder='inbox'
+          AND m.deleted_at IS NULL AND m.disabled=false
+          AND (m.expires_at IS NULL OR m.expires_at>now())
+        ORDER BY msg.received_at DESC LIMIT 2`,
+      [`${reference}%`]
+    );
+    if (!rows.length) return { error: '没有找到这条通知对应的邮件，可能已被删除或邮箱已失效。' };
+    if (rows.length > 1) return { error: '邮件编号不完整，请直接回复新邮件通知后再发送 /ai。' };
+    const message = rows[0];
+    const [globalChatId, privilegedUserIds] = await Promise.all([
+      getSetting('telegram_global_chat_id', ''),
+      getSetting('telegram_privileged_user_ids', [])
+    ]);
+    const privileged = isTelegramPrivileged({ chatId, userId, globalChatId, privilegedUserIds });
+    if (!privileged) {
+      const link = await query(
+        'SELECT 1 FROM telegram_links WHERE telegram_user_id=$1 AND mailbox_id=$2 LIMIT 1',
+        [String(userId), message.mailbox_id]
+      );
+      if (!link.rows[0]) return { error: '这个邮箱没有绑定到当前 Telegram 账户，不能读取其邮件。' };
+    }
+    return { mailbox: { id: message.mailbox_id, address: message.address }, message };
+  }
+
+  async handleAi(chatId, userId, args, replyText = '') {
+    const tokens = String(args || '').trim().split(/\s+/).filter(Boolean);
+    const directReference = tokens[0]?.match(/^(?:mail|id):([a-f0-9]{8,36})$/i)?.[1]?.toLowerCase() || '';
+    const reference = directReference || this.replyMailReference(replyText);
+    let mailbox;
+    let message;
+    if (reference) {
+      const result = await this.findAiReplyMail(chatId, userId, reference);
+      if (result.error) return this.send(chatId, result.error);
+      mailbox = result.mailbox;
+      message = result.message;
+    } else {
+      let mailboxSelector = '';
+      let requestedMail = 1;
+      if (tokens.length >= 2) {
+        mailboxSelector = tokens[0];
+        requestedMail = Number.parseInt(tokens[1], 10);
+      } else if (tokens.length === 1) {
+        if (tokens[0].startsWith('#') || tokens[0].includes('@')) mailboxSelector = tokens[0];
+        else requestedMail = Number.parseInt(tokens[0], 10);
+      }
+      mailbox = await this.selectMailbox(chatId, userId, mailboxSelector);
+      if (!mailbox) return;
+      const mailIndex = Number.isFinite(requestedMail) ? Math.max(1, Math.min(20, requestedMail)) : 1;
+      const { rows } = await query(
+        `SELECT id,from_address,subject,text_body,html_body,received_at
+           FROM messages WHERE mailbox_id=$1 AND folder='inbox'
+          ORDER BY received_at DESC LIMIT 1 OFFSET $2`,
+        [mailbox.id, mailIndex - 1]
+      );
+      message = rows[0];
+      if (!message) return this.send(chatId, mailIndex > 1 ? `没有找到第 ${mailIndex} 封最近邮件。` : '收件箱为空，暂时没有可以总结的邮件。');
+    }
+
+    try {
+      const summary = telegramAiPlainText(await summarizeEmail(message)).slice(0, 3200);
+      return this.send(
+        chatId,
+        `<b>AI 邮件总结</b> · <code>${escapeHtml(mailbox.address)}</code>\n<b>${escapeHtml(message.subject || '(无主题)')}</b>\n来自 ${escapeHtml(message.from_address || '未知')}\n\n${escapeHtml(summary || 'AI 没有返回可显示的内容。')}`
+      );
+    } catch (error) {
+      return this.send(chatId, `AI 总结失败：${escapeHtml(error.message)}`);
+    }
+  }
+
+  async handleTrash(chatId, userId) {
+    const [mailboxResult, linkResult] = await Promise.all([
+      query(
+        `SELECT id,address,deleted_at,deleted_at + interval '30 days' AS restore_until
+           FROM mailboxes
+          WHERE deleted_by_type='telegram' AND deleted_by_id=$1
+            AND deleted_at IS NOT NULL AND deleted_at > now() - interval '30 days'
+          ORDER BY deleted_at DESC LIMIT 10`,
+        [userId]
+      ),
+      query(
+        `SELECT id,address,reason,deleted_at,restore_until
+           FROM telegram_link_trash
+          WHERE telegram_user_id=$1 AND restored_at IS NULL AND restore_until > now()
+          ORDER BY deleted_at DESC LIMIT 10`,
+        [userId]
+      )
+    ]);
+    if (!mailboxResult.rows.length && !linkResult.rows.length) {
+      return this.send(chatId, '回收站为空。Telegram 删除的邮箱和清理的失效绑定会保留 30 天。');
+    }
+    const sections = [];
+    if (mailboxResult.rows.length) {
+      sections.push(`<b>已删除邮箱</b>\n${mailboxResult.rows.map((row) => `• <code>${escapeHtml(row.address)}</code>\n  ID <code>${escapeHtml(row.id.slice(0, 8))}</code> · 可恢复至 ${escapeHtml(new Date(row.restore_until).toLocaleDateString('zh-CN'))}`).join('\n')}`);
+    }
+    if (linkResult.rows.length) {
+      sections.push(`<b>已清理的失效绑定</b>\n${linkResult.rows.map((row) => `• <code>${escapeHtml(row.address)}</code>\n  ID <code>${escapeHtml(row.id.slice(0, 8))}</code> · ${escapeHtml(row.reason || '绑定已失效')}`).join('\n')}`);
+    }
+    return this.send(chatId, `${sections.join('\n\n')}\n\n使用 <code>/restore 地址或ID</code> 恢复。`);
+  }
+
+  async handleRestore(chatId, userId, username, args) {
+    const key = String(args || '').trim().toLowerCase();
+    if (!key) return this.send(chatId, '用法：/restore 邮箱地址或回收站 ID');
+    // Only allow exact IDs or 8-character hexadecimal prefixes. Passing user input
+    // straight into LIKE would let "%" or "_" match unintended rows.
+    const idKey = /^[0-9a-f]{8}$/i.test(key) ? key : null;
+    const result = await transaction(async (client) => {
+      const mailboxMatch = await client.query(
+        `SELECT m.id,m.address,m.domain_id,d.status AS domain_status
+           FROM mailboxes m JOIN domains d ON d.id=m.domain_id
+          WHERE m.deleted_by_type='telegram' AND m.deleted_by_id=$1
+            AND m.deleted_at IS NOT NULL AND m.deleted_at > now() - interval '30 days'
+            AND (lower(m.address)=lower($2) OR ($3::text IS NOT NULL AND (m.id::text=$3 OR left(m.id::text,8)=$3)))
+          ORDER BY m.deleted_at DESC LIMIT 1`,
+        [userId, key, idKey]
+      );
+      if (mailboxMatch.rows[0]) {
+        const mailbox = mailboxMatch.rows[0];
+        if (mailbox.domain_status !== 'active') throw new Error('邮箱域名当前不可用，暂时不能恢复');
+        const conflict = await client.query(
+          'SELECT 1 FROM mailboxes WHERE lower(address)=lower($1) AND deleted_at IS NULL LIMIT 1',
+          [mailbox.address]
+        );
+        if (conflict.rows[0]) throw new Error('该地址已被重新创建，不能恢复旧邮箱');
+        const restored = await client.query(
+          `UPDATE mailboxes SET deleted_at=NULL,disabled=false,deleted_reason='',deleted_by_type='',deleted_by_id='',updated_at=now()
+            WHERE id=$1 RETURNING id,address`,
+          [mailbox.id]
+        );
+        await this.linkMailbox(userId, username, mailbox.id, client);
+        return restored.rows[0];
+      }
+      const linkMatch = await client.query(
+        `SELECT t.id,t.mailbox_id,t.address,m.deleted_at,m.disabled,m.expires_at,d.status AS domain_status
+           FROM telegram_link_trash t LEFT JOIN mailboxes m ON m.id=t.mailbox_id
+           LEFT JOIN domains d ON d.id=m.domain_id
+          WHERE t.telegram_user_id=$1 AND t.restored_at IS NULL AND t.restore_until > now()
+            AND (lower(t.address)=lower($2) OR ($3::text IS NOT NULL AND (t.id::text=$3 OR left(t.id::text,8)=$3)))
+          ORDER BY t.deleted_at DESC LIMIT 1`,
+        [userId, key, idKey]
+      );
+      const item = linkMatch.rows[0];
+      if (!item) throw new Error('没有找到可恢复的邮箱或失效绑定');
+      if (!item.mailbox_id || item.deleted_at || item.disabled || (item.expires_at && new Date(item.expires_at) <= new Date()) || item.domain_status !== 'active') {
+        throw new Error('该绑定对应的邮箱仍然失效，请先在网页或管理后台恢复邮箱');
+      }
+      await client.query('UPDATE telegram_link_trash SET restored_at=now() WHERE id=$1', [item.id]);
+      await this.linkMailbox(userId, username, item.mailbox_id, client);
+      return { id: item.id, address: item.address };
+    });
+    return this.send(chatId, `已恢复：<code>${escapeHtml(result.address)}</code>`);
+  }
+
+  async handleDelete(chatId, userId, args) {
+    const mailbox = await this.selectMailbox(chatId, userId, args);
+    if (!mailbox) return;
+    if (mailbox.owner_user_id) {
+      return this.send(chatId, '该邮箱归属网页账户，为防止误删，请登录网页或联系管理员删除。');
+    }
+    await transaction(async (client) => {
+      const { rows } = await client.query(
+        `UPDATE mailboxes
+            SET deleted_at=now(),disabled=true,deleted_reason='telegram_delete',
+                deleted_by_type='telegram',deleted_by_id=$2,updated_at=now()
+          WHERE id=$1 AND deleted_at IS NULL AND owner_user_id IS NULL
+          RETURNING id,address`,
+        [mailbox.id, userId]
+      );
+      if (!rows[0]) throw new Error('邮箱状态已变化，请稍后重试');
+      await client.query('UPDATE domains SET catch_all_mailbox_id=NULL,updated_at=now() WHERE catch_all_mailbox_id=$1', [mailbox.id]);
+      await client.query('DELETE FROM sessions WHERE mailbox_id=$1', [mailbox.id]);
+      await client.query('DELETE FROM telegram_links WHERE telegram_user_id=$1 AND mailbox_id=$2', [userId, mailbox.id]);
+    });
+    return this.send(chatId, `邮箱已移入回收站：<code>${escapeHtml(mailbox.address)}</code>\n30 天内可发送 /restore ${escapeHtml(mailbox.address)} 恢复。`);
+  }
+
+  async handleCleanInvalidAddress(chatId, userId) {
+    const cleaned = await transaction(async (client) => {
+      const { rows } = await client.query(
+        `SELECT l.id,l.telegram_username,l.mailbox_id,m.address,m.deleted_at,m.disabled,m.expires_at,d.status AS domain_status
+           FROM telegram_links l JOIN mailboxes m ON m.id=l.mailbox_id JOIN domains d ON d.id=m.domain_id
+          WHERE l.telegram_user_id=$1
+          ORDER BY l.updated_at DESC`,
+        [userId]
+      );
+      const invalid = rows.filter((row) => row.deleted_at || row.disabled || (row.expires_at && new Date(row.expires_at) <= new Date()) || row.domain_status !== 'active');
+      for (const row of invalid) {
+        const reason = row.deleted_at ? '邮箱已删除' : row.disabled ? '邮箱已停用' : (row.expires_at && new Date(row.expires_at) <= new Date()) ? '邮箱已过期' : '邮箱域名不可用';
+        await client.query(
+          `INSERT INTO telegram_link_trash(telegram_user_id,telegram_username,mailbox_id,address,reason)
+           VALUES($1,$2,$3,$4,$5)`,
+          [userId, row.telegram_username || '', row.mailbox_id, row.address, reason]
+        );
+        await client.query('DELETE FROM telegram_links WHERE id=$1', [row.id]);
+      }
+      return { count: invalid.length, total: rows.length, addresses: invalid.map((row) => row.address) };
+    });
+    if (!cleaned.count) return this.send(chatId, `没有发现失效绑定（当前共 ${cleaned.total} 个绑定）。`);
+    return this.send(
+      chatId,
+      `已清理 ${cleaned.count} 个失效绑定：\n${cleaned.addresses.slice(0, 10).map((address) => `• <code>${escapeHtml(address)}</code>`).join('\n')}\n\n记录已移入回收站，30 天内可用 /trash 查看并通过 /restore 恢复。`
+    );
+  }
+
+  async handleAdmin(chatId) {
+    const global = String(await getSetting('telegram_global_chat_id', ''));
+    if (!global || global !== String(chatId)) {
+      return this.send(chatId, '当前会话不是 Bot 管理员。请联系站点管理员在后台配置全局通知 Chat ID。');
+    }
+    return this.send(
+      chatId,
+      '<b>Bot 管理员</b>\n全局邮件转发已启用；同一 Chat 同时绑定邮箱时不会重复通知。\n即使关闭匿名邮箱创建，本 Chat 和后台白名单中的 Telegram 用户仍可使用 /new。'
+    );
+  }
+
+  async handleSend(chatId, userId, args) {
+    const raw = String(args || '').trim();
+    if (!raw) return this.send(chatId, '用法：/send 收件人|主题|正文，或 /send #2 | 收件人|主题|正文');
+    const segments = raw.split('|');
+    let mailboxSelector = '';
+    const candidate = String(segments[0] || '').trim();
+    if (segments.length >= 3 && /^#?\d+$/.test(candidate)) {
+      mailboxSelector = candidate;
+      segments.shift();
+    } else if (segments.length >= 4) {
+      const selected = await this.resolveLinkedMailbox(userId, candidate);
+      if (selected.mailbox) {
+        mailboxSelector = candidate;
+        segments.shift();
+      }
+    }
+    const mailbox = await this.selectMailbox(chatId, userId, mailboxSelector);
+    if (!mailbox) return;
+    if (!(await getSetting('outbound_enabled', true))) return this.send(chatId, '管理员已关闭发信功能。');
+    const [toPart, subjectPart, ...bodyParts] = segments;
+    const to = parseAddressList(toPart);
+    if (!to.length) return this.send(chatId, '用法：/send 收件人|主题|正文，或 /send #2 | 收件人|主题|正文');
+    const subject = (subjectPart || '').trim().slice(0, 500);
+    const body = bodyParts.join('|').trim().slice(0, 200000);
+    if (!subject && !body) return this.send(chatId, '邮件主题和正文不能同时为空。');
+    try {
+      await assertMailboxCanSend(mailbox.id);
+      const sent = await transaction(async (client) => {
+        const dailyLimit = Number(await getSetting('outbound_daily_limit', 100));
+        const usage = await client.query(
+          `INSERT INTO outbound_usage(mailbox_id,day,sent_count) VALUES($1,CURRENT_DATE,1)
+           ON CONFLICT(mailbox_id,day) DO UPDATE SET sent_count=outbound_usage.sent_count+1
+           WHERE outbound_usage.sent_count < $2 RETURNING sent_count`,
+          [mailbox.id, dailyLimit]
+        );
+        if (!usage.rows[0]) throw new Error('今日发信额度已用完');
+        const { rows } = await client.query('SELECT d.name AS domain FROM mailboxes m JOIN domains d ON d.id=m.domain_id WHERE m.id=$1', [mailbox.id]);
+        const messageId = `<${randomToken(18)}@${rows[0].domain}>`;
+        const created = await client.query(
+          `INSERT INTO sent_messages(mailbox_id,from_address,to_addresses,subject,text_body,status,message_id)
+           VALUES($1,$2,$3::jsonb,$4,$5,'queued',$6) RETURNING id`,
+          [mailbox.id, mailbox.address, JSON.stringify(to), subject, body, messageId]
+        );
+        await client.query("INSERT INTO outbound_queue(sent_message_id,status,next_attempt_at) VALUES($1,'queued',now())", [created.rows[0].id]);
+        return created.rows[0];
+      });
+      return this.send(chatId, `已进入发件队列：<code>${escapeHtml(to.join(', '))}</code>\n编号：<code>${escapeHtml(String(sent.id).slice(0, 8))}</code>`);
+    } catch (error) {
+      return this.send(chatId, `发信失败：${escapeHtml(error.message)}`);
+    }
+  }
+
+  async notifyOutbound(item, failed) {
+    if (!item?.mailboxId) return;
+    const targets = new Set();
+    const { rows } = await query('SELECT telegram_user_id FROM telegram_links WHERE mailbox_id=$1 AND notify_enabled=true', [item.mailboxId]);
+    for (const row of rows) targets.add(row.telegram_user_id);
+    const global = await getSetting('telegram_global_chat_id', '');
+    if (global) targets.add(global);
+    const recipients = Array.isArray(item.to) ? item.to.join(', ') : '';
+    const text = failed
+      ? `<b>发信失败</b>\n收件人：${escapeHtml(recipients)}\n主题：${escapeHtml(item.subject || '(无主题)')}\n原因：${escapeHtml(String(item.error || '').slice(0, 500))}`
+      : `<b>邮件已发出</b>\n收件人：${escapeHtml(recipients)}\n主题：${escapeHtml(item.subject || '(无主题)')}`;
+    for (const target of targets) await this.send(target, text);
+  }
+
+  async poll() {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      const token = await this.tokenFromDb().catch(() => '');
+      if (!token) { this.token = ''; this.commandsSynced = false; return; }
+      if (token !== this.token) {
+        this.token = token;
+        this.commandsSynced = false;
+        const me = await this.api('getMe');
+        this.botName = me.username || '';
+        await setSetting('telegram_bot_username', this.botName);
+        console.log(`[telegram] Bot 已连接 @${this.botName}`);
+      }
+      if (!this.commandsSynced) {
+        await this.api('setMyCommands', { commands: TELEGRAM_COMMANDS });
+        this.commandsSynced = true;
+        console.log('[telegram] 命令菜单已同步');
+      }
+      const updates = await this.api('getUpdates', { offset: this.offset, timeout: 20, allowed_updates: ['message', 'edited_message'] });
+      for (const update of updates) {
+        this.offset = update.update_id + 1;
+        await this.handleUpdate(update).catch((error) => console.warn('[telegram] 命令失败', error.message));
+      }
+      this.lastError = '';
+    } catch (error) {
+      if (error.message !== this.lastError) console.warn('[telegram]', error.message);
+      this.lastError = error.message;
+    } finally { this.busy = false; }
+  }
+
+  start() {
+    if (this.timer) return;
+    eventBus.on('message:new', (item) => this.notifyNewMessage(item));
+    eventBus.on('outbound:sent', (item) => this.notifyOutbound(item, false));
+    eventBus.on('outbound:failed', (item) => this.notifyOutbound(item, true));
+    this.timer = setInterval(() => this.poll(), 2500);
+    this.timer.unref?.();
+    this.poll();
+  }
+
+  stop() { if (this.timer) clearInterval(this.timer); this.timer = null; }
+}

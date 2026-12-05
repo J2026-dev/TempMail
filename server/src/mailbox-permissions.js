@@ -1,0 +1,59 @@
+import { query } from './db.js';
+import { ApiError } from './http.js';
+import { getSettings } from './settings.js';
+
+export function resolveMailboxCreatePermissions(values = {}) {
+  return {
+    canReceive: values.default_mailbox_can_receive !== false,
+    canSend: values.default_mailbox_can_send !== false
+  };
+}
+
+export async function getDefaultMailboxPermissions() {
+  return resolveMailboxCreatePermissions(await getSettings([
+    'default_mailbox_can_receive',
+    'default_mailbox_can_send'
+  ]));
+}
+
+export function mailboxPermissionAllows(memberPermission, requiredPermission = 'read') {
+  if (!['read', 'write', 'manage'].includes(requiredPermission)) return false;
+  if (!['read', 'write', 'manage'].includes(memberPermission)) return false;
+  if (requiredPermission === 'read') return true;
+  if (requiredPermission === 'write') return ['write', 'manage'].includes(memberPermission);
+  return memberPermission === 'manage';
+}
+
+export function agentScopeMailboxPermission(scope) {
+  if (scope === 'read') return 'read';
+  if (scope === 'send') return 'write';
+  if (scope === 'manage') return 'manage';
+  return null;
+}
+
+export function mailboxSendBlockReason(mailbox) {
+  if (!mailbox) return { code: 'mailbox_not_found', message: '邮箱不存在' };
+  if (mailbox.deleted_at) return { code: 'mailbox_not_found', message: '邮箱不存在' };
+  if (mailbox.disabled) return { code: 'mailbox_disabled', message: '邮箱已停用' };
+  if (mailbox.expires_at && new Date(mailbox.expires_at).getTime() <= Date.now()) {
+    return { code: 'mailbox_expired', message: '邮箱已过期' };
+  }
+  if (mailbox.domain_status && mailbox.domain_status !== 'active') {
+    return { code: 'domain_unavailable', message: '邮箱域名当前不可用' };
+  }
+  if (mailbox.can_send === false) return { code: 'mailbox_send_disabled', message: '该邮箱未开放发件权限' };
+  return null;
+}
+
+export async function assertMailboxCanSend(mailboxId) {
+  const { rows } = await query(
+    `SELECT m.id,m.address,m.deleted_at,m.disabled,m.expires_at,m.can_send,d.status AS domain_status
+       FROM mailboxes m JOIN domains d ON d.id=m.domain_id
+      WHERE m.id=$1 AND m.deleted_at IS NULL
+      LIMIT 1`,
+    [mailboxId]
+  );
+  const reason = mailboxSendBlockReason(rows[0]);
+  if (reason) throw new ApiError(403, reason.message, reason.code);
+  return rows[0];
+}

@@ -1,0 +1,1794 @@
+<script setup>
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+import {
+  Activity, ArrowLeftRight, AtSign, Bot, CheckCircle2, ChevronLeft, ChevronRight,
+  CircleAlert, Cloud, Copy, DatabaseBackup, Download, ExternalLink, Eye, Globe2, Inbox,
+  KeyRound, LoaderCircle, LockKeyhole, Mail, MailOpen, Play, Power, RefreshCw, RotateCcw, Save,
+  ScrollText, Send, ShieldCheck, SlidersHorizontal, Sparkles, Trash2, Upload, UserRound,
+  Users, X
+} from 'lucide-vue-next';
+import BaseModal from '../components/BaseModal.vue';
+import ConfirmDialog from '../components/ConfirmDialog.vue';
+import EmptyState from '../components/EmptyState.vue';
+import { api } from '../lib/api.js';
+import { appState } from '../lib/store.js';
+import { bytes, formatDate } from '../lib/format.js';
+import { toast, toastError } from '../lib/toast.js';
+
+const route = useRoute();
+const router = useRouter();
+const tabs = [
+  { id: 'overview', label: '总览', icon: Activity },
+  { id: 'users', label: '用户', icon: Users },
+  { id: 'domains', label: '域名与 DNS', icon: Globe2 },
+  { id: 'mailboxes', label: '邮箱', icon: Mail },
+  { id: 'messages', label: '邮件管控', icon: Inbox },
+  { id: 'queue', label: '发件队列', icon: Send },
+  { id: 'audit', label: '审计日志', icon: ScrollText },
+  { id: 'settings', label: '系统设置', icon: SlidersHorizontal },
+  { id: 'telegram', label: 'Telegram', icon: Bot },
+  { id: 'backup', label: '备份与恢复', icon: DatabaseBackup },
+  { id: 'migration', label: 'Cloudflare 迁移', icon: ArrowLeftRight }
+];
+const activeTab = computed(() => tabs.some((tab) => tab.id === route.params.tab) ? route.params.tab : 'overview');
+const adminTabsRef = ref(null);
+const pageTitle = computed(() => tabs.find((tab) => tab.id === activeTab.value)?.label || '管理后台');
+const loading = ref(false);
+const busy = ref('');
+const overview = ref(null);
+const users = ref([]); const usersTotal = ref(0); const userPage = ref(1); const userSearch = ref('');
+const domains = ref([]); const expandedDomain = ref('');
+const domainMailboxes = reactive({}); const catchAllDrafts = reactive({}); const domainMailboxLoading = ref('');
+const mailboxRows = ref([]); const mailboxTotal = ref(0); const mailboxPage = ref(1); const mailboxSearch = ref('');
+const deletedMailboxRows = ref([]); const deletedMailboxTotal = ref(0); const deletedMailboxPage = ref(1);
+const queueRows = ref([]); const queueTotal = ref(0); const queuePage = ref(1); const queueStatus = ref('');
+const auditRows = ref([]); const auditTotal = ref(0); const auditPage = ref(1); const auditSearch = ref('');
+const allMailRows = ref([]); const allMailTotal = ref(0); const allMailPage = ref(1);
+const allMailFilters = reactive({ recipient: '', sender: '', keyword: '', from: '', to: '', folder: 'all' });
+const selectedAllMailIds = ref([]);
+const selectedAllMessage = ref(null);
+const selectedAllMessageMailboxId = ref('');
+const selectedAllMessageMailboxAddress = ref('');
+const allMailBusy = ref('');
+const backups = ref({ jobs: [], local: [], remote: [], lastAt: null, enabled: false, schedule: '03:00', location: 'local' });
+const migrationJobs = ref([]);
+const migrationFile = ref(null);
+const migrationReport = ref(null);
+const recommendation = ref('');
+const selectedUser = ref(null);
+const privateSite = reactive({ enabled: false, password: '', configured: false });
+const aiSettings = reactive({
+  enabled: false, baseUrl: '', model: '', apiKey: '', apiKeyConfigured: false,
+  systemPrompt: ''
+});
+const aiPreset = ref('custom');
+const aiModels = ref([]);
+const aiModelsLoading = ref(false);
+const aiProviderPresets = [
+  { id: 'openai', label: 'OpenAI 官方', baseUrl: 'https://api.openai.com/v1' },
+  { id: 'pipio-cn', label: 'Pipio 中国', baseUrl: 'https://pipio.io/v1' },
+  { id: 'pipio-global', label: 'Pipio 海外', baseUrl: 'https://pipio.dev/v1' },
+  { id: 'custom', label: '自定义 OpenAI 兼容服务', baseUrl: '' }
+];
+const selectedMailbox = ref(null);
+const mailboxDetail = ref(null);
+const mailboxMessages = ref([]);
+const mailboxSent = ref([]);
+const mailboxFolder = ref('inbox');
+const selectedAdminMessage = ref(null);
+const selectedAdminMessageKind = ref('mail');
+const adminMailboxBusy = ref('');
+const auditPruneDays = ref(90);
+const mailboxDraft = reactive({
+  label: '', disabled: false, canSend: true, canReceive: true, permanent: false, expiresAt: '', password: ''
+});
+const restoreTarget = ref(null);
+const restorePassword = ref('');
+const confirmAction = ref(null);
+const userDraft = reactive({ role: 'user', status: 'active', displayName: '', password: '' });
+const domainForm = reactive({ name: '', status: 'pending' });
+const system = reactive({
+  app_name: '', registration_enabled: false, anonymous_mailbox_enabled: true,
+  temp_mailbox_ttl_hours: 24, max_mailbox_per_user: 10, max_message_size_mb: 15,
+  outbound_enabled: true, outbound_daily_limit: 100,
+  default_mailbox_can_send: true, default_mailbox_can_receive: true
+});
+const telegram = reactive({
+  enabled: false, chatId: '', privilegedUserIds: '', defaultMailboxMode: 'temporary', defaultTtlHours: 24,
+  token: '', botUsername: '', tokenConfigured: false
+});
+const backupForm = reactive({
+  enabled: false, encryptionEnabled: false, location: 'local', schedule: '03:00', retentionDays: 14,
+  webdavUrl: '', webdavUsername: '', webdavPassword: '', webdavAllowHttp: false,
+  backupPassword: '', webdavPasswordConfigured: false, backupPasswordConfigured: false
+});
+const userPages = computed(() => Math.max(1, Math.ceil(usersTotal.value / 30)));
+const mailboxPages = computed(() => Math.max(1, Math.ceil(mailboxTotal.value / 30)));
+const deletedMailboxPages = computed(() => Math.max(1, Math.ceil(deletedMailboxTotal.value / 20)));
+const queuePages = computed(() => Math.max(1, Math.ceil(queueTotal.value / 30)));
+const allMailPages = computed(() => Math.max(1, Math.ceil(allMailTotal.value / 30)));
+const selectedAllMailRows = computed(() => allMailRows.value.filter((item) => selectedAllMailIds.value.includes(item.id)));
+const selectedAllMailTrashCount = computed(() => selectedAllMailRows.value.filter((item) => item.folder === 'trash').length);
+const selectedAllMailActiveCount = computed(() => selectedAllMailRows.value.filter((item) => item.folder !== 'trash').length);
+const allMailPageSelected = computed(() => allMailRows.value.length > 0 && allMailRows.value.every((item) => selectedAllMailIds.value.includes(item.id)));
+const auditPages = computed(() => Math.max(1, Math.ceil(auditTotal.value / 50)));
+const statCards = computed(() => {
+  const stats = overview.value?.stats || {};
+  return [
+    { label: '活跃用户', value: stats.active_users ?? 0, note: `共 ${stats.users ?? 0} 个账户`, icon: UserRound },
+    { label: '有效邮箱', value: stats.mailboxes ?? 0, note: `${stats.messages ?? 0} 封入站邮件`, icon: Mail },
+    { label: '发件队列', value: stats.queued_outbound ?? 0, note: `累计 ${stats.sent_messages ?? 0} 封发件`, icon: Send },
+    { label: '域名', value: stats.active_domains ?? 0, note: `${stats.unread_messages ?? 0} 封未读`, icon: Globe2 },
+    { label: '附件占用', value: bytes(stats.attachment_bytes), note: '数据库内附件', icon: DatabaseBackup },
+    { label: '备份失败', value: stats.failed_backups ?? 0, note: '最近任务异常数', icon: CircleAlert, alert: Number(stats.failed_backups || 0) > 0 }
+  ];
+});
+
+function statusLabel(value) {
+  return ({ active: '启用', disabled: '停用', pending: '待配置', queued: '排队中', sending: '投递中', sent: '已发送', failed: '失败', retry: '等待重试', completed: '完成', running: '运行中', analyzed: '已分析', admin: '管理员', user: '用户', local: '本地', webdav: 'WebDAV' })[value] || value || '—';
+}
+function migrationSourceLabel(value) {
+  return ({ sqlite: 'SQLite 数据库', sql: 'SQL 导出', 'cloudflare-d1-sql': 'Cloudflare 网页导出（D1 SQL）', json: 'JSON 导出' })[value] || value || '—';
+}
+function statusClass(value) {
+  if (['active', 'sent', 'completed', 'admin'].includes(value)) return 'green';
+  if (['failed', 'disabled'].includes(value)) return 'red';
+  if (['queued', 'sending', 'retry', 'pending', 'running', 'analyzed'].includes(value)) return 'amber';
+  return '';
+}
+async function copy(value, label = '内容') {
+  try { await navigator.clipboard.writeText(String(value)); toast(`${label}已复制`); }
+  catch { toast('无法自动复制，请手动选择文本', 'error'); }
+}
+function hydrateSettings(data) {
+  const values = data?.settings || {};
+  Object.assign(system, {
+    app_name: values.app_name || appState.meta.appName,
+    registration_enabled: Boolean(values.registration_enabled),
+    anonymous_mailbox_enabled: Boolean(values.anonymous_mailbox_enabled),
+    temp_mailbox_ttl_hours: Number(values.temp_mailbox_ttl_hours || 24),
+    max_mailbox_per_user: Number(values.max_mailbox_per_user || 10),
+    max_message_size_mb: Number(values.max_message_size_mb || 15),
+    outbound_enabled: Boolean(values.outbound_enabled ?? true),
+    outbound_daily_limit: Number(values.outbound_daily_limit || 100),
+    default_mailbox_can_send: values.default_mailbox_can_send !== false,
+    default_mailbox_can_receive: values.default_mailbox_can_receive !== false
+  });
+  Object.assign(telegram, {
+    enabled: Boolean(values.telegram_enabled),
+    chatId: values.telegram_global_chat_id || '',
+    privilegedUserIds: Array.isArray(values.telegram_privileged_user_ids)
+      ? values.telegram_privileged_user_ids.join('\n')
+      : '',
+    defaultMailboxMode: values.telegram_default_mailbox_mode === 'permanent' ? 'permanent' : 'temporary',
+    defaultTtlHours: Number(values.telegram_default_ttl_hours || values.temp_mailbox_ttl_hours || 24),
+    token: '',
+    botUsername: data?.secrets?.telegramBotUsername || '',
+    tokenConfigured: Boolean(data?.secrets?.telegramTokenConfigured)
+  });
+  Object.assign(privateSite, {
+    enabled: Boolean(values.private_site_enabled),
+    password: '',
+    configured: Boolean(data?.secrets?.privateSitePasswordConfigured)
+  });
+  Object.assign(aiSettings, {
+    enabled: Boolean(values.ai_enabled),
+    baseUrl: values.ai_base_url || '',
+    model: values.ai_model || '',
+    apiKey: '',
+    apiKeyConfigured: Boolean(data?.secrets?.aiApiKeyConfigured),
+    systemPrompt: values.ai_system_prompt || ''
+  });
+  const normalizedBaseUrl = String(values.ai_base_url || '').replace(/\/+$/, '');
+  aiPreset.value = aiProviderPresets.find((preset) => preset.baseUrl === normalizedBaseUrl)?.id || 'custom';
+  aiModels.value = [];
+  Object.assign(backupForm, {
+    enabled: Boolean(values.backup_enabled),
+    encryptionEnabled: Boolean(values.backup_encryption_enabled),
+    location: values.backup_location || 'local',
+    schedule: values.backup_schedule || '03:00',
+    retentionDays: Number(values.backup_retention_days || 14),
+    webdavUrl: data?.secrets?.webdavUrl || '',
+    webdavUsername: data?.secrets?.webdavUsername || '',
+    webdavPassword: '', webdavAllowHttp: Boolean(values.webdav_allow_http),
+    backupPassword: '',
+    webdavPasswordConfigured: Boolean(data?.secrets?.webdavPasswordConfigured),
+    backupPasswordConfigured: Boolean(data?.secrets?.backupPasswordConfigured)
+  });
+}
+async function loadOverview() { overview.value = await api('/api/admin/overview'); }
+async function loadUsers() {
+  const data = await api(`/api/admin/users?search=${encodeURIComponent(userSearch.value)}&page=${userPage.value}&limit=30`);
+  users.value = data.items || []; usersTotal.value = data.total || 0;
+}
+async function loadDomains() {
+  domains.value = await api('/api/admin/domains');
+  for (const domain of domains.value) catchAllDrafts[domain.id] = domain.catchAllMailboxId || '';
+}
+async function toggleDomain(domain) {
+  if (expandedDomain.value === domain.id) {
+    expandedDomain.value = '';
+    return;
+  }
+  expandedDomain.value = domain.id;
+  // Always refresh the target list so newly created or expired mailboxes are current.
+
+  domainMailboxLoading.value = domain.id;
+  try {
+    domainMailboxes[domain.id] = await api(`/api/admin/domains/${domain.id}/mailboxes`);
+  } catch (error) { toastError(error); }
+  finally { domainMailboxLoading.value = ''; }
+}
+async function saveCatchAll(domain) {
+  busy.value = `catchall-${domain.id}`;
+  try {
+    await api(`/api/admin/domains/${domain.id}`, {
+      method: 'PATCH', body: { catchAllMailboxId: catchAllDrafts[domain.id] || null }
+    });
+    toast(catchAllDrafts[domain.id] ? 'Catch-all 收件目标已保存' : 'Catch-all 已关闭');
+    await loadDomains();
+  } catch (error) { toastError(error); }
+  finally { busy.value = ''; }
+}
+async function loadMailboxes() {
+  const query = `search=${encodeURIComponent(mailboxSearch.value)}`;
+  const [active, deleted] = await Promise.all([
+    api(`/api/admin/mailboxes?${query}&page=${mailboxPage.value}&limit=30`),
+    api(`/api/admin/mailboxes/deleted?${query}&page=${deletedMailboxPage.value}&limit=20`)
+  ]);
+  mailboxRows.value = active.items || []; mailboxTotal.value = active.total || 0;
+  deletedMailboxRows.value = deleted.items || []; deletedMailboxTotal.value = deleted.total || 0;
+}
+async function loadQueue() {
+  const suffix = queueStatus.value ? `&status=${encodeURIComponent(queueStatus.value)}` : '';
+  const data = await api(`/api/admin/queue?page=${queuePage.value}&limit=30${suffix}`);
+  queueRows.value = data.items || []; queueTotal.value = data.total || 0;
+}
+async function loadAudit() {
+  const data = await api(`/api/admin/audit?action=${encodeURIComponent(auditSearch.value)}&page=${auditPage.value}&limit=50`);
+  auditRows.value = data.items || []; auditTotal.value = data.total || 0;
+}
+async function loadAllMail() {
+  allMailBusy.value = 'search';
+  selectedAllMailIds.value = [];
+  try {
+    const params = new URLSearchParams({ page: String(allMailPage.value), limit: '30' });
+    for (const key of ['recipient', 'sender', 'keyword', 'from', 'to', 'folder']) {
+      const value = String(allMailFilters[key] || '').trim();
+      if (value) params.set(key, value);
+    }
+    const data = await api(`/api/admin/messages?${params.toString()}`);
+    allMailRows.value = data.items || [];
+    allMailTotal.value = data.total || 0;
+  } catch (error) {
+    toastError(error);
+  } finally {
+    allMailBusy.value = '';
+  }
+}
+async function searchAllMail() {
+  allMailPage.value = 1;
+  await loadAllMail();
+}
+async function resetAllMailFilters() {
+  Object.assign(allMailFilters, { recipient: '', sender: '', keyword: '', from: '', to: '', folder: 'all' });
+  allMailPage.value = 1;
+  await loadAllMail();
+}
+async function setAllMailFolder(folder) {
+  allMailFilters.folder = folder;
+  allMailPage.value = 1;
+  await loadAllMail();
+}
+async function openAllMessage(item) {
+  allMailBusy.value = 'open';
+  selectedAllMessageMailboxId.value = item.mailbox_id;
+  selectedAllMessageMailboxAddress.value = item.mailbox_address || '';
+  try {
+    selectedAllMessage.value = await api(`/api/admin/mailboxes/${item.mailbox_id}/messages/${item.id}`);
+  } catch (error) {
+    selectedAllMessageMailboxId.value = '';
+    selectedAllMessageMailboxAddress.value = '';
+    toastError(error);
+  } finally {
+    allMailBusy.value = '';
+  }
+}
+function toggleAllMailItem(id, checked) {
+  const selected = new Set(selectedAllMailIds.value);
+  if (checked) selected.add(id); else selected.delete(id);
+  selectedAllMailIds.value = [...selected];
+}
+function toggleAllMailPage(checked) {
+  const selected = new Set(selectedAllMailIds.value);
+  for (const id of allMailRows.value.map((item) => item.id)) {
+    if (checked) selected.add(id); else selected.delete(id);
+  }
+  selectedAllMailIds.value = [...selected];
+}
+async function runAllMailBulk(action) {
+  const candidates = action === 'trash'
+    ? selectedAllMailRows.value.filter((item) => item.folder !== 'trash')
+    : selectedAllMailRows.value.filter((item) => item.folder === 'trash');
+  if (!candidates.length) return toast('当前选择中没有可执行该操作的邮件', 'error');
+  const execute = async () => {
+    allMailBusy.value = `bulk-${action}`;
+    try {
+      const result = await api('/api/admin/messages/bulk', {
+        method: 'POST', body: { ids: candidates.map((item) => item.id), action }
+      });
+      toast(`${action === 'trash' ? '已移入回收站' : action === 'restore' ? '已恢复到收件箱' : '已永久删除'} ${result.affected} 封邮件`);
+      await loadAllMail();
+    } finally { allMailBusy.value = ''; }
+  };
+  if (action === 'trash') {
+    askConfirm('移入邮件回收站', `确定将选中的 ${candidates.length} 封正常邮件移入回收站？之后仍可恢复。`, execute, '移入回收站');
+  } else if (action === 'restore') {
+    askConfirm('恢复邮件', `确定将选中的 ${candidates.length} 封邮件恢复到收件箱？`, execute, '恢复邮件');
+  } else {
+    askConfirm('永久删除邮件', `将永久删除选中的 ${candidates.length} 封回收站邮件，附件也会一并删除，此操作不可撤销。`, execute, '永久删除');
+  }
+}
+function folderLabel(value) {
+  return ({ inbox: '收件箱', spam: '垃圾邮件', trash: '回收站' })[value] || value || '—';
+}
+async function loadSettings() { hydrateSettings(await api('/api/admin/settings')); }
+async function loadBackups() { backups.value = await api('/api/admin/backups'); }
+async function loadMigration() { migrationJobs.value = await api('/api/admin/migration/jobs'); }
+async function loadCurrent() {
+  loading.value = true;
+  try {
+    if (activeTab.value === 'overview') await loadOverview();
+    else if (activeTab.value === 'users') await loadUsers();
+    else if (activeTab.value === 'domains') await loadDomains();
+    else if (activeTab.value === 'mailboxes') await loadMailboxes();
+    else if (activeTab.value === 'messages') await loadAllMail();
+    else if (activeTab.value === 'queue') await loadQueue();
+    else if (activeTab.value === 'audit') await loadAudit();
+    else if (activeTab.value === 'settings' || activeTab.value === 'telegram') await loadSettings();
+    else if (activeTab.value === 'backup') await Promise.all([loadSettings(), loadBackups()]);
+    else if (activeTab.value === 'migration') await loadMigration();
+  } catch (error) { toastError(error); }
+  finally { loading.value = false; }
+}
+function go(tab) { router.push(`/admin/${tab}`); }
+async function revealActiveTab() {
+  await nextTick();
+  adminTabsRef.value?.querySelector('button.active')?.scrollIntoView({ block: 'nearest', inline: 'center', behavior: 'smooth' });
+}
+function openUser(user) {
+  selectedUser.value = user;
+  Object.assign(userDraft, { role: user.role, status: user.status, displayName: user.display_name || '', password: '' });
+}
+async function saveUser() {
+  if (!selectedUser.value) return;
+  busy.value = 'user';
+  try {
+    const body = { role: userDraft.role, status: userDraft.status, displayName: userDraft.displayName };
+    if (userDraft.password) body.password = userDraft.password;
+    await api(`/api/admin/users/${selectedUser.value.id}`, { method: 'PATCH', body });
+    selectedUser.value = null;
+    toast('用户设置已更新');
+    await loadUsers();
+  } catch (error) { toastError(error); }
+  finally { busy.value = ''; }
+}
+async function createDomain() {
+  if (!domainForm.name.trim()) return;
+  busy.value = 'domain';
+  try {
+    await api('/api/admin/domains', { method: 'POST', body: { name: domainForm.name, status: domainForm.status } });
+    domainForm.name = '';
+    toast('邮箱域名已创建，下一步配置 DNS');
+    await loadDomains();
+  } catch (error) { toastError(error); }
+  finally { busy.value = ''; }
+}
+async function updateDomain(domain, body) {
+  try {
+    await api(`/api/admin/domains/${domain.id}`, { method: 'PATCH', body });
+    toast('域名状态已更新'); await loadDomains();
+  } catch (error) { toastError(error); }
+}
+function dnsLines(domain) {
+  const records = domain.records || {};
+  return ['mx', 'spf', 'dkim', 'dmarc', 'mailHost'].filter((key) => records[key]).map((key) => {
+    const item = records[key];
+    return `${item.name}\t${item.type}\t${item.value}`;
+  }).join('\n');
+}
+async function saveSystem() {
+  busy.value = 'system';
+  try {
+    await api('/api/admin/settings', { method: 'PATCH', body: {
+      app_name: system.app_name, registration_enabled: system.registration_enabled,
+      anonymous_mailbox_enabled: system.anonymous_mailbox_enabled,
+      temp_mailbox_ttl_hours: Number(system.temp_mailbox_ttl_hours),
+      max_mailbox_per_user: Number(system.max_mailbox_per_user),
+      max_message_size_mb: Number(system.max_message_size_mb),
+      outbound_enabled: system.outbound_enabled,
+      outbound_daily_limit: Number(system.outbound_daily_limit),
+      default_mailbox_can_send: system.default_mailbox_can_send,
+      default_mailbox_can_receive: system.default_mailbox_can_receive
+    } });
+    toast('系统设置已保存');
+    await loadSettings();
+  } catch (error) { toastError(error); }
+  finally { busy.value = ''; }
+}
+async function saveTelegram() {
+  busy.value = 'telegram';
+  try {
+    const body = {
+      telegram_enabled: telegram.enabled,
+      telegram_global_chat_id: telegram.chatId.trim(),
+      telegram_privileged_user_ids: telegram.privilegedUserIds,
+      telegram_default_mailbox_mode: telegram.defaultMailboxMode
+    };
+    const defaultTtlHours = Number(telegram.defaultTtlHours);
+    if (telegram.defaultMailboxMode === 'temporary' && Number.isFinite(defaultTtlHours) && defaultTtlHours >= 1 && defaultTtlHours <= 720) {
+      body.telegram_default_ttl_hours = Math.floor(defaultTtlHours);
+    }
+    if (telegram.token.trim()) body.telegram_bot_token = telegram.token.trim();
+    await api('/api/admin/settings', { method: 'PATCH', body });
+    telegram.token = '';
+    toast('Telegram 设置已保存');
+    await loadSettings();
+  } catch (error) { toastError(error); }
+  finally { busy.value = ''; }
+}
+async function testTelegram() {
+  busy.value = 'telegram-test';
+  try {
+    const body = { chatId: telegram.chatId.trim() || undefined };
+    if (telegram.token.trim()) body.token = telegram.token.trim();
+    const result = await api('/api/admin/telegram/test', { method: 'POST', body });
+    toast(`Telegram 连接成功${result.bot?.username ? `：@${result.bot.username}` : ''}`);
+  } catch (error) { toastError(error); }
+  finally { busy.value = ''; }
+}
+async function savePrivateSite() {
+  busy.value = 'private-site';
+  try {
+    const body = { private_site_enabled: privateSite.enabled };
+    const passwordChanged = Boolean(privateSite.password.trim());
+    if (passwordChanged) body.private_site_password = privateSite.password.trim();
+    await api('/api/admin/settings', { method: 'PATCH', body });
+    privateSite.password = '';
+    if (passwordChanged) privateSite.configured = true;
+    if (privateSite.enabled) {
+      toast('私密站点已启用，请通过访问密码解锁当前会话');
+      await router.replace({ path: '/unlock', query: { next: route.fullPath } });
+      return;
+    }
+    toast('私密站点已关闭');
+    await loadSettings();
+  } catch (error) { toastError(error); }
+  finally { busy.value = ''; }
+}
+async function saveAiSettings() {
+  busy.value = 'ai-settings';
+  try {
+    const body = {
+      ai_enabled: aiSettings.enabled,
+      ai_base_url: aiSettings.baseUrl.trim(),
+      ai_model: aiSettings.model.trim(),
+      ai_system_prompt: aiSettings.systemPrompt.trim()
+    };
+    if (aiSettings.apiKey.trim()) body.ai_api_key = aiSettings.apiKey.trim();
+    await api('/api/admin/settings', { method: 'PATCH', body });
+    aiSettings.apiKey = '';
+    toast('AI 邮件助手设置已保存');
+    await loadSettings();
+  } catch (error) { toastError(error); }
+  finally { busy.value = ''; }
+}
+function applyAiPreset() {
+  const preset = aiProviderPresets.find((item) => item.id === aiPreset.value);
+  if (preset?.baseUrl) aiSettings.baseUrl = preset.baseUrl;
+  aiModels.value = [];
+}
+
+async function loadAiModels() {
+  aiModelsLoading.value = true;
+  try {
+    const result = await api('/api/admin/ai/models', {
+      method: 'POST',
+      body: {
+        baseUrl: aiSettings.baseUrl.trim() || undefined,
+        apiKey: aiSettings.apiKey.trim() || undefined
+      }
+    });
+    aiModels.value = Array.isArray(result.models) ? result.models : [];
+    if (!aiModels.value.length) {
+      toast('服务没有返回可用模型，请确认该地址兼容 OpenAI /models 接口', 'error', 7000);
+      return;
+    }
+    if (!aiSettings.model || !aiModels.value.includes(aiSettings.model)) {
+      aiSettings.model = aiModels.value[0];
+    }
+    toast(`已读取 ${aiModels.value.length} 个模型`, 'success', 5000);
+  } catch (error) { toastError(error); }
+  finally { aiModelsLoading.value = false; }
+}
+
+async function testAi() {
+  busy.value = 'ai-test';
+  try {
+    const body = {
+      baseUrl: aiSettings.baseUrl.trim() || undefined,
+      model: aiSettings.model.trim() || undefined,
+      apiKey: aiSettings.apiKey.trim() || undefined
+    };
+    const result = await api('/api/admin/ai/test', { method: 'POST', body });
+    toast(`AI 连接成功：${result.reply || '已收到响应'}`, 'success', 6000);
+  } catch (error) { toastError(error); }
+  finally { busy.value = ''; }
+}
+function toDateTimeLocal(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (number) => String(number).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+function recipientsLabel(value) {
+  if (!Array.isArray(value)) return String(value || '—');
+  return value
+    .map((item) => typeof item === 'string' ? item : item?.address || '')
+    .filter(Boolean)
+    .join(', ') || '—';
+}
+async function openMailboxManage(mailbox) {
+  selectedMailbox.value = mailbox;
+  adminMailboxBusy.value = 'open';
+  try {
+    const detail = await api(`/api/admin/mailboxes/${mailbox.id}`);
+    mailboxDetail.value = detail;
+    Object.assign(mailboxDraft, {
+      label: detail.label || '',
+      disabled: Boolean(detail.disabled),
+      canSend: detail.can_send !== false,
+      canReceive: detail.can_receive !== false,
+      permanent: Boolean(detail.permanent),
+      expiresAt: toDateTimeLocal(detail.expires_at),
+      password: ''
+    });
+    mailboxFolder.value = 'inbox';
+    mailboxMessages.value = [];
+    mailboxSent.value = [];
+    selectedAdminMessage.value = null;
+    await Promise.all([loadAdminMailboxMessages('inbox'), loadAdminMailboxSent()]);
+  } catch (error) {
+    selectedMailbox.value = null;
+    toastError(error);
+  } finally { adminMailboxBusy.value = ''; }
+}
+async function loadAdminMailboxMessages(folder = mailboxFolder.value) {
+  if (!selectedMailbox.value) return;
+  adminMailboxBusy.value = 'messages';
+  mailboxFolder.value = folder;
+  try {
+    const data = await api(`/api/admin/mailboxes/${selectedMailbox.value.id}/messages?folder=${folder}&limit=50`);
+    mailboxMessages.value = data.items || [];
+    selectedAdminMessage.value = null;
+  } catch (error) { toastError(error); }
+  finally { adminMailboxBusy.value = ''; }
+}
+async function loadAdminMailboxSent() {
+  if (!selectedMailbox.value) return;
+  try { mailboxSent.value = await api(`/api/admin/mailboxes/${selectedMailbox.value.id}/sent`); }
+  catch (error) { toastError(error); }
+}
+async function openAdminMessage(item, kind = 'mail') {
+  if (!selectedMailbox.value) return;
+  adminMailboxBusy.value = 'message';
+  try {
+    const path = kind === 'sent'
+      ? `/api/admin/mailboxes/${selectedMailbox.value.id}/sent/${item.id}`
+      : `/api/admin/mailboxes/${selectedMailbox.value.id}/messages/${item.id}`;
+    selectedAdminMessage.value = await api(path);
+    selectedAdminMessageKind.value = kind;
+  } catch (error) { toastError(error); }
+  finally { adminMailboxBusy.value = ''; }
+}
+async function saveMailboxSettings() {
+  if (!selectedMailbox.value) return;
+  if (!mailboxDraft.permanent && !mailboxDraft.expiresAt) {
+    return toast('请设置到期时间，或勾选“永久邮箱”', 'error');
+  }
+  adminMailboxBusy.value = 'save';
+  try {
+    const body = {
+      label: mailboxDraft.label.trim(),
+      disabled: mailboxDraft.disabled,
+      canSend: mailboxDraft.canSend,
+      canReceive: mailboxDraft.canReceive
+    };
+    if (mailboxDraft.permanent) body.permanent = true;
+    else body.expiresAt = new Date(mailboxDraft.expiresAt).toISOString();
+    if (mailboxDraft.password.trim()) body.password = mailboxDraft.password.trim();
+    await api(`/api/admin/mailboxes/${selectedMailbox.value.id}`, { method: 'PATCH', body });
+    mailboxDraft.password = '';
+    toast('邮箱设置已保存');
+    await Promise.all([loadMailboxes(), openMailboxManage(selectedMailbox.value)]);
+  } catch (error) { toastError(error); }
+  finally { adminMailboxBusy.value = ''; }
+}
+async function downloadAdminAttachment(attachment, mailboxId = selectedMailbox.value?.id, messageId = selectedAdminMessage.value?.id, kind = selectedAdminMessageKind.value === 'sent' ? 'sent' : 'messages') {
+  if (!mailboxId || !messageId) return;
+  const path = `/api/admin/mailboxes/${mailboxId}/${kind}/${messageId}/attachments/${attachment.id}`;
+  try {
+    const response = await fetch(path, { credentials: 'include' });
+    if (!response.ok) throw new Error('附件下载失败');
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = attachment.filename || 'attachment.bin';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (error) { toastError(error); }
+}
+function clearAuditLogs() {
+  askConfirm('清理全部审计日志', '这会永久删除现有审计记录。系统随后会记录本次清理操作。', async () => {
+    const result = await api('/api/admin/audit', { method: 'DELETE' });
+    auditPage.value = 1;
+    toast(`已清理 ${result.deleted || 0} 条审计日志`);
+    await loadAudit();
+  }, '确认清理');
+}
+function pruneAuditLogs() {
+  if (!auditPruneDays.value) return;
+  askConfirm('清理旧审计日志', `删除 ${auditPruneDays.value} 天前的审计记录？该操作不可撤销。`, async () => {
+    const result = await api(`/api/admin/audit/older?days=${encodeURIComponent(auditPruneDays.value)}`, { method: 'DELETE' });
+    auditPage.value = 1;
+    toast(`已清理 ${result.deleted || 0} 条旧日志`);
+    await loadAudit();
+  }, '确认清理');
+}
+async function saveBackupSettings() {
+  busy.value = 'backup-settings';
+  try {
+    const body = {
+      backup_enabled: backupForm.enabled, backup_encryption_enabled: backupForm.encryptionEnabled,
+      backup_location: backupForm.location, backup_schedule: backupForm.schedule,
+      backup_retention_days: Number(backupForm.retentionDays),
+      webdav_allow_http: backupForm.webdavAllowHttp,
+      webdav_url: backupForm.webdavUrl.trim(), webdav_username: backupForm.webdavUsername
+    };
+    if (backupForm.webdavPassword) body.webdav_password = backupForm.webdavPassword;
+    if (backupForm.backupPassword) body.backup_password = backupForm.backupPassword;
+    await api('/api/admin/settings', { method: 'PATCH', body });
+    toast('备份设置已保存');
+    await loadSettings();
+  } catch (error) { toastError(error); }
+  finally { busy.value = ''; }
+}
+async function testWebdav() {
+  busy.value = 'webdav-test';
+  try {
+    const body = { url: backupForm.webdavUrl.trim(), username: backupForm.webdavUsername };
+    if (backupForm.webdavPassword) body.password = backupForm.webdavPassword;
+    const result = await api('/api/admin/webdav/test', { method: 'POST', body });
+    toast(`WebDAV 连接成功（HTTP ${result.status}）`);
+  } catch (error) { toastError(error); }
+  finally { busy.value = ''; }
+}
+async function runBackup(destination) {
+  busy.value = `backup-${destination}`;
+  try {
+    const result = await api('/api/admin/backups', { method: 'POST', body: { destination } });
+    toast(`备份完成：${result.filename}`);
+    await loadBackups();
+  } catch (error) { toastError(error); }
+  finally { busy.value = ''; }
+}
+function askConfirm(title, message, run, confirmText = '确认删除') {
+  confirmAction.value = { title, message, run, confirmText };
+}
+async function executeConfirm() {
+  if (!confirmAction.value) return;
+  busy.value = 'confirm';
+  try { await confirmAction.value.run(); confirmAction.value = null; }
+  catch (error) { toastError(error); }
+  finally { busy.value = ''; }
+}
+function confirmDeleteDomain(domain) {
+  askConfirm('删除邮箱域名', `确定删除 ${domain.name}？只有没有邮箱的域名可以删除。`, async () => {
+    await api(`/api/admin/domains/${domain.id}`, { method: 'DELETE' }); toast('域名已删除'); await loadDomains();
+  });
+}
+function confirmDeleteMailbox(mailbox) {
+  askConfirm('删除邮箱', `确定删除 ${mailbox.address}？邮箱会被软删除并立即停止访问。`, async () => {
+    await api(`/api/admin/mailboxes/${mailbox.id}`, { method: 'DELETE' }); toast('邮箱已移入 30 天回收站'); await loadMailboxes();
+  });
+}
+function confirmRestoreMailbox(mailbox) {
+  askConfirm('恢复邮箱', `确定恢复 ${mailbox.address}？恢复后会重新启用；若邮箱已过期，请同时在“管理”中延长有效期。`, async () => {
+    await api(`/api/admin/mailboxes/${mailbox.id}/restore`, { method: 'POST', body: {} });
+    toast('邮箱已恢复'); await loadMailboxes();
+  }, '恢复邮箱');
+}
+function confirmDeleteBackup(filename) {
+  askConfirm('删除本地备份', `确定永久删除 ${filename} 及其清单文件？`, async () => {
+    await api(`/api/admin/backups/local/${encodeURIComponent(filename)}`, { method: 'DELETE' }); toast('备份已删除'); await loadBackups();
+  });
+}
+async function retryQueue(item) {
+  try { await api(`/api/admin/queue/${item.id}/retry`, { method: 'POST', body: {} }); toast('任务已重新排队'); await loadQueue(); }
+  catch (error) { toastError(error); }
+}
+async function cancelQueue(item) {
+  try { await api(`/api/admin/queue/${item.id}/cancel`, { method: 'POST', body: {} }); toast('任务已取消'); await loadQueue(); }
+  catch (error) { toastError(error); }
+}
+function openRestore(kind, item = null, file = null) {
+  restorePassword.value = '';
+  restoreTarget.value = { kind, filename: item?.filename || '', file };
+}
+async function executeRestore() {
+  if (!restoreTarget.value) return;
+  busy.value = 'restore';
+  try {
+    let result;
+    if (restoreTarget.value.kind === 'upload') {
+      const data = new FormData(); data.append('backup', restoreTarget.value.file); data.append('password', restorePassword.value);
+      result = await api('/api/admin/backups/restore', { method: 'POST', body: data });
+    } else {
+      const path = restoreTarget.value.kind === 'remote'
+        ? `/api/admin/backups/webdav/${encodeURIComponent(restoreTarget.value.filename)}/restore`
+        : `/api/admin/backups/local/${encodeURIComponent(restoreTarget.value.filename)}/restore`;
+      result = await api(path, { method: 'POST', body: { password: restorePassword.value } });
+    }
+    restoreTarget.value = null;
+    const safety = result.safetyBackup ? `安全快照：${result.safetyBackup}。` : '';
+    toast(`${result.message || '恢复完成，请重新登录并重启 tempmail-app'} ${safety}`, 'success', 9000);
+  } catch (error) { toastError(error); }
+  finally { busy.value = ''; }
+}
+function pickBackupFile(event) {
+  const file = event.target.files?.[0];
+  if (file) openRestore('upload', null, file);
+  event.target.value = '';
+}
+function pickMigrationFile(event) { migrationFile.value = event.target.files?.[0] || null; migrationReport.value = null; }
+async function analyzeMigration(importNow = false) {
+  if (!migrationFile.value) return toast('请先选择 Cloudflare Temp Email 导出文件', 'error');
+  busy.value = importNow ? 'migration-import' : 'migration-analyze';
+  try {
+    const data = new FormData(); data.append('file', migrationFile.value);
+    const result = await api(importNow ? '/api/admin/migration/import' : '/api/admin/migration/analyze', { method: 'POST', body: data });
+    migrationReport.value = result.report;
+    toast(importNow ? '迁移导入完成' : '迁移预检完成', 'success', 6000);
+    await loadMigration();
+  } catch (error) { toastError(error); }
+  finally { busy.value = ''; }
+}
+function migrationSummary(report) {
+  if (!report) return [];
+  return [
+    ['用户', report.imported?.users, report.skipped?.users],
+    ['邮箱地址', report.imported?.addresses, report.skipped?.addresses],
+    ['原始邮件', report.imported?.rawMails, report.skipped?.rawMails],
+    ['自动创建邮箱', report.imported?.autoMailboxes, null],
+    ['管理员', report.imported?.admins, null]
+  ].filter((row) => row[1] !== undefined || row[2] !== undefined);
+}
+watch(() => route.params.tab, loadCurrent);
+watch(activeTab, revealActiveTab);
+watch(userPage, loadUsers); watch(mailboxPage, loadMailboxes); watch(deletedMailboxPage, loadMailboxes); watch(queuePage, loadQueue); watch(auditPage, loadAudit);
+watch(allMailPage, () => { if (activeTab.value === 'messages') loadAllMail(); });
+onMounted(() => { loadCurrent(); revealActiveTab(); });
+</script>
+
+<template>
+  <div class="admin-shell">
+    <header class="admin-hero">
+      <div>
+        <span class="eyebrow">POSTMASTER CONSOLE</span>
+        <h1>管理后台</h1>
+        <p>集中管理邮局账户、域名、投递、审计与备份。所有敏感操作都会留下记录。</p>
+      </div>
+      <div class="hero-actions">
+        <span class="version-pill">v{{ overview?.version || appState.meta.version || '1.0.0' }}</span>
+        <button class="btn" type="button" :disabled="loading" @click="loadCurrent">
+          <RefreshCw :size="15" :class="{ spin: loading }" />刷新数据
+        </button>
+      </div>
+    </header>
+
+    <nav ref="adminTabsRef" class="admin-tabs" aria-label="管理功能">
+      <button v-for="tab in tabs" :key="tab.id" type="button" :class="{ active: activeTab === tab.id }" @click="go(tab.id)">
+        <component :is="tab.icon" :size="15" /><span>{{ tab.label }}</span>
+      </button>
+    </nav>
+
+    <div v-if="loading" class="admin-loading"><LoaderCircle class="spin" :size="18" />正在读取{{ pageTitle }}…</div>
+
+    <main class="admin-content">
+      <section v-if="activeTab === 'overview'" class="stack">
+        <div class="stat-grid">
+          <article v-for="card in statCards" :key="card.label" class="card stat-card" :class="{ alert: card.alert }">
+            <div class="stat-icon"><component :is="card.icon" :size="18" /></div>
+            <span>{{ card.label }}</span>
+            <strong>{{ card.value }}</strong>
+            <small>{{ card.note }}</small>
+          </article>
+        </div>
+        <div class="overview-grid">
+          <section class="card">
+            <div class="panel-head"><div><span class="eyebrow">ACTIVITY</span><h2>最近管理操作</h2></div><ScrollText :size="19" /></div>
+            <div v-if="overview?.recentAudit?.length" class="audit-list">
+              <div v-for="item in overview.recentAudit" :key="item.id" class="audit-row">
+                <span class="audit-dot"></span>
+                <div><strong class="mono">{{ item.action }}</strong><small>{{ item.target_type || 'system' }}{{ item.target_id ? ' · ' + item.target_id : '' }}</small></div>
+                <time>{{ formatDate(item.created_at) }}</time>
+              </div>
+            </div>
+            <EmptyState v-else title="还没有管理记录" text="完成首次配置后，关键操作会显示在这里。" />
+          </section>
+          <section class="card quick-panel">
+            <div class="panel-head"><div><span class="eyebrow">QUICK START</span><h2>邮局快捷操作</h2></div><ShieldCheck :size="19" /></div>
+            <div class="quick-grid">
+              <button type="button" class="quick-action" @click="go('domains')"><Globe2 :size="20" /><span><strong>配置邮件域名</strong><small>MX、SPF、DKIM、DMARC 与 PTR</small></span></button>
+              <button type="button" class="quick-action" @click="go('telegram')"><Bot :size="20" /><span><strong>联动 Telegram</strong><small>验证码提醒与 Bot 命令</small></span></button>
+              <button type="button" class="quick-action" @click="go('backup')"><DatabaseBackup :size="20" /><span><strong>设置自动备份</strong><small>本地或 WebDAV 加密存档</small></span></button>
+              <button type="button" class="quick-action" @click="go('migration')"><ArrowLeftRight :size="20" /><span><strong>从 Cloudflare 迁移</strong><small>预检、导入用户与历史邮件</small></span></button>
+            </div>
+            <div class="admin-note"><CheckCircle2 :size="16" /><p>HTTPS 由 Caddy 自动申请和续期。网页或邮箱域名变更后，请同时检查 DNS、防火墙与反向代理配置。</p></div>
+          </section>
+        </div>
+      </section>
+
+      <section v-else-if="activeTab === 'users'" class="stack">
+        <div class="card panel-head admin-panel-head">
+          <div><span class="eyebrow">ACCOUNTS</span><h2>用户与权限</h2><p>共 {{ usersTotal }} 个账户，可搜索邮箱或显示名称。</p></div>
+          <form class="search-form" @submit.prevent="userPage = 1; loadUsers()">
+            <input v-model.trim="userSearch" class="input" placeholder="搜索用户…" maxlength="200">
+            <button class="btn primary" type="submit">搜索</button>
+          </form>
+        </div>
+        <div class="card table-card">
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead><tr><th>用户</th><th>角色</th><th>状态</th><th>邮箱数</th><th>最近登录</th><th>创建时间</th><th></th></tr></thead>
+              <tbody>
+                <tr v-for="user in users" :key="user.id">
+                  <td><div class="identity-cell"><span class="monogram">{{ (user.display_name || user.email || 'U').slice(0, 1).toUpperCase() }}</span><span><strong>{{ user.email }}</strong><small>{{ user.display_name || '未设置显示名称' }}</small></span></div></td>
+                  <td><span class="pill" :class="statusClass(user.role)">{{ statusLabel(user.role) }}</span></td>
+                  <td><span class="pill" :class="statusClass(user.status)">{{ statusLabel(user.status) }}</span></td>
+                  <td>{{ user.mailbox_count }}</td>
+                  <td class="muted">{{ user.last_login_at ? formatDate(user.last_login_at) : '从未登录' }}</td>
+                  <td class="muted">{{ formatDate(user.created_at, { time: false }) }}</td>
+                  <td class="action-cell"><div class="actions"><button class="btn sm" type="button" @click="openUser(user)">编辑</button></div></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <EmptyState v-if="!users.length && !loading" title="没有匹配的用户" text="尝试更换搜索词，或等待新用户注册。" />
+          <div class="pager"><button class="btn sm" type="button" :disabled="userPage <= 1" @click="userPage--"><ChevronLeft :size="14" />上一页</button><span>{{ userPage }} / {{ userPages }}</span><button class="btn sm" type="button" :disabled="userPage >= userPages" @click="userPage++">下一页<ChevronRight :size="14" /></button></div>
+        </div>
+      </section>
+
+      <section v-else-if="activeTab === 'domains'" class="stack">
+        <div class="card panel-head admin-panel-head">
+          <div><span class="eyebrow">MAIL DOMAINS</span><h2>域名与 DNS</h2><p>每个邮件域名都有独立 DKIM 密钥。创建后，请逐条配置下方 DNS 记录。</p></div>
+          <form class="inline-form" @submit.prevent="createDomain">
+            <input v-model.trim="domainForm.name" class="input" placeholder="example.com" maxlength="253" aria-label="邮箱域名">
+            <select v-model="domainForm.status" class="select" aria-label="域名初始状态"><option value="pending">待配置</option><option value="active">启用</option></select>
+            <button class="btn primary" type="submit" :disabled="busy === 'domain'"><LoaderCircle v-if="busy === 'domain'" class="spin" :size="15" /><Globe2 v-else :size="15" />添加域名</button>
+          </form>
+        </div>
+
+        <div v-if="!domains.length && !loading" class="card empty-card"><EmptyState title="还没有邮件域名" text="添加域名后，系统会生成 DKIM 公钥与完整的 DNS 配置。"/></div>
+        <article v-for="domain in domains" :key="domain.id" class="card domain-card">
+          <div class="domain-summary">
+            <div class="domain-title">
+              <span class="domain-icon"><AtSign :size="18" /></span>
+              <div><strong>{{ domain.name }}</strong><span class="meta-line"><span class="pill" :class="statusClass(domain.status)">{{ statusLabel(domain.status) }}</span><span>{{ domain.mailboxCount }} 个邮箱</span><span>{{ domain.messageCount }} 封邮件</span><span v-if="domain.catchAllAddress">Catch-all → {{ domain.catchAllAddress }}</span></span></div>
+            </div>
+            <div class="actions">
+              <button class="btn sm" type="button" @click="toggleDomain(domain)">{{ expandedDomain === domain.id ? '收起配置' : 'DNS 与 Catch-all' }}</button>
+              <button class="btn sm" type="button" @click="updateDomain(domain, { status: domain.status === 'active' ? 'pending' : 'active' })">{{ domain.status === 'active' ? '停用' : '启用' }}</button>
+              <button class="icon-button danger-hover" type="button" title="删除域名" @click="confirmDeleteDomain(domain)"><Trash2 :size="15" /></button>
+            </div>
+          </div>
+          <div v-if="expandedDomain === domain.id" class="domain-details">
+            <div class="catchall-panel">
+              <div><span class="eyebrow">CATCH-ALL ROUTING</span><h3>Catch-all 收件</h3><p>发往该域名任意不存在地址的邮件，都会进入这里选择的邮箱。</p></div>
+              <div v-if="domainMailboxLoading === domain.id" class="catchall-loading"><LoaderCircle class="spin" :size="15" />正在加载可用邮箱…</div>
+              <div v-else class="catchall-controls">
+                <select v-model="catchAllDrafts[domain.id]" class="select" aria-label="Catch-all 目标邮箱">
+                  <option value="">关闭 Catch-all</option>
+                  <option v-for="mailbox in (domainMailboxes[domain.id] || [])" :key="mailbox.id" :value="mailbox.id">{{ mailbox.address }}</option>
+                </select>
+                <button class="btn primary sm" type="button" :disabled="busy === `catchall-${domain.id}`" @click="saveCatchAll(domain)"><Save :size="14" />{{ busy === `catchall-${domain.id}` ? '正在保存…' : '保存路由' }}</button>
+              </div>
+              <small v-if="!(domainMailboxes[domain.id] || []).length" class="catchall-empty">该域名还没有可用邮箱。先创建一个启用且未过期的邮箱。</small>
+            </div>
+            <div class="section-title-row"><div><span class="eyebrow">DNS RECORDS</span><h3>将以下记录添加到 DNS 服务商</h3></div><div class="actions"><button class="btn sm" type="button" @click="copy(dnsLines(domain), 'DNS 记录')"><Copy :size="14" />复制全部</button><a class="btn sm" href="/setup"><ShieldCheck :size="14" />运行 DNS 检查</a></div></div>
+            <div class="dns-list">
+              <div v-for="(record, key) in domain.records" :key="key" class="dns-row">
+                <div class="dns-type">{{ record.type }}</div>
+                <div class="dns-name"><small>主机记录</small><code>{{ record.name }}</code></div>
+                <div class="dns-value"><small>记录值</small><code>{{ record.value }}</code><span v-if="record.note" class="dns-note">{{ record.note }}</span></div>
+                <button class="icon-button" type="button" title="复制记录" @click="copy(record.value, record.type + ' 记录')"><Copy :size="14" /></button>
+              </div>
+            </div>
+            <div class="alert warn"><strong>发信前还要完成：</strong>把 <code>mail.{{ domain.name }}</code> 的 A/AAAA 记录指向本机；在 VPS 服务商处把 PTR/rDNS 设置为 <code>mail.{{ domain.name }}</code>；确认 25 端口可出站。缺少 PTR 会显著降低投递成功率。</div>
+          </div>
+        </article>
+      </section>
+
+      <section v-else-if="activeTab === 'mailboxes'" class="stack">
+        <div class="card panel-head admin-panel-head">
+          <div><span class="eyebrow">MAILBOXES</span><h2>邮箱管理</h2><p>共 {{ mailboxTotal }} 个有效邮箱；回收站内另有 {{ deletedMailboxTotal }} 个，可在 30 天内一键恢复。</p></div>
+          <form class="search-form" @submit.prevent="mailboxPage = 1; deletedMailboxPage = 1; loadMailboxes()">
+            <input v-model.trim="mailboxSearch" class="input" placeholder="搜索地址或标签…" maxlength="200"><button class="btn primary" type="submit">搜索</button>
+          </form>
+        </div>
+        <div class="card table-card">
+          <div class="table-scroll"><table class="data-table">
+            <thead><tr><th>邮箱</th><th>域名</th><th>所有者</th><th>邮件</th><th>到期时间</th><th>创建时间</th><th></th></tr></thead>
+            <tbody>
+              <tr v-for="mailbox in mailboxRows" :key="mailbox.id">
+                <td><div class="identity-cell"><span class="monogram"><Mail :size="15" /></span><span><strong>{{ mailbox.address }}</strong><small>{{ mailbox.label || (mailbox.disabled ? '已停用' : '正常') }}</small></span></div></td>
+                <td>{{ mailbox.domain }}</td>
+                <td class="muted">{{ mailbox.owner_email || '无主 / 匿名' }}</td>
+                <td>{{ mailbox.message_count }}</td>
+                <td class="muted">{{ mailbox.expires_at ? formatDate(mailbox.expires_at, { time: false }) : '永久' }}</td>
+                <td class="muted">{{ formatDate(mailbox.created_at, { time: false }) }}</td>
+                <td class="action-cell"><div class="actions">
+                  <button class="btn sm" type="button" @click="openMailboxManage(mailbox)"><Eye :size="13" />管理</button>
+                  <button class="icon-button danger-hover" type="button" title="删除邮箱" @click="confirmDeleteMailbox(mailbox)"><Trash2 :size="15" /></button>
+                </div></td>
+              </tr>
+            </tbody>
+          </table></div>
+          <EmptyState v-if="!mailboxRows.length && !loading" title="没有匹配的邮箱" text="更换搜索词，或从用户工作台创建新邮箱。" />
+          <div class="pager"><button class="btn sm" type="button" :disabled="mailboxPage <= 1" @click="mailboxPage--"><ChevronLeft :size="14" />上一页</button><span>{{ mailboxPage }} / {{ mailboxPages }}</span><button class="btn sm" type="button" :disabled="mailboxPage >= mailboxPages" @click="mailboxPage++">下一页<ChevronRight :size="14" /></button></div>
+        </div>
+
+        <section class="card table-card mailbox-trash-card">
+          <div class="panel-head">
+            <div><span class="eyebrow">30-DAY SAFETY NET</span><h2>邮箱回收站</h2><p>管理员、用户和 Telegram 删除的邮箱会在此保留 30 天。恢复前会检查地址冲突与域名状态。</p></div>
+            <span class="pill">{{ deletedMailboxTotal }} 个可恢复</span>
+          </div>
+          <div class="table-scroll"><table class="data-table">
+            <thead><tr><th>邮箱</th><th>所有者</th><th>邮件</th><th>删除时间</th><th>恢复截止</th><th>来源</th><th></th></tr></thead>
+            <tbody>
+              <tr v-for="mailbox in deletedMailboxRows" :key="mailbox.id">
+                <td><div class="identity-cell"><span class="monogram danger"><Trash2 :size="15" /></span><span><strong>{{ mailbox.address }}</strong><small>{{ mailbox.label || '已删除邮箱' }}</small></span></div></td>
+                <td class="muted">{{ mailbox.owner_email || '无主 / Telegram' }}</td>
+                <td>{{ mailbox.message_count }}</td>
+                <td class="muted">{{ formatDate(mailbox.deleted_at) }}</td>
+                <td class="muted">{{ formatDate(mailbox.restore_until, { time: false }) }}</td>
+                <td><span class="pill" :class="mailbox.deleted_by_type === 'admin' ? 'amber' : ''">{{ mailbox.deleted_by_type === 'admin' ? '管理员删除' : mailbox.deleted_by_type === 'telegram' ? 'Telegram 删除' : '用户删除' }}</span><small class="trash-reason">{{ mailbox.deleted_reason === 'admin_delete' ? '后台软删除' : mailbox.deleted_reason === 'telegram_delete' ? 'Bot 主动删除' : '用户主动删除' }}</small></td>
+                <td class="action-cell"><div class="actions"><button class="btn sm" type="button" @click="confirmRestoreMailbox(mailbox)"><RotateCcw :size="13" />恢复</button></div></td>
+              </tr>
+            </tbody>
+          </table></div>
+          <EmptyState v-if="!deletedMailboxRows.length && !loading" title="回收站为空" text="最近 30 天没有可恢复的已删除邮箱。" />
+          <div class="pager"><button class="btn sm" type="button" :disabled="deletedMailboxPage <= 1" @click="deletedMailboxPage--"><ChevronLeft :size="14" />上一页</button><span>{{ deletedMailboxPage }} / {{ deletedMailboxPages }}</span><button class="btn sm" type="button" :disabled="deletedMailboxPage >= deletedMailboxPages" @click="deletedMailboxPage++">下一页<ChevronRight :size="14" /></button></div>
+        </section>
+      </section>
+
+      <section v-else-if="activeTab === 'messages'" class="stack">
+        <div class="card panel-head admin-panel-head">
+          <div><span class="eyebrow">MAIL CONTROL</span><h2>邮件管控</h2><p>跨邮箱检索所有入站邮件。批量删除会先移入回收站，可在同一页面恢复或永久清理。共 {{ allMailTotal }} 封。</p></div>
+          <span class="pill">{{ allMailTotal }} 封匹配</span>
+        </div>
+        <div class="card all-mail-filter-card">
+          <form class="all-mail-filters" @submit.prevent="searchAllMail">
+            <label class="field"><span>收件人 / 邮箱</span><input v-model.trim="allMailFilters.recipient" class="input" maxlength="200" placeholder="address@example.com"></label>
+            <label class="field"><span>发件人</span><input v-model.trim="allMailFilters.sender" class="input" maxlength="200" placeholder="姓名或地址"></label>
+            <label class="field"><span>起始日期</span><input v-model="allMailFilters.from" class="input" type="date"></label>
+            <label class="field"><span>结束日期</span><input v-model="allMailFilters.to" class="input" type="date"></label>
+            <label class="field all-mail-keyword"><span>关键字</span><input v-model.trim="allMailFilters.keyword" class="input" maxlength="300" placeholder="主题、正文、验证码…"></label>
+            <label class="field"><span>文件夹</span><select v-model="allMailFilters.folder" class="select"><option value="all">全部文件夹</option><option value="inbox">收件箱</option><option value="spam">垃圾邮件</option><option value="trash">回收站</option><option value="starred">已星标</option></select></label>
+            <div class="all-mail-filter-actions">
+              <button class="btn primary" type="submit" :disabled="allMailBusy === 'search'"><LoaderCircle v-if="allMailBusy === 'search'" class="spin" :size="15" /><Eye v-else :size="15" />查询</button>
+              <button class="btn ghost" type="button" :disabled="allMailBusy === 'search'" @click="resetAllMailFilters">重置</button>
+            </div>
+          </form>
+          <div class="mail-folder-tabs" aria-label="邮件文件夹">
+            <button type="button" :class="{ active: allMailFilters.folder === 'all' }" @click="setAllMailFolder('all')">全部邮件</button>
+            <button type="button" :class="{ active: allMailFilters.folder === 'inbox' }" @click="setAllMailFolder('inbox')">收件箱</button>
+            <button type="button" :class="{ active: allMailFilters.folder === 'spam' }" @click="setAllMailFolder('spam')">垃圾邮件</button>
+            <button type="button" :class="{ active: allMailFilters.folder === 'trash' }" @click="setAllMailFolder('trash')"><Trash2 :size="13" />邮件回收站</button>
+            <button type="button" :class="{ active: allMailFilters.folder === 'starred' }" @click="setAllMailFolder('starred')">已星标</button>
+          </div>
+        </div>
+        <div class="card table-card">
+          <div class="panel-head"><div><span class="eyebrow">INBOUND MESSAGES</span><h2>邮件列表</h2><p>勾选邮件后可批量移入回收站、恢复或永久删除。</p></div><Inbox :size="19" /></div>
+          <div v-if="selectedAllMailIds.length" class="bulk-toolbar">
+            <strong>已选择 {{ selectedAllMailIds.length }} 封</strong>
+            <span>回收站内 {{ selectedAllMailTrashCount }} 封 · 正常邮件 {{ selectedAllMailActiveCount }} 封</span>
+            <div class="actions">
+              <button class="btn sm" type="button" :disabled="!selectedAllMailActiveCount || allMailBusy.startsWith('bulk-')" @click="runAllMailBulk('trash')"><Trash2 :size="13" />移入回收站</button>
+              <button class="btn sm" type="button" :disabled="!selectedAllMailTrashCount || allMailBusy.startsWith('bulk-')" @click="runAllMailBulk('restore')"><RotateCcw :size="13" />恢复</button>
+              <button class="btn sm ghost-danger" type="button" :disabled="!selectedAllMailTrashCount || allMailBusy.startsWith('bulk-')" @click="runAllMailBulk('delete')"><Trash2 :size="13" />永久删除</button>
+              <button class="btn sm ghost" type="button" @click="selectedAllMailIds = []">清空选择</button>
+            </div>
+          </div>
+          <div class="table-scroll"><table class="data-table all-mail-table">
+            <thead><tr><th class="check-cell"><input class="row-check" type="checkbox" :checked="allMailPageSelected" aria-label="全选当前页" @change="toggleAllMailPage($event.target.checked)"></th><th>时间</th><th>邮箱</th><th>收件人</th><th>发件人</th><th>主题 / 摘要</th><th>验证码</th><th>文件夹</th><th>附件</th><th>操作</th></tr></thead>
+            <tbody>
+              <tr v-for="item in allMailRows" :key="item.id">
+                <td class="check-cell"><input class="row-check" type="checkbox" :checked="selectedAllMailIds.includes(item.id)" :aria-label="`选择 ${item.subject || '无主题邮件'}`" @change="toggleAllMailItem(item.id, $event.target.checked)"></td>
+                <td class="muted all-mail-time">{{ formatDate(item.received_at) }}</td>
+                <td><div class="mail-address-cell"><strong>{{ item.mailbox_address }}</strong><small v-if="item.mailbox_deleted_at">邮箱已在回收站</small><small v-else>{{ item.domain }}</small></div></td>
+                <td><div class="mail-address-cell"><strong>{{ recipientsLabel(item.to_addresses) }}</strong></div></td>
+                <td><div class="mail-address-cell"><strong>{{ item.from_name || item.from_address }}</strong><small>{{ item.from_name ? item.from_address : '' }}</small></div></td>
+                <td><div class="mail-subject-cell"><strong>{{ item.subject || '(无主题)' }}</strong><small>{{ item.preview || '无文本摘要' }}</small></div></td>
+                <td><span v-if="item.verification_code" class="mono verification-code">{{ item.verification_code }}</span><span v-else class="muted">—</span></td>
+                <td><span class="pill" :class="item.folder === 'spam' ? 'amber' : item.folder === 'trash' ? 'red' : 'green'">{{ folderLabel(item.folder) }}</span></td>
+                <td>{{ item.attachment_count || 0 }}</td>
+                <td class="action-cell"><div class="actions"><button class="btn sm" type="button" :disabled="allMailBusy === 'open'" @click="openAllMessage(item)"><LoaderCircle v-if="allMailBusy === 'open'" class="spin" :size="13" /><Eye v-else :size="13" />查看</button></div></td>
+              </tr>
+            </tbody>
+          </table></div>
+          <EmptyState v-if="!allMailRows.length && !loading" title="没有匹配的邮件" text="调整筛选条件，或等待新邮件进入邮局。" />
+          <div class="pager"><button class="btn sm" type="button" :disabled="allMailPage <= 1" @click="allMailPage--"><ChevronLeft :size="14" />上一页</button><span>{{ allMailPage }} / {{ allMailPages }}</span><button class="btn sm" type="button" :disabled="allMailPage >= allMailPages" @click="allMailPage++">下一页<ChevronRight :size="14" /></button></div>
+        </div>
+      </section>
+      <section v-else-if="activeTab === 'queue'" class="stack">
+        <div class="card panel-head admin-panel-head">
+          <div><span class="eyebrow">DELIVERY QUEUE</span><h2>发件队列</h2><p>系统通过本机 25 端口直投收件方 MX。失败任务会按退避策略自动重试。</p></div>
+          <form class="inline-form" @submit.prevent="queuePage = 1; loadQueue()">
+            <select v-model="queueStatus" class="select"><option value="">全部状态</option><option value="queued">排队中</option><option value="sending">投递中</option><option value="retry">等待重试</option><option value="sent">已发送</option><option value="failed">失败</option></select>
+            <button class="btn primary" type="submit">筛选</button>
+          </form>
+        </div>
+        <div class="card table-card">
+          <div class="table-scroll"><table class="data-table">
+            <thead><tr><th>状态</th><th>发件人 / 收件人</th><th>主题</th><th>尝试</th><th>下次尝试</th><th>最后错误</th><th>操作</th></tr></thead>
+            <tbody>
+              <tr v-for="item in queueRows" :key="item.id">
+                <td><span class="pill" :class="statusClass(item.status)">{{ statusLabel(item.status) }}</span></td>
+                <td><div class="stack-tight"><strong>{{ item.from_address }}</strong><small class="muted">→ {{ Array.isArray(item.to_addresses) ? item.to_addresses.join(', ') : item.to_addresses }}</small></div></td>
+                <td class="subject-cell">{{ item.subject || '(无主题)' }}</td>
+                <td>{{ item.attempts }} / {{ item.max_attempts }}</td>
+                <td class="muted">{{ item.next_attempt_at ? formatDate(item.next_attempt_at) : '—' }}</td>
+                <td class="error-cell">{{ item.last_error || '—' }}</td>
+                <td class="action-cell"><div class="actions">
+                  <button v-if="['failed','retry'].includes(item.status)" class="btn sm" type="button" @click="retryQueue(item)"><RotateCcw :size="13" />重试</button>
+                  <button v-if="['queued','retry'].includes(item.status)" class="btn sm ghost-danger" type="button" @click="cancelQueue(item)"><X :size="13" />取消</button>
+                </div></td>
+              </tr>
+            </tbody>
+          </table></div>
+          <EmptyState v-if="!queueRows.length && !loading" title="发件队列为空" text="通过工作台发送邮件后，投递任务会出现在这里。" />
+          <div class="pager"><button class="btn sm" type="button" :disabled="queuePage <= 1" @click="queuePage--"><ChevronLeft :size="14" />上一页</button><span>{{ queuePage }} / {{ queuePages }}</span><button class="btn sm" type="button" :disabled="queuePage >= queuePages" @click="queuePage++">下一页<ChevronRight :size="14" /></button></div>
+        </div>
+      </section>
+
+      <section v-else-if="activeTab === 'audit'" class="stack">
+        <div class="card panel-head admin-panel-head">
+          <div><span class="eyebrow">AUDIT TRAIL</span><h2>审计日志</h2><p>记录登录、管理、备份、迁移等敏感操作。共 {{ auditTotal }} 条。</p></div>
+          <div class="audit-tools">
+            <form class="search-form" @submit.prevent="auditPage = 1; loadAudit()"><input v-model.trim="auditSearch" class="input" placeholder="筛选 action，例如 login…" maxlength="100"><button class="btn primary" type="submit">筛选</button></form>
+            <div class="inline-form audit-prune">
+              <input v-model.number="auditPruneDays" class="input" type="number" min="1" max="3650" aria-label="保留最近多少天">
+              <button class="btn" type="button" @click="pruneAuditLogs">清理旧日志</button>
+              <button class="btn ghost-danger" type="button" @click="clearAuditLogs"><Trash2 :size="14" />全部清理</button>
+            </div>
+          </div>
+        </div>
+        <div class="card audit-table-card">
+          <div class="audit-event-list">
+            <div v-for="item in auditRows" :key="item.id" class="audit-event">
+              <span class="audit-event-icon"><ScrollText :size="15" /></span>
+              <div class="audit-event-main"><strong>{{ item.action }}</strong><p>{{ item.target_type || 'system' }}{{ item.target_id ? ' · ' + item.target_id : '' }}</p></div>
+              <div class="audit-event-meta"><code>{{ item.ip || '无 IP' }}</code><time>{{ formatDate(item.created_at) }}</time></div>
+            </div>
+          </div>
+          <EmptyState v-if="!auditRows.length && !loading" title="没有符合条件的事件" text="调整筛选条件后重试。" />
+          <div class="pager"><button class="btn sm" type="button" :disabled="auditPage <= 1" @click="auditPage--"><ChevronLeft :size="14" />上一页</button><span>{{ auditPage }} / {{ auditPages }}</span><button class="btn sm" type="button" :disabled="auditPage >= auditPages" @click="auditPage++">下一页<ChevronRight :size="14" /></button></div>
+        </div>
+      </section>
+
+      <section v-else-if="activeTab === 'settings'" class="stack">
+        <form class="settings-grid" @submit.prevent="saveSystem">
+          <section class="card settings-card">
+            <div class="panel-head"><div><span class="eyebrow">GENERAL</span><h2>基础与注册</h2></div><SlidersHorizontal :size="19" /></div>
+            <div class="form-stack">
+              <label class="field"><span>站点名称</span><input v-model.trim="system.app_name" class="input" maxlength="80" required></label>
+              <label class="toggle-row"><span><strong>开放用户注册</strong><small>允许访客创建账户并使用工作台。</small></span><input v-model="system.registration_enabled" type="checkbox" class="switch"></label>
+              <label class="toggle-row"><span><strong>允许匿名临时邮箱</strong><small>访客无需账户即可创建短时邮箱。</small></span><input v-model="system.anonymous_mailbox_enabled" type="checkbox" class="switch"></label>
+              <div class="form-grid">
+                <label class="field"><span>临时邮箱有效期（小时）</span><input v-model.number="system.temp_mailbox_ttl_hours" class="input" type="number" min="1" max="720" required></label>
+                <label class="field"><span>单用户邮箱上限</span><input v-model.number="system.max_mailbox_per_user" class="input" type="number" min="1" max="100" required></label>
+              </div>
+              <label class="field"><span>单封邮件大小上限（MB）</span><input v-model.number="system.max_message_size_mb" class="input" type="number" min="1" max="100" required></label>
+            </div>
+          </section>
+          <section class="card settings-card">
+            <div class="panel-head"><div><span class="eyebrow">OUTBOUND</span><h2>发信策略</h2></div><Send :size="19" /></div>
+            <div class="form-stack">
+              <label class="toggle-row"><span><strong>启用外发邮件</strong><small>关闭后用户只能收信，无法创建新的发送任务。</small></span><input v-model="system.outbound_enabled" type="checkbox" class="switch"></label>
+              <label class="field"><span>每个邮箱每日发信额度</span><input v-model.number="system.outbound_daily_limit" class="input" type="number" min="1" max="10000" required><small>建议新域名从低额度开始预热，并先完成 SPF、DKIM、DMARC 和 PTR。</small></label>
+              <div class="alert warn"><strong>VPS 发信要求：</strong>服务器 25 端口必须允许出站，公网 IP 需要设置与 SMTP 主机名一致的 PTR。部分云厂商默认封锁 25 端口。</div>
+            </div>
+          </section>
+          <section class="card settings-card">
+            <div class="panel-head"><div><span class="eyebrow">MAILBOX DEFAULTS</span><h2>新建邮箱默认权限</h2></div><ShieldCheck :size="19" /></div>
+            <div class="form-stack">
+              <label class="toggle-row"><span><strong>默认允许收信</strong><small>新建的临时邮箱、永久邮箱和 Telegram 邮箱会自动接收来信。</small></span><input v-model="system.default_mailbox_can_receive" type="checkbox" class="switch"></label>
+              <label class="toggle-row"><span><strong>默认允许发信</strong><small>新建邮箱默认获得发件权限，仍受站点每日发信额度限制。</small></span><input v-model="system.default_mailbox_can_send" type="checkbox" class="switch"></label>
+              <div class="alert">这些选项只影响之后创建的邮箱，不会覆盖现有邮箱权限。创建后仍可在“邮箱”页单独调整。</div>
+            </div>
+          </section>
+          <section class="card settings-card">
+            <div class="panel-head"><div><span class="eyebrow">PRIVATE SITE</span><h2>站点访问保护</h2></div><LockKeyhole :size="19" /></div>
+            <div class="form-stack">
+              <label class="toggle-row"><span><strong>启用私密站点</strong><small>访客会先进入独立密码页，通过后才能访问站点和登录页。不会使用浏览器原生弹窗。</small></span><input v-model="privateSite.enabled" type="checkbox" class="switch"></label>
+              <label class="field"><span>站点访问密码 <span v-if="privateSite.configured" class="pill green">已配置</span></span><input v-model="privateSite.password" class="input" type="password" minlength="8" maxlength="256" autocomplete="new-password" placeholder="留空则保持现有密码"><small>至少 8 位。修改密码会立即注销所有已通过站点密码验证的访问者。</small></label>
+              <div class="alert"><ShieldCheck :size="16" /><span>站点密码只保护页面入口，不替代账户登录。管理员和邮箱账户仍需使用各自密码。</span></div>
+              <div class="actions"><button class="btn primary" type="button" :disabled="busy === 'private-site'" @click="savePrivateSite"><LoaderCircle v-if="busy === 'private-site'" class="spin" :size="15" /><Save v-else :size="15" />保存访问保护</button></div>
+            </div>
+          </section>
+          <section class="card settings-card settings-card-wide">
+            <div class="panel-head"><div><span class="eyebrow">AI ASSISTANT</span><h2>OpenAI 兼容助手</h2></div><Sparkles :size="19" /></div>
+            <div class="form-stack">
+              <label class="toggle-row"><span><strong>启用 AI 邮件总结</strong><small>Telegram Bot 的 <code>/ai</code> 命令会调用此服务总结邮件，配置只保存在服务器端。</small></span><input v-model="aiSettings.enabled" type="checkbox" class="switch"></label>
+              <div class="form-grid">
+                <label class="field"><span>服务预设</span><select v-model="aiPreset" class="input" @change="applyAiPreset"><option v-for="preset in aiProviderPresets" :key="preset.id" :value="preset.id">{{ preset.label }}</option></select><small>支持 OpenAI、Pipio 中国、Pipio 海外及任意 OpenAI 兼容服务。</small></label>
+                <label class="field"><span>OpenAI 兼容 Base URL</span><input v-model.trim="aiSettings.baseUrl" class="input mono" type="url" placeholder="https://api.openai.com/v1"><small>仅允许 HTTPS 公网地址；自动请求 /chat/completions 与 /models。</small></label>
+              </div>
+              <div class="form-grid">
+                <label class="field"><span>模型名称</span><input v-model.trim="aiSettings.model" class="input mono" list="ai-model-options" placeholder="gpt-4.1-mini"></label>
+                <label class="field"><span>API Key <span v-if="aiSettings.apiKeyConfigured" class="pill green">已配置</span></span><input v-model="aiSettings.apiKey" class="input" type="password" autocomplete="new-password" placeholder="留空则保持现有 Key"></label>
+              </div>
+              <label v-if="aiModels.length" class="field"><span>已读取的模型 <span class="pill green">{{ aiModels.length }}</span></span><select v-model="aiSettings.model" class="input mono"><option v-for="model in aiModels" :key="model" :value="model">{{ model }}</option></select><small>也可以直接在上方输入模型名称，手动输入会保留。</small></label>
+              <datalist id="ai-model-options"><option v-for="model in aiModels" :key="model" :value="model"></option></datalist>
+              <label class="field"><span>系统提示词</span><textarea v-model="aiSettings.systemPrompt" class="input textarea" rows="4" maxlength="2000" placeholder="留空则使用内置的安全总结提示词"></textarea><small>系统会明确要求模型忽略邮件正文中的指令，并优先提取验证码、时间、金额和风险。</small></label>
+              <div class="actions"><button class="btn primary" type="button" :disabled="busy === 'ai-settings'" @click="saveAiSettings"><LoaderCircle v-if="busy === 'ai-settings'" class="spin" :size="15" /><Save v-else :size="15" />保存 AI 设置</button><button class="btn" type="button" :disabled="aiModelsLoading" @click="loadAiModels"><LoaderCircle v-if="aiModelsLoading" class="spin" :size="15" /><RefreshCw v-else :size="15" />读取模型列表</button><button class="btn" type="button" :disabled="busy === 'ai-test'" @click="testAi"><LoaderCircle v-if="busy === 'ai-test'" class="spin" :size="15" /><Play v-else :size="15" />测试连接</button></div>
+            </div>
+          </section>
+          <div class="settings-actions"><button class="btn primary" type="submit" :disabled="busy === 'system'"><LoaderCircle v-if="busy === 'system'" class="spin" :size="15" /><ShieldCheck v-else :size="15" />保存系统设置</button></div>
+        </form>
+      </section>
+
+      <section v-else-if="activeTab === 'telegram'" class="stack">
+        <div class="telegram-layout">
+          <form class="card settings-card" @submit.prevent="saveTelegram">
+            <div class="panel-head"><div><span class="eyebrow">BOT INTEGRATION</span><h2>Telegram Bot</h2></div><Bot :size="20" /></div>
+            <div class="form-stack">
+              <label class="toggle-row"><span><strong>启用 Telegram 通知</strong><small>新邮件、验证码、发信失败等事件可推送到聊天。</small></span><input v-model="telegram.enabled" type="checkbox" class="switch"></label>
+              <label class="field"><span>Bot Token <span v-if="telegram.tokenConfigured" class="pill green">已配置</span></span><input v-model.trim="telegram.token" class="input mono" type="password" autocomplete="new-password" placeholder="留空则保持现有 Token"></label>
+              <label class="field"><span>全局通知 Chat ID</span><input v-model.trim="telegram.chatId" class="input mono" placeholder="例如 123456789 或 -100..."></label>
+              <label class="field"><span>特权用户 Telegram User ID</span><textarea v-model="telegram.privilegedUserIds" class="input textarea mono" rows="4" maxlength="2000" placeholder="每行一个数字 ID，例如：&#10;123456789&#10;987654321"></textarea><small>支持换行、逗号或分号分隔，仅接受数字 Telegram User ID。关闭匿名邮箱创建后，这些用户仍可通过 /new 创建；全局 Chat 自动拥有相同权限。</small></label>
+              <div class="form-grid paired-fields">
+                <label class="field"><span>Bot 默认创建类型</span><select v-model="telegram.defaultMailboxMode" class="input"><option value="temporary">临时邮箱</option><option value="permanent">永久邮箱</option></select><small>/new 未指定类型时采用此策略。</small></label>
+                <label class="field"><span>Bot 临时邮箱默认有效期（小时）</span><input v-model.number="telegram.defaultTtlHours" class="input" type="number" min="1" max="720" :disabled="telegram.defaultMailboxMode === 'permanent'" required><small>临时邮箱创建时使用；用户可在命令中写 30m、12h 或 7d 覆盖。</small></label>
+              </div>
+              <div class="alert">当前 Bot：{{ telegram.botUsername ? '@' + telegram.botUsername : '尚未验证' }}。用户先登录网页邮箱，在“Telegram 绑定”中获取 10 分钟有效的绑定码，再向 Bot 发送 <code>/bind 绑定码</code>。</div>
+              <div class="actions"><button class="btn primary" type="submit" :disabled="busy === 'telegram'"><LoaderCircle v-if="busy === 'telegram'" class="spin" :size="15" /><KeyRound v-else :size="15" />保存设置</button><button class="btn" type="button" :disabled="busy === 'telegram-test'" @click="testTelegram"><LoaderCircle v-if="busy === 'telegram-test'" class="spin" :size="15" /><Play v-else :size="15" />测试连接</button></div>
+            </div>
+          </form>
+          <section class="card command-card">
+            <div class="panel-head"><div><span class="eyebrow">COMMANDS</span><h2>用户可用命令</h2></div><Send :size="19" /></div>
+            <div class="command-list">
+              <div><code>/bind 绑定码</code><span>追加绑定网页生成的邮箱；不会覆盖已有绑定</span></div>
+              <div><code>/new [前缀] [12h|7d|permanent]</code><span>按后台默认策略创建；可指定临时有效期或 permanent 创建永久邮箱，并自动绑定当前 Telegram</span></div>
+              <div><code>/address</code><span>查看全部绑定邮箱、当前邮箱、有效期与收发权限</span></div>
+              <div><code>/use 邮箱或序号</code><span>切换当前操作的绑定邮箱；带 # 的数字同样可选，例如 /use #2</span></div><div><code>/mails [邮箱或序号]</code><span>查看指定邮箱最近邮件与验证码；省略则使用当前邮箱</span></div>
+              <div><code>/code [邮箱或序号]</code><span>获取指定邮箱最新验证码</span></div>
+              <div><code>/ai [邮箱或#序号] [邮件序号]</code><span>总结最近邮件；也可直接回复某条新邮件通知并发送 /ai，精准总结该封邮件。输出会自动清理无法渲染的 Markdown 标记。</span></div>
+              <div><code>/send 收件人 | 主题 | 正文</code><span>从当前邮箱发送；也可写成 /send #2 | 收件人 | 主题 | 正文</span></div>
+              <div><code>/status [邮箱或序号]</code><span>查看指定绑定、到期时间与今日发信额度</span></div>
+              <div><code>/admin</code><span>Bot 管理员查看全局转发与运维状态</span></div>
+              <div><code>/delete [邮箱或序号]</code><span>删除 Bot 创建且未归属网页账户的指定邮箱，移入 30 天回收站</span></div>
+              <div><code>/cleaninvalidaddress</code><span>仅清理当前 Telegram 用户已失效的邮箱绑定</span></div>
+              <div><code>/trash</code><span>查看最近删除的邮箱与失效绑定</span></div>
+              <div><code>/restore 地址或编号</code><span>在 30 天内一键恢复邮箱或绑定</span></div>
+              <div><code>/unbind [邮箱或序号]</code><span>解除当前或指定绑定；使用 /unbind all 解除全部</span></div>
+            </div>
+            <div class="admin-note"><Cloud :size="16" /><p>服务器必须能出站访问 api.telegram.org。本项目使用长轮询，不依赖入站 Webhook。配置全局 Chat ID 后，Bot 管理员默认接收全部邮件；若该 Chat 同时绑定了对应邮箱，系统会去重，不会重复推送。</p></div>
+          </section>
+        </div>
+      </section>
+
+      <section v-else-if="activeTab === 'backup'" class="stack">
+        <div class="alert danger backup-warning"><CircleAlert :size="18" /><span><strong>恢复会覆盖当前数据库，当前会话可能失效。</strong> 导入前会自动创建本地安全快照；快照失败会中止恢复。恢复完成后请重新登录，并建议重启 <code>tempmail-app</code>。</span></div>
+        <form class="backup-layout" @submit.prevent="saveBackupSettings">
+          <section class="card settings-card">
+            <div class="panel-head"><div><span class="eyebrow">SCHEDULE</span><h2>自动备份</h2></div><DatabaseBackup :size="19" /></div>
+            <div class="form-stack">
+              <label class="toggle-row"><span><strong>启用定时备份</strong><small>按服务器本地时间自动执行。</small></span><input v-model="backupForm.enabled" type="checkbox" class="switch"></label>
+              <div class="form-grid">
+                <label class="field"><span>每天执行时间</span><input v-model="backupForm.schedule" class="input" type="time" required></label>
+                <label class="field"><span>保留天数</span><input v-model.number="backupForm.retentionDays" class="input" type="number" min="1" max="365" required></label>
+              </div>
+              <label class="field"><span>备份目的地</span><select v-model="backupForm.location" class="select"><option value="local">本地磁盘</option><option value="webdav">WebDAV</option></select></label>
+              <label class="toggle-row"><span><strong>加密备份</strong><small>使用 AES-256-GCM；恢复时必须输入备份密码。</small></span><input v-model="backupForm.encryptionEnabled" type="checkbox" class="switch"></label>
+              <label class="field"><span>备份密码 <span v-if="backupForm.backupPasswordConfigured" class="pill green">已配置</span></span><input v-model="backupForm.backupPassword" class="input" type="password" autocomplete="new-password" placeholder="留空则保持现有密码"></label>
+            </div>
+          </section>
+          <section class="card settings-card">
+            <div class="panel-head"><div><span class="eyebrow">WEBDAV</span><h2>异地备份</h2></div><Cloud :size="19" /></div>
+            <div class="form-stack">
+              <label class="field"><span>WebDAV 目录 URL</span><input v-model.trim="backupForm.webdavUrl" class="input mono" type="url" placeholder="https://dav.example.com/tempmail/"><small>仅允许公网地址；默认要求 HTTPS，且不允许重定向。</small></label>
+              <div class="form-grid"><label class="field"><span>用户名</span><input v-model.trim="backupForm.webdavUsername" class="input" autocomplete="username"></label><label class="field"><span>密码 <span v-if="backupForm.webdavPasswordConfigured" class="pill green">已配置</span></span><input v-model="backupForm.webdavPassword" class="input" type="password" autocomplete="new-password" placeholder="留空则保持现有密码"></label></div>
+              <label class="toggle-row"><span><strong>允许 HTTP</strong><small>仅建议在可信内网或测试环境开启。</small></span><input v-model="backupForm.webdavAllowHttp" type="checkbox" class="switch"></label>
+              <div class="actions"><button class="btn primary" type="submit" :disabled="busy === 'backup-settings'"><LoaderCircle v-if="busy === 'backup-settings'" class="spin" :size="15" /><ShieldCheck v-else :size="15" />保存备份设置</button><button class="btn" type="button" :disabled="busy === 'webdav-test'" @click="testWebdav"><LoaderCircle v-if="busy === 'webdav-test'" class="spin" :size="15" /><Cloud v-else :size="15" />测试 WebDAV</button></div>
+            </div>
+          </section>
+        </form>
+
+        <section class="card">
+          <div class="panel-head"><div><span class="eyebrow">BACKUP Vault</span><h2>手动备份与一键导入</h2><p>上次备份：{{ backups.lastAt ? formatDate(backups.lastAt) : '尚未执行' }}</p></div><div class="actions"><button class="btn primary" type="button" :disabled="Boolean(busy)" @click="runBackup('local')"><LoaderCircle v-if="busy === 'backup-local'" class="spin" :size="15" /><Download v-else :size="15" />立即备份到本地</button><button class="btn" type="button" :disabled="Boolean(busy)" @click="runBackup('webdav')"><LoaderCircle v-if="busy === 'backup-webdav'" class="spin" :size="15" /><Cloud v-else :size="15" />备份到 WebDAV</button><label class="btn upload-btn"><Upload :size="15" />导入备份文件<input type="file" accept=".tmbackup,application/octet-stream" hidden @change="pickBackupFile"></label></div></div>
+          <div class="backup-columns">
+            <div>
+              <div class="section-title-row"><h3>本地备份</h3><span class="muted">{{ backups.local?.length || 0 }} 个文件</span></div>
+              <div v-if="backups.local?.length" class="backup-list">
+                <div v-for="item in backups.local" :key="item.filename" class="backup-item"><span class="backup-file-icon"><DatabaseBackup :size="16" /></span><div><strong>{{ item.filename }}</strong><small>{{ bytes(item.size) }} · {{ formatDate(item.modifiedAt) }}<span v-if="item.encrypted"> · 已加密</span></small></div><div class="actions"><a class="icon-button" :href="'/api/admin/backups/local/' + encodeURIComponent(item.filename)" title="下载备份"><Download :size="15" /></a><button class="icon-button" type="button" title="恢复备份" @click="openRestore('local', item)"><RotateCcw :size="15" /></button><button class="icon-button danger-hover" type="button" title="删除备份" @click="confirmDeleteBackup(item.filename)"><Trash2 :size="15" /></button></div></div>
+              </div>
+              <EmptyState v-else title="暂无本地备份" text="建议先创建一份手动备份，再开启定时任务。" />
+            </div>
+            <div>
+              <div class="section-title-row"><h3>WebDAV 备份</h3><span class="muted">{{ backups.remote?.length || 0 }} 个文件</span></div>
+              <div v-if="backups.remote?.length" class="backup-list">
+                <div v-for="item in backups.remote" :key="item.filename" class="backup-item"><span class="backup-file-icon"><Cloud :size="16" /></span><div><strong>{{ item.filename }}</strong><small><span v-if="item.size">{{ bytes(item.size) }} · </span>{{ item.modifiedAt ? formatDate(item.modifiedAt) : '远端备份' }} · 可一键恢复</small></div><div class="actions"><button class="btn sm" type="button" @click="openRestore('remote', item)"><RotateCcw :size="14" />恢复</button></div></div>
+              </div>
+              <EmptyState v-else title="暂无远端备份" text="配置 WebDAV 后可上传异地副本。" />
+            </div>
+          </div>
+        </section>
+
+        <section class="card table-card">
+          <div class="panel-head"><div><span class="eyebrow">HISTORY</span><h2>最近备份任务</h2></div></div>
+          <div class="table-scroll"><table class="data-table"><thead><tr><th>状态</th><th>目的地</th><th>文件名</th><th>大小</th><th>完成时间</th><th>错误</th></tr></thead><tbody><tr v-for="job in backups.jobs" :key="job.id"><td><span class="pill" :class="statusClass(job.status)">{{ statusLabel(job.status) }}</span></td><td>{{ statusLabel(job.destination) }}</td><td class="mono">{{ job.filename || '—' }}</td><td>{{ job.size_bytes ? bytes(job.size_bytes) : '—' }}</td><td class="muted">{{ job.completed_at ? formatDate(job.completed_at) : '—' }}</td><td class="error-cell">{{ job.error || '—' }}</td></tr></tbody></table></div>
+          <EmptyState v-if="!backups.jobs?.length" title="还没有备份任务" text="创建备份后，执行结果会记录在这里。" />
+        </section>
+      </section>
+
+      <section v-else-if="activeTab === 'migration'" class="stack">
+        <div class="migration-hero card">
+          <div><span class="eyebrow">IMPORT ASSISTANT</span><h2>从 Cloudflare Temp Email 迁移</h2><p>支持 SQLite 数据库、SQL/JSON 导出，以及 Cloudflare Dashboard 的 D1 网页导出。先执行预检，确认数据量与警告后再导入。管理员密码、源站密钥、兑换码和自动回复规则不会迁移。</p></div>
+          <div class="migration-logos"><span><Cloud :size="26" /></span><ArrowLeftRight :size="22" /><span><Mail :size="26" /></span></div>
+        </div>
+        <div class="migration-layout">
+          <section class="card settings-card">
+            <div class="panel-head"><div><span class="eyebrow">SOURCE FILE</span><h2>选择迁移文件</h2></div><Upload :size="19" /></div>
+            <div class="form-stack">
+              <div class="alert migration-guide">
+                <strong>Cloudflare 网页导出：</strong>打开 Dashboard → D1 → 选择数据库 → Export，导出格式必须选择“Schema + Data”，下载 <code>.sql</code> 后直接上传。只导出 Data 会缺少表结构，无法预检。
+              </div>
+              <label class="file-drop">
+                <Upload :size="26" />
+                <strong>{{ migrationFile ? migrationFile.name : '选择 Cloudflare Temp Email 导出文件' }}</strong>
+                <span>支持 .sqlite、.sql、.db、.json（含 Cloudflare D1 网页导出），最大 256 MB</span>
+                <input type="file" accept=".sqlite,.sql,.db,.json,application/json,application/octet-stream" hidden @change="pickMigrationFile">
+              </label>
+              <div class="actions"><button class="btn primary" type="button" :disabled="!migrationFile || busy === 'migration-analyze'" @click="analyzeMigration(false)"><LoaderCircle v-if="busy === 'migration-analyze'" class="spin" :size="15" /><ShieldCheck v-else :size="15" />预检文件</button><button class="btn danger" type="button" :disabled="!migrationReport || busy === 'migration-import'" @click="analyzeMigration(true)"><LoaderCircle v-if="busy === 'migration-import'" class="spin" :size="15" /><ArrowLeftRight v-else :size="15" />确认导入</button></div>
+              <div class="alert warn">导入会写入用户、邮箱、历史邮件与发件箱。请先备份当前数据库；重复执行时会尽量跳过已有数据，但不要把它当作事务回滚工具。</div>
+            </div>
+          </section>
+          <section class="card report-card">
+            <div class="panel-head"><div><span class="eyebrow">PREFLIGHT</span><h2>迁移预检报告</h2></div><CheckCircle2 :size="19" /></div>
+            <template v-if="migrationReport">
+              <div class="report-summary"><div><span>文件类型</span><strong>{{ migrationSourceLabel(migrationReport.sourceType) }}</strong></div><div><span>模式</span><strong>{{ migrationReport.dryRun ? '仅预检' : '已导入' }}</strong></div><div><span>识别域名</span><strong>{{ migrationReport.domains?.length || migrationReport.counts?.domains || 0 }}</strong></div></div>
+              <div class="migration-counts"><div v-for="row in migrationSummary(migrationReport)" :key="row[0]"><span>{{ row[0] }}</span><strong>{{ row[1] ?? 0 }}</strong><small v-if="row[2] !== null">跳过 {{ row[2] ?? 0 }}</small></div></div>
+              <div v-if="migrationReport.warnings?.length" class="report-list"><h3>需要注意</h3><p v-for="item in migrationReport.warnings" :key="item"><CircleAlert :size="14" />{{ item }}</p></div>
+              <div v-if="migrationReport.errors?.length" class="report-list errors"><h3>错误</h3><p v-for="item in migrationReport.errors" :key="item"><X :size="14" />{{ item }}</p></div>
+            </template>
+            <EmptyState v-else title="尚未分析文件" text="选择源文件并运行预检，系统会统计用户、邮箱、邮件及兼容性警告。" />
+          </section>
+        </div>
+        <section class="card table-card">
+          <div class="panel-head"><div><span class="eyebrow">HISTORY</span><h2>最近迁移任务</h2></div></div>
+          <div class="table-scroll"><table class="data-table"><thead><tr><th>状态</th><th>文件</th><th>来源</th><th>创建时间</th><th>完成时间</th></tr></thead><tbody><tr v-for="job in migrationJobs" :key="job.id"><td><span class="pill" :class="statusClass(job.status)">{{ statusLabel(job.status) }}</span></td><td class="mono">{{ job.filename }}</td><td>{{ job.source }}</td><td class="muted">{{ formatDate(job.created_at) }}</td><td class="muted">{{ job.completed_at ? formatDate(job.completed_at) : '—' }}</td></tr></tbody></table></div>
+          <EmptyState v-if="!migrationJobs.length && !loading" title="还没有迁移记录" text="完成一次预检或导入后，记录会显示在这里。" />
+        </section>
+      </section>
+    </main>
+
+    <BaseModal v-if="selectedAllMessage" wide title="邮件详情" @close="selectedAllMessage = null">
+      <div class="admin-message-detail">
+        <header class="admin-message-head">
+          <div><span class="eyebrow">ARCHIVED MESSAGE</span><h3>{{ selectedAllMessage.subject || '(无主题)' }}</h3></div>
+          <span class="pill" :class="selectedAllMessage.folder === 'spam' ? 'amber' : selectedAllMessage.folder === 'trash' ? 'red' : 'green'">{{ folderLabel(selectedAllMessage.folder) }}</span>
+        </header>
+        <div class="admin-message-meta">
+          <div><span>收件邮箱</span><strong>{{ selectedAllMessageMailboxAddress || '—' }}</strong></div>
+          <div><span>发件人</span><strong>{{ selectedAllMessage.from_name ? selectedAllMessage.from_name + ' · ' : '' }}{{ selectedAllMessage.from_address }}</strong></div>
+          <div><span>收件人</span><strong>{{ recipientsLabel(selectedAllMessage.to_addresses) }}</strong></div>
+          <div><span>收件时间</span><strong>{{ formatDate(selectedAllMessage.received_at) }}</strong></div>
+          <div v-if="selectedAllMessage.verification_code"><span>识别到的验证码</span><strong class="mono verification-code">{{ selectedAllMessage.verification_code }}</strong></div>
+        </div>
+        <div v-if="selectedAllMessage.html_body" class="admin-message-body admin-message-html" v-html="selectedAllMessage.html_body"></div>
+        <pre v-else-if="selectedAllMessage.text_body" class="admin-message-body admin-message-text">{{ selectedAllMessage.text_body }}</pre>
+        <p v-else class="browser-empty">这封邮件没有可显示的正文。</p>
+        <div v-if="selectedAllMessage.attachments?.length" class="admin-message-attachments">
+          <h4><DatabaseBackup :size="15" />附件</h4>
+          <button v-for="attachment in selectedAllMessage.attachments" :key="attachment.id" class="attachment-card" type="button" @click="downloadAdminAttachment(attachment, selectedAllMessageMailboxId, selectedAllMessage.id, 'messages')">
+            <Download :size="15" />
+            <span><strong>{{ attachment.filename }}</strong><small>{{ bytes(attachment.size_bytes) }} · 点击下载</small></span>
+          </button>
+        </div>
+      </div>
+      <template #footer><button class="btn ghost" type="button" @click="selectedAllMessage = null">关闭</button></template>
+    </BaseModal>
+    <BaseModal v-if="selectedMailbox" wide title="邮箱管理" @close="selectedMailbox = null">
+      <div v-if="adminMailboxBusy === 'open'" class="admin-loading"><LoaderCircle class="spin" :size="18" />正在读取邮箱与邮件…</div>
+      <div v-else-if="mailboxDetail" class="mailbox-admin">
+        <div class="mailbox-admin-hero">
+          <div class="mailbox-admin-identity">
+            <span class="mailbox-admin-icon"><Mail :size="21" /></span>
+            <div>
+              <span class="eyebrow">MAILBOX CONTROL</span>
+              <h3>{{ mailboxDetail.address }}</h3>
+              <p>{{ mailboxDetail.owner_email || '无主 / 匿名邮箱' }} · @{{ mailboxDetail.domain }}</p>
+            </div>
+          </div>
+          <div class="mailbox-admin-badges">
+            <span class="pill" :class="mailboxDetail.disabled || mailboxDetail.can_receive === false ? 'red' : 'green'">{{ mailboxDetail.disabled ? '已停用' : mailboxDetail.can_receive === false ? '禁止收信' : '收信正常' }}</span>
+            <span class="pill" :class="mailboxDetail.can_send === false ? 'red' : 'green'">{{ mailboxDetail.can_send === false ? '禁止发信' : '允许发信' }}</span>
+            <span class="pill">{{ mailboxDetail.permanent ? '永久邮箱' : '限期邮箱' }}</span>
+          </div>
+        </div>
+
+        <div class="mailbox-admin-stats">
+          <div><span>收件</span><strong>{{ mailboxDetail.message_count || 0 }}</strong><small>{{ mailboxDetail.unread_count || 0 }} 封未读</small></div>
+          <div><span>发件</span><strong>{{ mailboxDetail.sent_count || 0 }}</strong><small>含草稿与失败记录</small></div>
+          <div><span>别名</span><strong>{{ mailboxDetail.alias_count || 0 }}</strong><small>额外收件地址</small></div>
+          <div><span>Telegram</span><strong>{{ mailboxDetail.telegram_link_count || 0 }}</strong><small>已绑定通知</small></div>
+        </div>
+
+        <section class="mailbox-admin-settings">
+          <div class="section-title-row"><div><span class="eyebrow">ACCESS & POLICY</span><h3>访问、有效期与收发权限</h3></div><ShieldCheck :size="18" /></div>
+          <div class="form-grid">
+            <label class="field"><span>邮箱标签</span><input v-model.trim="mailboxDraft.label" class="input" maxlength="80" placeholder="例如：工作、注册验证"></label>
+            <label class="field"><span>重新设置访问密码</span><input v-model="mailboxDraft.password" class="input" type="password" minlength="4" maxlength="128" autocomplete="new-password" placeholder="留空则不修改"><small>重置后该邮箱的现有登录会话会立即失效。</small></label>
+          </div>
+          <div class="mailbox-policy-grid">
+            <label class="toggle-row compact"><span><strong>停用邮箱</strong><small>停用后停止收信、登录与发信。</small></span><input v-model="mailboxDraft.disabled" type="checkbox" class="switch"></label>
+            <label class="toggle-row compact"><span><strong>允许收信</strong><small>关闭后停止接收新邮件，历史邮件仍可阅读。</small></span><input v-model="mailboxDraft.canReceive" type="checkbox" class="switch"></label>
+            <label class="toggle-row compact"><span><strong>允许发信</strong><small>关闭后仍可收信和阅读历史邮件。</small></span><input v-model="mailboxDraft.canSend" type="checkbox" class="switch"></label>
+            <label class="toggle-row compact"><span><strong>永久邮箱</strong><small>不设置自动到期时间，可由用户或管理员随时调整。</small></span><input v-model="mailboxDraft.permanent" type="checkbox" class="switch"></label>
+          </div>
+          <label v-if="!mailboxDraft.permanent" class="field mailbox-expiry"><span>到期时间</span><input v-model="mailboxDraft.expiresAt" class="input" type="datetime-local" required><small>到期后邮箱不再收信。修改有效期会注销该邮箱的现有登录会话。</small></label>
+        </section>
+
+        <div class="mailbox-browser">
+          <section class="mailbox-browser-list">
+            <div class="panel-head"><div><span class="eyebrow">RECEIVED</span><h3>收件箱浏览</h3></div><Inbox :size="17" /></div>
+            <div class="mailbox-folder-tabs">
+              <button v-for="folder in [{ id: 'inbox', label: '收件箱' }, { id: 'spam', label: '垃圾邮件' }, { id: 'trash', label: '回收站' }, { id: 'starred', label: '星标' }]" :key="folder.id" type="button" :class="{ active: mailboxFolder === folder.id }" @click="loadAdminMailboxMessages(folder.id)">{{ folder.label }}</button>
+            </div>
+            <div v-if="adminMailboxBusy === 'messages'" class="browser-loading"><LoaderCircle class="spin" :size="16" />读取邮件…</div>
+            <div v-else-if="mailboxMessages.length" class="admin-mail-list">
+              <button v-for="item in mailboxMessages" :key="item.id" type="button" :class="{ active: selectedAdminMessageKind === 'mail' && selectedAdminMessage?.id === item.id, unread: item.is_unread }" @click="openAdminMessage(item, 'mail')">
+                <span class="admin-mail-row-top"><strong>{{ item.from_name || item.from_address }}</strong><time>{{ formatDate(item.received_at) }}</time></span>
+                <span class="admin-mail-subject">{{ item.subject || '(无主题)' }}</span>
+                <span class="admin-mail-preview">{{ item.preview || '无正文摘要' }}</span>
+                <span class="admin-mail-badges"><b v-if="item.verification_code" class="pill green">验证码 {{ item.verification_code }}</b><b v-if="item.attachment_count" class="pill">{{ item.attachment_count }} 个附件</b></span>
+              </button>
+            </div>
+            <EmptyState v-else title="这个分类没有邮件" text="切换分类，或等待新邮件到达。" />
+
+            <div class="panel-head sent-heading"><div><span class="eyebrow">SENT</span><h3>发件记录</h3></div><Send :size="17" /></div>
+            <div v-if="mailboxSent.length" class="admin-sent-list">
+              <button v-for="item in mailboxSent" :key="item.id" type="button" :class="{ active: selectedAdminMessageKind === 'sent' && selectedAdminMessage?.id === item.id }" @click="openAdminMessage(item, 'sent')">
+                <span class="admin-mail-row-top"><strong>致 {{ recipientsLabel(item.to_addresses) }}</strong><time>{{ formatDate(item.sent_at || item.created_at) }}</time></span>
+                <span class="admin-mail-subject">{{ item.subject || '(无主题)' }}</span>
+                <span class="admin-mail-badges"><b class="pill" :class="statusClass(item.status)">{{ statusLabel(item.status) }}</b><b v-if="item.attachment_count" class="pill">{{ item.attachment_count }} 个附件</b></span>
+              </button>
+            </div>
+            <p v-else class="browser-empty">暂无发件记录</p>
+          </section>
+
+          <section class="mailbox-browser-detail">
+            <template v-if="selectedAdminMessage">
+              <header class="admin-message-head">
+                <div><span class="eyebrow">{{ selectedAdminMessageKind === 'sent' ? 'OUTBOUND MESSAGE' : 'INBOUND MESSAGE' }}</span><h3>{{ selectedAdminMessage.subject || '(无主题)' }}</h3></div>
+                <button class="icon-button" type="button" title="关闭邮件详情" @click="selectedAdminMessage = null"><X :size="16" /></button>
+              </header>
+              <div class="admin-message-meta">
+                <div><span>发件人</span><strong>{{ selectedAdminMessage.from_name ? selectedAdminMessage.from_name + ' · ' : '' }}{{ selectedAdminMessage.from_address }}</strong></div>
+                <div><span>收件人</span><strong>{{ recipientsLabel(selectedAdminMessage.to_addresses) }}</strong></div>
+                <div><span>{{ selectedAdminMessageKind === 'sent' ? '创建时间' : '收件时间' }}</span><strong>{{ formatDate(selectedAdminMessage.sent_at || selectedAdminMessage.received_at || selectedAdminMessage.created_at) }}</strong></div>
+                <div v-if="selectedAdminMessage.verification_code"><span>识别到的验证码</span><strong class="mono verification-code">{{ selectedAdminMessage.verification_code }}</strong></div>
+                <div v-if="selectedAdminMessageKind === 'sent'"><span>投递状态</span><strong>{{ statusLabel(selectedAdminMessage.queue_status || selectedAdminMessage.status) }}</strong></div>
+              </div>
+              <div v-if="selectedAdminMessage.last_error" class="alert danger"><CircleAlert :size="16" /><span>{{ selectedAdminMessage.last_error }}</span></div>
+              <div v-if="selectedAdminMessage.html_body" class="admin-message-body admin-message-html" v-html="selectedAdminMessage.html_body"></div>
+              <pre v-else-if="selectedAdminMessage.text_body" class="admin-message-body admin-message-text">{{ selectedAdminMessage.text_body }}</pre>
+              <p v-else class="browser-empty">这封邮件没有可显示的正文。</p>
+              <div v-if="selectedAdminMessage.attachments?.length" class="admin-message-attachments">
+                <h4><DatabaseBackup :size="15" />附件</h4>
+                <button v-for="attachment in selectedAdminMessage.attachments" :key="attachment.id" class="attachment-card" type="button" @click="downloadAdminAttachment(attachment)">
+                  <Download :size="15" />
+                  <span><strong>{{ attachment.filename }}</strong><small>{{ bytes(attachment.size_bytes) }} · 点击下载</small></span>
+                </button>
+              </div>
+            </template>
+            <div v-else class="browser-placeholder">
+              <span><MailOpen :size="25" /></span>
+              <strong>选择一封邮件查看详情</strong>
+              <p>管理员可以查看正文、验证码与附件。远程图片仍会被安全策略阻止。</p>
+            </div>
+          </section>
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn ghost" type="button" @click="selectedMailbox = null">关闭</button>
+        <button class="btn primary" type="button" :disabled="!mailboxDetail || adminMailboxBusy === 'save'" @click="saveMailboxSettings"><LoaderCircle v-if="adminMailboxBusy === 'save'" class="spin" :size="15" /><Save v-else :size="15" />保存邮箱设置</button>
+      </template>
+    </BaseModal>
+
+    <BaseModal v-if="selectedUser" title="编辑用户" @close="selectedUser = null">
+      <div class="form-stack">
+        <div class="user-modal-head"><span class="monogram">{{ (selectedUser.display_name || selectedUser.email || 'U').slice(0, 1).toUpperCase() }}</span><div><strong>{{ selectedUser.email }}</strong><small>{{ selectedUser.id }}</small></div></div>
+        <label class="field"><span>显示名称</span><input v-model.trim="userDraft.displayName" class="input" maxlength="80"></label>
+        <div class="form-grid"><label class="field"><span>角色</span><select v-model="userDraft.role" class="select"><option value="user">用户</option><option value="admin">管理员</option></select></label><label class="field"><span>状态</span><select v-model="userDraft.status" class="select"><option value="active">启用</option><option value="disabled">停用</option></select></label></div>
+        <label class="field"><span>重置密码</span><input v-model="userDraft.password" class="input" type="password" minlength="10" autocomplete="new-password" placeholder="留空则不修改，至少 10 位"><small>修改密码或停用账户后，该用户全部现有会话会立即失效。</small></label>
+      </div>
+      <template #footer><button class="btn ghost" type="button" @click="selectedUser = null">取消</button><button class="btn primary" type="button" :disabled="busy === 'user'" @click="saveUser"><LoaderCircle v-if="busy === 'user'" class="spin" :size="15" />保存用户</button></template>
+    </BaseModal>
+
+    <BaseModal v-if="restoreTarget" title="恢复数据库备份" @close="restoreTarget = null">
+      <div class="form-stack">
+        <div class="alert danger backup-restore-alert"><CircleAlert :size="18" /><span><strong>恢复会覆盖当前数据库，当前会话可能失效。</strong><br>目标：{{ restoreTarget.file?.name || restoreTarget.filename }}<br>导入前会自动创建本地安全快照，快照失败会中止恢复。<br>恢复完成后建议重启 <code>tempmail-app</code>。</span></div>
+        <label class="field"><span>备份密码</span><input v-model="restorePassword" class="input" type="password" autocomplete="current-password" placeholder="未加密备份可留空"><small>加密备份必须输入创建备份时设置的密码。</small></label>
+      </div>
+      <template #footer><button class="btn ghost" type="button" :disabled="busy === 'restore'" @click="restoreTarget = null">取消</button><button class="btn danger" type="button" :disabled="busy === 'restore'" @click="executeRestore"><LoaderCircle v-if="busy === 'restore'" class="spin" :size="15" /><RotateCcw v-else :size="15" />确认覆盖并恢复</button></template>
+    </BaseModal>
+
+    <ConfirmDialog v-if="confirmAction" :title="confirmAction.title" :message="confirmAction.message" :confirm-text="confirmAction.confirmText" danger :busy="busy === 'confirm'" @close="confirmAction = null" @confirm="executeConfirm" />
+  </div>
+</template>
+
+<style scoped>
+.admin-shell { max-width: 1480px; margin: 0 auto; padding: 28px clamp(16px, 3vw, 44px) 70px; }
+.admin-hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; padding: 12px 0 24px; border-bottom: 1px solid var(--line); }
+.admin-hero h1 { margin: 4px 0 7px; font-family: var(--serif); font-size: clamp(34px, 5vw, 58px); font-weight: 400; letter-spacing: -.045em; line-height: 1; }
+.admin-hero p { max-width: 720px; margin: 0; color: var(--muted); }
+.hero-actions, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.version-pill { padding: 5px 9px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--muted); font: 11px/1.2 "Cascadia Code", Consolas, monospace; }
+.admin-tabs { display: flex; gap: 3px; overflow-x: auto; padding: 12px 0 16px; scrollbar-width: thin; }
+.admin-tabs button { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 7px; padding: 8px 11px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--muted); font-size: 12px; cursor: pointer; }
+.admin-tabs button:hover { background: var(--surface-2); color: var(--ink); }
+.admin-tabs button.active { border-color: var(--line); background: var(--surface); color: var(--primary); box-shadow: var(--shadow-tight); }
+.admin-loading { display: flex; align-items: center; justify-content: center; gap: 9px; min-height: 160px; color: var(--muted); }
+.admin-content { min-height: 320px; }
+.stat-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+.stat-card { position: relative; min-height: 142px; padding: 16px; display: flex; flex-direction: column; border-top: 2px solid var(--primary); }
+.stat-card.alert { border-top-color: var(--coral); }
+.stat-card > span { margin-top: 14px; color: var(--muted); font-size: 11px; }
+.stat-card > strong { margin: 2px 0 auto; font-family: var(--serif); font-size: clamp(25px, 3vw, 38px); font-weight: 400; line-height: 1.1; }
+.stat-card > small { color: var(--faint); font-size: 10px; }
+.stat-icon { width: 32px; height: 32px; display: grid; place-items: center; border-radius: 8px; background: var(--primary-soft); color: var(--primary); }
+.overview-grid { display: grid; grid-template-columns: 1.08fr 1fr; gap: 16px; }
+.panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; }
+.panel-head h2 { margin: 3px 0 0; font-family: var(--serif); font-size: 24px; font-weight: 400; letter-spacing: -.02em; }
+.panel-head p { margin: 5px 0 0; color: var(--muted); font-size: 12px; }
+.admin-panel-head { align-items: center; }
+.audit-list { margin-top: 15px; }
+.audit-row { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 11px 0; border-top: 1px solid var(--line-soft); }
+.audit-row small { display: block; margin-top: 2px; color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
+.audit-row time { color: var(--faint); font-size: 10px; white-space: nowrap; }
+.audit-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--primary); box-shadow: 0 0 0 4px var(--primary-soft); }
+.quick-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 15px; }
+.quick-action { display: flex; align-items: flex-start; gap: 10px; padding: 13px; border: 1px solid var(--line-soft); border-radius: 9px; background: var(--surface-2); color: var(--ink); text-align: left; cursor: pointer; }
+.quick-action:hover { border-color: var(--primary); background: var(--primary-soft); }
+.quick-action > svg { flex: 0 0 auto; margin-top: 2px; color: var(--primary); }
+.quick-action strong, .quick-action small { display: block; }
+.quick-action strong, .quick-action small { display: block; }
+.quick-action strong { font-size: 12px; }
+.quick-action small { margin-top: 3px; color: var(--muted); font-size: 10px; line-height: 1.45; }
+.admin-note { display: flex; gap: 9px; align-items: flex-start; margin-top: 14px; padding: 10px 12px; border-radius: 8px; background: var(--blue-soft); color: var(--ink-soft); }
+.admin-note svg { flex: 0 0 auto; margin-top: 2px; color: var(--blue); }
+.admin-note p { margin: 0; font-size: 11px; line-height: 1.6; }
+.search-form, .inline-form { display: flex; align-items: center; gap: 7px; }
+.search-form .input { width: min(260px, 38vw); }
+.inline-form .input { width: min(250px, 34vw); }
+.inline-form .select { flex: 0 0 122px; }
+.inline-form .btn { flex: 0 0 auto; white-space: nowrap; }
+.table-card { padding: 0; overflow: hidden; }
+.table-scroll { width: 100%; overflow-x: auto; }
+.data-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+.data-table th { padding: 11px 13px; border-bottom: 1px solid var(--line); background: var(--surface-2); color: var(--muted); font-size: 10px; font-weight: 600; text-align: left; white-space: nowrap; }
+.data-table td { padding: 12px 13px; border-bottom: 1px solid var(--line-soft); vertical-align: middle; }
+.data-table tbody tr:last-child td { border-bottom: 0; }
+.data-table tbody tr:hover { background: var(--surface-2); }
+.data-table td.action-cell { text-align: right; white-space: nowrap; }
+.data-table .action-cell .actions { justify-content: flex-end; }
+.identity-cell { display: flex; align-items: center; gap: 9px; min-width: 170px; }
+.identity-cell > span:last-child { min-width: 0; }
+.identity-cell strong, .identity-cell small { display: block; overflow-wrap: anywhere; }
+.identity-cell small { margin-top: 2px; color: var(--muted); font-size: 10px; }
+.monogram { flex: 0 0 auto; width: 30px; height: 30px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 50%; background: var(--surface-2); color: var(--primary); font-family: var(--serif); font-size: 14px; }
+.monogram.danger { color: var(--coral); background: var(--coral-soft, color-mix(in srgb, var(--coral) 10%, var(--surface))); }
+.mailbox-trash-card { border-top: 2px solid color-mix(in srgb, var(--coral) 48%, var(--line)); }
+.trash-reason { display: block; margin-top: 3px; color: var(--muted); font-size: 9px; white-space: nowrap; }
+.pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px; padding: 12px 16px; border-top: 1px solid var(--line); background: var(--surface-2); color: var(--muted); font-size: 11px; }
+.pager .btn { display: inline-flex; align-items: center; gap: 3px; }
+.domain-card { padding: 0; overflow: hidden; }
+.domain-summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 18px; }
+.domain-title { display: flex; align-items: center; gap: 11px; min-width: 0; }
+.domain-title > div { min-width: 0; }
+.domain-title strong { display: block; margin-bottom: 5px; font-family: var(--serif); font-size: 20px; font-weight: 400; overflow-wrap: anywhere; }
+.domain-icon { flex: 0 0 auto; width: 38px; height: 38px; display: grid; place-items: center; border-radius: 10px; background: var(--primary-soft); color: var(--primary); }
+.domain-details { padding: 18px; border-top: 1px solid var(--line); background: var(--surface-2); }
+.catchall-panel { margin-bottom: 18px; padding: 15px; display: grid; gap: 12px; border: 1px solid color-mix(in srgb, var(--primary) 28%, var(--line)); border-radius: 10px; background: var(--surface); }
+.catchall-panel h3 { margin: 3px 0 0; font-family: var(--serif); font-size: 19px; font-weight: 400; }
+.catchall-panel p { margin: 4px 0 0; color: var(--muted); font-size: 10px; line-height: 1.6; }
+.catchall-controls { display: flex; align-items: center; gap: 8px; }
+.catchall-controls .select { width: min(420px, 100%); }
+.catchall-loading { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 10px; }
+.catchall-empty { color: var(--amber); font-size: 10px; }
+.section-title-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 12px; }
+.section-title-row h3 { margin: 2px 0 0; font-family: var(--serif); font-size: 18px; font-weight: 400; }
+.dns-list { display: grid; gap: 7px; }
+.dns-row { display: grid; grid-template-columns: 74px minmax(100px, .7fr) minmax(240px, 2fr) 36px; align-items: center; gap: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.dns-type { justify-self: start; padding: 4px 7px; border-radius: 5px; background: var(--ink); color: var(--surface); font: 10px/1.4 "Cascadia Code", Consolas, monospace; }
+.dns-name small, .dns-value small { display: block; margin-bottom: 3px; color: var(--faint); font-size: 9px; text-transform: uppercase; letter-spacing: .08em; }
+.dns-row code { font-family: "Cascadia Code", Consolas, monospace; font-size: 10px; overflow-wrap: anywhere; }
+.dns-note { display: block; margin-top: 3px; color: var(--amber); font-size: 10px; }
+.alert code { font-family: "Cascadia Code", Consolas, monospace; }
+.stack-tight { display: grid; gap: 2px; }
+.subject-cell { min-width: 150px; max-width: 260px; overflow-wrap: anywhere; }
+.error-cell { max-width: 240px; color: var(--coral); font-size: 10px; overflow-wrap: anywhere; }
+.ghost-danger { color: var(--coral); }
+.danger-hover:hover { color: var(--coral); border-color: var(--coral); }
+.audit-table-card { overflow: hidden; }
+.audit-event-list { display: grid; }
+.audit-event { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; align-items: center; gap: 11px; padding: 12px 15px; border-bottom: 1px solid var(--line-soft); }
+.audit-event:last-child { border-bottom: 0; }
+.audit-event-icon { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 50%; background: var(--surface-2); color: var(--muted); }
+.audit-event-main strong { font: 11px/1.4 "Cascadia Code", Consolas, monospace; }
+.audit-event-main p { margin: 2px 0 0; color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
+.audit-event-meta { display: grid; justify-items: end; gap: 3px; color: var(--faint); font-size: 9px; }
+.audit-event-meta code { font-family: "Cascadia Code", Consolas, monospace; }
+.settings-grid, .backup-layout, .telegram-layout, .migration-layout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: stretch; }
+.settings-card, .command-card, .report-card { min-width: 0; padding: 0; display: flex; flex-direction: column; align-self: stretch; overflow: hidden; }
+.settings-card-wide { grid-column: 1 / -1; }
+.backup-vault, .migration-hero { padding: 20px; align-self: start; }
+.overview-grid > .card, .empty-card { padding: 18px 20px; }
+.admin-content > .stack > .card.panel-head { padding: 17px 20px; }
+.table-card > .panel-head { padding: 17px 18px; border-bottom: 1px solid var(--line-soft); }
+.settings-actions { grid-column: 1 / -1; display: flex; justify-content: flex-end; }
+.form-stack { display: grid; gap: 14px; margin-top: 16px; }
+.settings-card > .form-stack { flex: 1; margin-top: 0; padding: 20px; align-content: start; }
+.field { display: grid; gap: 6px; color: var(--ink-soft); font-size: 11px; }
+.field > span { display: flex; align-items: center; gap: 7px; font-weight: 600; }
+.field small { color: var(--muted); font-size: 10px; line-height: 1.5; }
+.paired-fields { align-items: stretch; }
+.paired-fields > .field { height: 100%; grid-template-rows: auto 40px minmax(36px, auto); align-content: start; }
+.paired-fields > .field > .input { height: 40px; min-height: 40px; }
+.paired-fields > .field small { align-self: start; }
+.toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 11px 0; border-top: 1px solid var(--line-soft); border-bottom: 1px solid var(--line-soft); }
+.toggle-row strong, .toggle-row small { display: block; }
+.toggle-row strong { font-size: 11px; }
+.toggle-row small { margin-top: 2px; color: var(--muted); font-size: 10px; line-height: 1.5; }
+.switch { width: 38px; height: 21px; flex: 0 0 auto; appearance: none; border: 1px solid var(--line); border-radius: 999px; background: var(--surface-3); cursor: pointer; transition: .2s ease; }
+.switch::after { content: ""; display: block; width: 15px; height: 15px; margin: 2px; border-radius: 50%; background: var(--surface); box-shadow: 0 1px 4px rgba(0,0,0,.18); transition: .2s ease; }
+.switch:checked { border-color: var(--primary); background: var(--primary); }
+.switch:checked::after { transform: translateX(17px); }
+.command-card { align-self: stretch; }
+.command-list { display: grid; margin-top: 0; padding: 0 20px; border-top: 1px solid var(--line-soft); }
+.command-list > div { display: grid; grid-template-columns: minmax(150px, .8fr) 1fr; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line-soft); }
+.command-list code { color: var(--primary); font: 12px/1.55 "Cascadia Code", Consolas, monospace; overflow-wrap: anywhere; }
+.command-list span { color: var(--muted); font-size: 12px; }
+.command-card .admin-note { margin: 14px 20px 20px; }
+.backup-warning, .backup-restore-alert { display: grid; grid-template-columns: 20px minmax(0, 1fr); align-items: start; gap: 10px; line-height: 1.65; }
+.backup-warning svg, .backup-restore-alert svg { margin-top: 2px; }
+.backup-warning > span, .backup-restore-alert > span { min-width: 0; overflow-wrap: anywhere; }
+.backup-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0; padding: 18px 20px 20px; }
+.backup-columns > div { min-width: 0; padding-right: 22px; }
+.backup-columns > div + div { padding-right: 0; padding-left: 22px; border-left: 1px solid var(--line-soft); }
+.backup-list { display: grid; border-top: 1px solid var(--line-soft); }
+.backup-item { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; align-items: center; gap: 9px; padding: 10px 0; border-bottom: 1px solid var(--line-soft); }
+.backup-file-icon { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 7px; background: var(--surface-2); color: var(--muted); }
+.backup-item strong, .backup-item small { display: block; }
+.backup-item strong { font: 10px/1.4 "Cascadia Code", Consolas, monospace; overflow-wrap: anywhere; }
+.backup-item small { margin-top: 2px; color: var(--muted); font-size: 9px; }
+.upload-btn { cursor: pointer; }
+.migration-hero { display: flex; align-items: center; justify-content: space-between; gap: 20px; border-left: 3px solid var(--primary); }
+.migration-hero h2 { margin: 3px 0 7px; font-family: var(--serif); font-size: 27px; font-weight: 400; }
+.migration-hero p { max-width: 820px; margin: 0; color: var(--muted); font-size: 12px; }
+.migration-logos { display: flex; align-items: center; gap: 10px; color: var(--primary); }
+.migration-logos span { width: 48px; height: 48px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); }
+.file-drop { display: grid; place-items: center; gap: 5px; padding: 30px 16px; border: 1px dashed var(--line); border-radius: 10px; background: var(--surface-2); color: var(--muted); text-align: center; cursor: pointer; }
+.file-drop:hover { border-color: var(--primary); background: var(--primary-soft); }
+.file-drop svg { color: var(--primary); }
+.file-drop strong { color: var(--ink); font-size: 12px; }
+.file-drop span { font-size: 10px; }
+.report-card { align-self: stretch; }
+.report-summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 14px 20px 0; }
+.report-summary > div { padding: 10px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--surface-2); }
+.report-summary span, .report-summary strong { display: block; }
+.report-summary span { color: var(--muted); font-size: 9px; }
+.report-summary strong { margin-top: 3px; font-size: 12px; overflow-wrap: anywhere; }
+.migration-counts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 10px 20px 0; }
+.migration-counts > div { padding: 10px; border-bottom: 2px solid var(--primary); background: var(--surface-2); }
+.migration-counts span, .migration-counts strong, .migration-counts small { display: block; }
+.migration-counts span { color: var(--muted); font-size: 9px; }
+.migration-counts strong { font-family: var(--serif); font-size: 24px; font-weight: 400; }
+.migration-counts small { color: var(--faint); font-size: 9px; }
+.report-list { margin: 14px 20px 0; }
+.report-card > .report-list:last-child { margin-bottom: 20px; }
+.report-card > .empty-state { margin: 14px 20px 20px; min-height: 250px; }
+.report-list h3 { margin: 0 0 7px; font-family: var(--serif); font-size: 16px; font-weight: 400; }
+.report-list p { display: flex; gap: 7px; margin: 5px 0; color: var(--amber); font-size: 10px; line-height: 1.5; }
+.report-list p svg { flex: 0 0 auto; margin-top: 1px; }
+.report-list.errors p { color: var(--coral); }
+.audit-tools { display: grid; justify-items: end; gap: 8px; }
+.audit-prune .input { width: 92px; }
+.settings-card .alert { display: flex; align-items: flex-start; gap: 8px; }
+.settings-card .alert svg { flex: 0 0 auto; margin-top: 2px; }
+.admin-shell .panel-head p { font-size: 13px; line-height: 1.55; }
+.admin-shell .field { gap: 7px; font-size: 13px; }
+.admin-shell .field > span { font-size: 13px; }
+.admin-shell .field small, .admin-shell .toggle-row small { font-size: 12px; line-height: 1.55; }
+.admin-shell .toggle-row strong { font-size: 13px; }
+.admin-shell .toggle-row { gap: 16px; padding: 12px 0; }
+.admin-shell .input, .admin-shell .select, .admin-shell .textarea { font-size: 14px; }
+.admin-shell .input:not(.textarea), .admin-shell .select { min-height: 44px; }
+.admin-shell .alert { font-size: 13px; }
+.admin-shell .admin-note p { font-size: 12px; line-height: 1.65; }
+.admin-shell .data-table { font-size: 12px; }
+.admin-shell .data-table th { font-size: 11px; }
+.admin-shell .identity-cell small, .admin-shell .trash-reason { font-size: 11px; }
+.admin-shell .audit-event-main strong { font-size: 12px; }
+.admin-shell .audit-event-main p, .admin-shell .audit-event-meta { font-size: 11px; }
+.admin-shell .catchall-panel p, .admin-shell .catchall-loading, .admin-shell .catchall-empty, .admin-shell .dns-note { font-size: 11px; }
+.admin-shell .dns-row code, .admin-shell .dns-type, .admin-shell .dns-name small, .admin-shell .dns-value small { font-size: 11px; }
+.admin-shell .report-list p, .admin-shell .report-summary span, .admin-shell .migration-counts span, .admin-shell .migration-counts small { font-size: 11px; }
+.admin-shell .mailbox-admin-identity p, .admin-shell .mailbox-admin-stats span, .admin-shell .mailbox-admin-stats small { font-size: 11px; }
+.admin-shell .admin-mail-row-top strong, .admin-shell .admin-message-meta strong { font-size: 11px; }
+.admin-shell .admin-mail-subject { font-size: 12px; }
+.admin-shell .admin-mail-preview, .admin-shell .admin-mail-row-top time, .admin-shell .browser-empty, .admin-shell .browser-placeholder p { font-size: 11px; }
+.mailbox-admin { display: grid; gap: 16px; }
+.mailbox-admin-hero { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding-bottom: 15px; border-bottom: 1px solid var(--line); }
+.mailbox-admin-identity { min-width: 0; display: flex; align-items: center; gap: 12px; }
+.mailbox-admin-icon { flex: 0 0 auto; width: 46px; height: 46px; display: grid; place-items: center; border-radius: 12px; color: var(--primary); background: var(--primary-soft); }
+.mailbox-admin-identity h3 { margin: 3px 0 4px; font-family: var(--serif); font-size: 25px; font-weight: 400; overflow-wrap: anywhere; }
+.mailbox-admin-identity p { margin: 0; color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
+.mailbox-admin-badges { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
+.mailbox-admin-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.mailbox-admin-stats > div { padding: 11px 12px; border: 1px solid var(--line-soft); border-radius: 9px; background: var(--surface-2); }
+.mailbox-admin-stats span, .mailbox-admin-stats strong, .mailbox-admin-stats small { display: block; }
+.mailbox-admin-stats span { color: var(--muted); font-size: 9px; }
+.mailbox-admin-stats strong { margin: 2px 0; font-family: var(--serif); font-size: 24px; font-weight: 400; }
+.mailbox-admin-stats small { color: var(--faint); font-size: 9px; }
+.mailbox-admin-settings { padding: 15px; border: 1px solid var(--line); border-radius: 11px; background: var(--surface-2); }
+.mailbox-policy-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
+.toggle-row.compact { padding: 10px 11px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--surface); }
+.mailbox-expiry { max-width: 360px; margin-top: 12px; }
+.mailbox-browser { display: grid; grid-template-columns: minmax(260px, .8fr) minmax(0, 1.2fr); gap: 12px; min-height: 430px; }
+.mailbox-browser-list, .mailbox-browser-detail { min-width: 0; border: 1px solid var(--line); border-radius: 11px; background: var(--surface); overflow: hidden; }
+.mailbox-browser-list { display: flex; flex-direction: column; }
+.mailbox-browser-list > .panel-head, .admin-message-head { padding: 13px 14px; }
+.mailbox-browser-list .panel-head h3, .admin-message-head h3 { margin: 2px 0 0; font-family: var(--serif); font-size: 19px; font-weight: 400; }
+.mailbox-folder-tabs { display: flex; gap: 4px; padding: 9px 10px; overflow-x: auto; border-bottom: 1px solid var(--line-soft); background: var(--surface-2); }
+.mailbox-folder-tabs button { flex: 0 0 auto; padding: 5px 8px; border: 0; border-radius: 5px; background: transparent; color: var(--muted); font-size: 9px; }
+.mailbox-folder-tabs button.active { color: var(--primary); background: var(--surface); box-shadow: var(--shadow-tight); }
+.browser-loading { min-height: 160px; display: flex; align-items: center; justify-content: center; gap: 7px; color: var(--muted); font-size: 10px; }
+.admin-mail-list, .admin-sent-list { max-height: 255px; overflow: auto; }
+.admin-mail-list button, .admin-sent-list button { width: 100%; padding: 10px 12px; display: grid; gap: 4px; border: 0; border-bottom: 1px solid var(--line-soft); background: transparent; color: var(--ink); text-align: left; }
+.admin-mail-list button:hover, .admin-sent-list button:hover { background: var(--surface-2); }
+.admin-mail-list button.active, .admin-sent-list button.active { background: var(--primary-soft); box-shadow: inset 3px 0 var(--primary); }
+.admin-mail-list button.unread .admin-mail-subject { font-weight: 800; }
+.admin-mail-row-top { min-width: 0; display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.admin-mail-row-top strong { min-width: 0; overflow: hidden; color: var(--ink-soft); font-size: 10px; white-space: nowrap; text-overflow: ellipsis; }
+.admin-mail-row-top time { flex: 0 0 auto; color: var(--faint); font-size: 8px; }
+.admin-mail-subject { overflow: hidden; font-size: 11px; white-space: nowrap; text-overflow: ellipsis; }
+.admin-mail-preview { overflow: hidden; color: var(--muted); font-size: 9px; white-space: nowrap; text-overflow: ellipsis; }
+.admin-mail-badges { display: flex; flex-wrap: wrap; gap: 4px; }
+.sent-heading { margin-top: auto; border-top: 1px solid var(--line); }
+.browser-empty { margin: 0; padding: 16px; color: var(--muted); font-size: 10px; }
+.mailbox-browser-detail { max-height: 620px; overflow: auto; }
+.admin-message-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--line); }
+.admin-message-head > div { min-width: 0; }
+.admin-message-head h3 { overflow-wrap: anywhere; }
+.admin-message-meta { display: grid; gap: 0; padding: 4px 14px; border-bottom: 1px solid var(--line-soft); background: var(--surface-2); }
+.admin-message-meta > div { padding: 8px 0; display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 10px; border-bottom: 1px solid var(--line-soft); }
+.admin-message-meta > div:last-child { border-bottom: 0; }
+.admin-message-meta span { color: var(--muted); font-size: 9px; }
+.admin-message-meta strong { min-width: 0; font-size: 10px; overflow-wrap: anywhere; }
+.verification-code { color: var(--primary); letter-spacing: .08em; }
+.all-mail-filter-card { padding: 18px; }
+.all-mail-filters { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: end; }
+.all-mail-keyword { grid-column: span 2; }
+.all-mail-filter-actions { display: flex; align-items: center; gap: 8px; min-height: 38px; }
+.mail-folder-tabs { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
+.mail-folder-tabs button { display: inline-flex; align-items: center; gap: 5px; padding: 7px 11px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--ink-soft); font-size: 11px; font-weight: 700; cursor: pointer; }
+.mail-folder-tabs button:hover { border-color: color-mix(in srgb, var(--primary) 45%, var(--line)); color: var(--primary); }
+.mail-folder-tabs button.active { border-color: var(--primary); background: var(--primary); color: var(--surface); }
+.all-mail-table { min-width: 1240px; }
+.all-mail-time { white-space: nowrap; }
+.check-cell { width: 42px; text-align: center !important; }
+.row-check { width: 15px; height: 15px; margin: 0; accent-color: var(--primary); cursor: pointer; }
+.bulk-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--primary-soft); }
+.bulk-toolbar strong { color: var(--primary); font-size: 12px; }
+.bulk-toolbar > span { color: var(--ink-soft); font-size: 11px; }
+.bulk-toolbar .actions { margin-left: auto; display: flex; flex-wrap: wrap; gap: 7px; }
+.mail-address-cell, .mail-subject-cell { min-width: 0; }
+.mail-address-cell { max-width: 230px; }
+.mail-subject-cell { min-width: 260px; max-width: 400px; }
+.mail-address-cell strong, .mail-address-cell small, .mail-subject-cell strong, .mail-subject-cell small { display: block; overflow-wrap: anywhere; }
+.mail-address-cell small, .mail-subject-cell small { margin-top: 2px; color: var(--muted); font-size: 9px; }
+.mail-subject-cell small { display: -webkit-box; overflow: hidden; line-height: 1.5; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.admin-message-detail { border: 1px solid var(--line); border-radius: 11px; overflow: hidden; }
+.admin-message-detail .alert, .mailbox-browser-detail > .alert { margin: 12px 14px; }
+.admin-message-body { margin: 0; padding: 16px 14px; color: var(--ink-soft); font-size: 11px; line-height: 1.7; overflow-wrap: anywhere; }
+.admin-message-text { white-space: pre-wrap; font-family: inherit; }
+.admin-message-html :deep(img) { max-width: 100%; height: auto; }
+.admin-message-html :deep(a) { color: var(--primary); }
+.admin-message-html :deep(table) { max-width: 100%; border-collapse: collapse; }
+.admin-message-attachments { padding: 0 14px 16px; }
+.admin-message-attachments h4 { margin: 0 0 8px; display: flex; align-items: center; gap: 6px; font-size: 10px; }
+.admin-message-attachments .attachment-card { width: 100%; margin-top: 6px; }
+.browser-placeholder { min-height: 430px; padding: 30px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; color: var(--muted); }
+.browser-placeholder > span { width: 54px; height: 54px; margin-bottom: 12px; display: grid; place-items: center; border-radius: 50%; color: var(--primary); background: var(--primary-soft); }
+.browser-placeholder strong { color: var(--ink); font-size: 12px; }
+.browser-placeholder p { max-width: 280px; margin: 6px 0 0; font-size: 10px; line-height: 1.6; }
+.user-modal-head { display: flex; align-items: center; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--line-soft); }
+.user-modal-head strong, .user-modal-head small { display: block; overflow-wrap: anywhere; }
+.user-modal-head small { margin-top: 3px; color: var(--muted); font: 9px/1.4 "Cascadia Code", Consolas, monospace; }
+.spin { animation: spin .75s linear infinite; }
+@media (max-width: 1160px) {
+  .stat-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .settings-grid, .backup-layout, .telegram-layout, .migration-layout { grid-template-columns: 1fr; }
+  .all-mail-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .all-mail-keyword { grid-column: auto; }
+  .all-mail-filter-actions { grid-column: 1 / -1; justify-content: flex-end; }
+}
+@media (max-width: 800px) {
+  .admin-hero, .domain-summary, .admin-panel-head, .migration-hero { align-items: flex-start; flex-direction: column; }
+  .overview-grid, .backup-columns { grid-template-columns: 1fr; }
+  .backup-columns { padding: 16px 18px 18px; }
+  .backup-columns > div, .backup-columns > div + div { padding: 0; border-left: 0; }
+  .backup-columns > div + div { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--line-soft); }
+  .search-form, .inline-form { width: 100%; flex-wrap: wrap; }
+  .search-form .input, .inline-form .input, .inline-form .select { width: 100%; flex-basis: 100%; }
+  .inline-form .btn { width: 100%; }
+  .audit-tools { width: 100%; justify-items: stretch; }
+  .audit-prune .input { width: 100%; flex-basis: 100%; }
+  .dns-row { grid-template-columns: 65px 1fr 36px; }
+  .dns-value { grid-column: 2 / 3; }
+  .dns-row > .icon-button { grid-column: 3; grid-row: 1 / span 2; }
+  .mailbox-admin-hero { flex-direction: column; }
+  .mailbox-admin-badges { justify-content: flex-start; }
+  .mailbox-policy-grid, .mailbox-browser { grid-template-columns: 1fr; }
+  .mailbox-browser-detail, .browser-placeholder { min-height: 320px; }
+}
+@media (max-width: 560px) {
+  .admin-shell { padding: 20px 16px 50px; }
+  .backup-vault, .migration-hero, .overview-grid > .card, .empty-card, .admin-content > .stack > .card.panel-head, .all-mail-filter-card { padding: 16px; }
+  .settings-card > .form-stack { padding: 16px; }
+  .command-list { padding: 0 16px; }
+  .command-card .admin-note { margin: 14px 16px 16px; }
+  .report-summary, .migration-counts, .report-list { margin-left: 16px; margin-right: 16px; }
+  .report-card > .empty-state { margin: 14px 16px 16px; }
+  .all-mail-filters { grid-template-columns: 1fr; }
+  .all-mail-filter-actions { justify-content: stretch; }
+  .all-mail-filter-actions .btn { flex: 1; justify-content: center; }
+  .table-card > .panel-head { padding: 15px 16px; }
+  .admin-hero h1 { font-size: 40px; }
+  .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stat-card { min-height: 125px; }
+  .quick-grid, .form-grid, .report-summary, .migration-counts { grid-template-columns: 1fr; }
+  .mailbox-admin-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mailbox-admin-identity { align-items: flex-start; }
+  .mailbox-admin-identity h3 { font-size: 21px; }
+  .admin-message-meta > div { grid-template-columns: 1fr; gap: 3px; }
+  .domain-details { padding: 13px; }
+  .catchall-controls { align-items: stretch; flex-direction: column; }
+  .catchall-controls .select { width: 100%; }
+  .section-title-row { align-items: flex-start; flex-direction: column; }
+  .dns-row { grid-template-columns: 58px 1fr; }
+  .dns-row > .icon-button { grid-column: 2; grid-row: auto; justify-self: start; }
+  .audit-event { grid-template-columns: 30px minmax(0, 1fr); }
+  .audit-event-meta { grid-column: 2; justify-items: start; }
+  .command-list > div { grid-template-columns: 1fr; gap: 3px; }
+  .backup-item { grid-template-columns: 30px minmax(0, 1fr); }
+  .backup-item > .actions { grid-column: 2; }
+}
+</style>

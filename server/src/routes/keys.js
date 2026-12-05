@@ -1,0 +1,52 @@
+import express from 'express';
+import { z } from 'zod';
+import { query } from '../db.js';
+import { asyncRoute, sendData, ApiError } from '../http.js';
+import { requireUser } from '../auth.js';
+import { sha256, randomToken } from '../security.js';
+import { audit } from '../audit.js';
+
+const router = express.Router();
+router.use(requireUser);
+
+router.get('/', asyncRoute(async (req, res) => {
+  const { rows } = await query(
+    `SELECT k.id,k.name,k.prefix,k.scopes,k.last_used_at,k.expires_at,k.revoked_at,k.created_at,m.address AS mailbox_address
+     FROM api_keys k LEFT JOIN mailboxes m ON m.id=k.mailbox_id
+     WHERE k.user_id=$1 ORDER BY k.created_at DESC`,
+    [req.session.userId]
+  );
+  sendData(res, rows);
+}));
+
+router.post('/', asyncRoute(async (req, res) => {
+  const input = z.object({
+    name: z.string().trim().min(1).max(80),
+    mailboxId: z.string().uuid().nullable().optional(),
+    scopes: z.array(z.enum(['read', 'send', 'manage'])).min(1).max(3).default(['read']),
+    expiresInDays: z.coerce.number().int().min(1).max(3650).optional()
+  }).parse(req.body || {});
+  if (input.mailboxId) {
+    const owned = await query('SELECT 1 FROM mailboxes WHERE id=$1 AND owner_user_id=$2 AND deleted_at IS NULL', [input.mailboxId, req.session.userId]);
+    if (!owned.rows[0]) throw new ApiError(403, '只能为本人邮箱创建 API Key', 'mailbox_forbidden');
+  }
+  const secret = `tm_${randomToken(32)}`;
+  const prefix = secret.slice(0, 12);
+  const { rows } = await query(
+    `INSERT INTO api_keys(user_id,mailbox_id,name,prefix,key_hash,scopes,expires_at)
+     VALUES($1,$2,$3,$4,$5,$6::jsonb,now()+($7 || ' days')::interval)
+     RETURNING id,name,prefix,scopes,expires_at,created_at`,
+    [req.session.userId, input.mailboxId || null, input.name, prefix, sha256(secret), JSON.stringify([...new Set(input.scopes)]), String(input.expiresInDays || 365)]
+  );
+  await audit(req, 'api_key.create', { targetType: 'api_key', targetId: rows[0].id, metadata: { name: input.name, scopes: input.scopes, mailboxId: input.mailboxId || null } });
+  sendData(res, { ...rows[0], key: secret, warning: '密钥只显示一次，请立即妥善保存。' }, 201);
+}));
+
+router.delete('/:id', asyncRoute(async (req, res) => {
+  const { rows } = await query('UPDATE api_keys SET revoked_at=now() WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL RETURNING id', [req.params.id, req.session.userId]);
+  if (!rows[0]) throw new ApiError(404, 'API Key 不存在或已撤销', 'not_found');
+  await audit(req, 'api_key.revoke', { targetType: 'api_key', targetId: req.params.id });
+  sendData(res, { revoked: true });
+}));
+
+export default router;

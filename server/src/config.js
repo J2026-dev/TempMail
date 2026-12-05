@@ -1,0 +1,61 @@
+import 'dotenv/config';
+import path from 'node:path';
+
+function bool(value, fallback = false) {
+  if (value === undefined) return fallback;
+  return ['1', 'true', 'yes', 'on'].includes(String(value).toLowerCase());
+}
+function int(value, fallback) {
+  const n = Number.parseInt(value ?? '', 10);
+  return Number.isFinite(n) ? n : fallback;
+}
+function cleanDomain(value) {
+  return String(value || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/\.$/, '');
+}
+export const config = {
+  env: process.env.NODE_ENV || 'development',
+  isProduction: process.env.NODE_ENV === 'production',
+  port: int(process.env.PORT, 3000),
+  smtpPort: int(process.env.SMTP_PORT, 2525),
+  smtpHost: process.env.SMTP_HOST || '0.0.0.0',
+  smtpBanner: process.env.SMTP_BANNER || 'Temp Mail ESMTP ready',
+  databaseUrl: process.env.DATABASE_URL || 'postgres://tempmail:tempmail@localhost:5432/tempmail',
+  publicUrl: (process.env.PUBLIC_URL || 'http://localhost:3000').replace(/\/$/, ''),
+  appName: process.env.APP_NAME || 'Temp Mail',
+  webDomain: cleanDomain(process.env.WEB_DOMAIN || ''),
+  defaultDomain: cleanDomain(process.env.DEFAULT_DOMAIN || ''),
+  mailDomain: cleanDomain(process.env.MAIL_DOMAIN || process.env.DEFAULT_DOMAIN || ''),
+  smtpHostname: cleanDomain(process.env.SMTP_HOSTNAME || ''),
+  publicIp: String(process.env.PUBLIC_IP || '').trim(),
+  adminEmail: (process.env.ADMIN_EMAIL || 'admin@localhost').trim().toLowerCase(),
+  adminPassword: process.env.ADMIN_PASSWORD || '',
+  masterKey: process.env.MASTER_KEY || '',
+  sessionTtlHours: Math.max(1, Math.min(int(process.env.SESSION_TTL_HOURS, 24 * 7), 24 * 365)),
+  trustProxy: bool(process.env.TRUST_PROXY, true),
+  webRoot: path.resolve(process.env.WEB_ROOT || '../web/dist'),
+  backupDir: path.resolve(process.env.BACKUP_DIR || './backups'),
+  migrationDir: path.resolve(process.env.MIGRATION_DIR || path.join(process.env.BACKUP_DIR || './backups', '.migration')),
+  uploadDir: path.resolve(process.env.UPLOAD_DIR || './uploads'),
+  maxUploadMb: Math.max(1, Math.min(int(process.env.MAX_UPLOAD_MB, 30), 1024)),
+  logLevel: process.env.LOG_LEVEL || 'info',
+  smtpTlsKeyPath: process.env.SMTP_TLS_KEY_PATH || '',
+  smtpTlsCertPath: process.env.SMTP_TLS_CERT_PATH || '',
+  smtpTlsRejectUnauthorized: bool(process.env.SMTP_TLS_REJECT_UNAUTHORIZED, true),
+  adminIpAllowlist: (process.env.ADMIN_IP_ALLOWLIST || '').split(',').map((x) => x.trim()).filter(Boolean),
+  trustedProxyIps: (process.env.TRUSTED_PROXY_IPS || '').split(',').map((x) => x.trim()).filter(Boolean),
+  version: '1.0.0'
+};
+
+export function validateConfig() {
+  const problems = [];
+  if (!process.env.DATABASE_URL) problems.push('DATABASE_URL 未设置');
+  if (!process.env.MASTER_KEY) problems.push('MASTER_KEY 未设置');
+  else {
+    try {
+      if (Buffer.from(process.env.MASTER_KEY, 'base64').length !== 32) problems.push('MASTER_KEY 必须是 32 字节 Base64');
+    } catch { problems.push('MASTER_KEY 格式无效'); }
+  }
+  if (config.isProduction && !/^https:\/\//.test(config.publicUrl)) problems.push('生产环境 PUBLIC_URL 必须为 HTTPS');
+  if (config.isProduction && !config.defaultDomain) problems.push('DEFAULT_DOMAIN 未设置');
+  return problems;
+}

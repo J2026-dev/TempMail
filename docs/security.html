@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Temp Mail 安全设计与代码审计摘要：身份、会话、HTTP、上传、邮件、备份、迁移和残余风险。">
+  <title>安全设计 · Temp Mail 文档</title>
+  <link rel="stylesheet" href="assets/docs.css">
+</head>
+<body>
+<a class="skip-link" href="#main">跳到正文</a>
+<header class="topbar">
+  <a class="brand" href="index.html"><span class="brand-mark">TM</span><span>Temp Mail<small>SELF-HOSTED POST</small></span></a>
+  <div class="top-actions">
+    <a class="hide-mobile" href="https://github.com/J2026-dev/TempMail">GitHub</a>
+    <a class="hide-mobile" href="quick-start.html">部署指南</a>
+    <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-label="打开文档导航">☰</button>
+  </div>
+</header>
+<div class="shell">
+  <aside class="sidebar" data-docs-nav></aside>
+  <main class="doc-main" id="main"><article class="doc-content">
+    <p class="eyebrow">SECURITY · AUDIT · KNOWN LIMITS</p>
+    <h1>安全设计</h1>
+    <p class="lead">项目按自托管邮局的威胁模型设计：保护账户、邮箱权限、管理操作、备份恢复和上传边界。但代码审计不等于渗透测试，也不代表部署后自动安全。</p>
+
+    <div class="warning"><div><strong>没有“绝对安全”。</strong>域名信誉、主机安全、第三方 AI、Telegram Token、DNS 账户和备份密钥都由部署者共同承担责任。本文档记录设计边界与残余风险。</div></div>
+
+    <h2>1. 身份与会话</h2>
+    <ul>
+      <li>用户与邮箱密码使用 scrypt 加盐哈希；兼容的旧 SHA-256 在成功登录后升级。</li>
+      <li>会话令牌只以哈希形式存储在数据库。</li>
+      <li>Cookie 使用 <code>HttpOnly</code>、<code>SameSite=Lax</code>，生产环境启用 <code>Secure</code>。</li>
+      <li>写操作同时校验 Origin 与 CSRF Token。</li>
+      <li>恢复数据库后强制清除全部登录会话。</li>
+      <li>管理员 IP allowlist 可按需启用。</li>
+    </ul>
+
+    <h2>2. HTTP 与站点门禁</h2>
+    <ul>
+      <li>CSP、HSTS、<code>X-Frame-Options</code>、<code>nosniff</code>、Referrer Policy 与 Permissions Policy。</li>
+      <li>登录、API、Bot 命令和发信均有频率限制。</li>
+      <li>私密站点使用独立密码页面和 7 天站点会话 Cookie，不依赖浏览器原生 Basic Auth。</li>
+      <li>修改或关闭私密站点密码会使现有站点访问会话失效。</li>
+      <li>外部 HTML 邮件经过清洗，默认阻止远程追踪图片。</li>
+    </ul>
+
+    <h2>3. 上传与 Multipart</h2>
+    <ul>
+      <li>附件与发信 Multipart 路由在读取上传内容前检查邮箱状态和写权限。</li>
+      <li>限制 <code>Content-Length</code>、单文件大小、文件数、字段数、multipart parts 和上传并发。</li>
+      <li>Caddy 同步设置 <code>request_body max_size</code>。</li>
+      <li>Node HTTP Server 设置 header、request 和 keep-alive 超时，降低慢速请求占用。</li>
+    </ul>
+
+    <h2>4. 邮件与出站网络</h2>
+    <ul>
+      <li>SMTP 入站限制邮件大小，附件落盘使用受控命名。</li>
+      <li>外部投递前解析 MX，并拒绝私网、回环、链路本地、元数据和保留地址。</li>
+      <li>WebDAV 目标解析后校验地址，并禁止重定向。</li>
+      <li>AI Base URL 只允许 HTTPS 公网地址，解析后固定公网连接地址，降低 SSRF 与 DNS rebinding 风险。</li>
+      <li>Telegram AI 摘要把系统提示与邮件正文隔离，邮件内容不会成为高优先级指令。</li>
+      <li>外发邮件使用域名 DKIM 私钥签名，生产环境默认验证目标 TLS 证书。</li>
+    </ul>
+
+    <h2>5. 权限与地址唯一性</h2>
+    <ul>
+      <li>数据库 <code>address_claims</code> 统一主邮箱与别名命名空间，触发器阻止跨表抢占。</li>
+      <li>成员权限区分读写与管理；只有管理权限可修改邮箱策略。</li>
+      <li>账户 API Key 与邮箱 API Key 每次请求都会重新检查所有者、成员资格、发件权限、状态与有效期。</li>
+      <li>过期或停用邮箱不会出现在可访问邮箱列表中。</li>
+      <li>邮件标签查询始终同时限定 <code>mailbox_id</code>，避免跨邮箱数据泄露。</li>
+    </ul>
+
+    <h2>6. 备份与迁移</h2>
+    <ul>
+      <li>V2 备份使用自包含信封头与 <code>MASTER_KEY</code> HMAC。</li>
+      <li>v1 清单同样必须签名；无签名清单不能通过界面自动恢复。</li>
+      <li>AES-256-GCM 加密，密钥由 scrypt 从密码和随机盐派生。</li>
+      <li>恢复使用固定的 <code>pg_restore</code> 安全参数，并在单事务内完成，失败整体回滚。</li>
+      <li>恢复前自动创建安全快照；快照失败则中止。</li>
+      <li>SQLite 迁移启用 authorizer，拒绝扩展加载、ATTACH、危险 PRAGMA、触发器和危险函数。</li>
+      <li>迁移与恢复临时文件使用随机名称，流程结束后清理。</li>
+    </ul>
+
+    <h2>7. 容器与密钥</h2>
+    <ul>
+      <li>应用和 Caddy 使用只读根文件系统。</li>
+      <li>应用丢弃全部 Linux capabilities。</li>
+      <li>TLS 同步容器只增加 CHOWN 与 DAC_OVERRIDE。</li>
+      <li>数据库、备份、上传和证书使用命名卷。</li>
+      <li>所有容器、网络和卷使用 <code>tempmail</code> 前缀。</li>
+      <li>AI Key、Bot Token 等敏感设置加密保存且不回显。</li>
+    </ul>
+
+    <h2>8. 审计已覆盖的高风险项</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>方向</th><th>结果</th></tr></thead>
+      <tbody>
+        <tr><td>备份恢复</td><td>custom dump、固定导入参数、V2 签名、AES-GCM、安全快照与单事务恢复。</td></tr>
+        <tr><td>地址命名空间</td><td>数据库触发器统一主邮箱与别名，应用预检不再作为安全边界。</td></tr>
+        <tr><td>Agent API</td><td>每次请求重新校验所有者、成员、写权限、有效期和域名状态。</td></tr>
+        <tr><td>Multipart</td><td>进入 Multer 前鉴权，并限制请求体、文件、parts、并发与超时。</td></tr>
+        <tr><td>标签隔离</td><td>读取、更新、删除都限定邮箱归属并在事务中锁定。</td></tr>
+        <tr><td>迁移输入</td><td>不可信 SQLite 文件在受限 authorizer 下处理。</td></tr>
+        <tr><td>站点门禁</td><td>独立密码页、7 天站点会话、修改后统一注销。</td></tr>
+      </tbody>
+    </table></div>
+
+    <h2>9. 残余风险</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>风险</th><th>现实影响</th><th>建议</th></tr></thead>
+      <tbody>
+        <tr><td>主机被攻陷</td><td>应用级防护无法阻止 root 读取数据库、密钥和内存。</td><td>及时打补丁、禁用密码 SSH、使用防火墙与最小权限。</td></tr>
+        <tr><td>开放注册/匿名创建</td><td>可能被滥用于垃圾邮件或消耗磁盘。</td><td>生产环境关闭不必要入口，设置限额、有效期和发件权限。</td></tr>
+        <tr><td>25 端口或 PTR 未配置</td><td>能收信但发信失败，或投递进入垃圾箱。</td><td>完成 SPF、DKIM、DMARC、PTR 和 IP 信誉治理。</td></tr>
+        <tr><td>第三方 AI</td><td>邮件正文会离开本机，受服务商日志和隐私政策约束。</td><td>使用可信中转、最小化上下文，敏感邮件禁用 AI。</td></tr>
+        <tr><td>Telegram Token 泄露</td><td>攻击者可控制 Bot、读取命令和通知。</td><td>BotFather 撤销并轮换，限制私聊和白名单。</td></tr>
+        <tr><td>备份密钥丢失</td><td>签名校验或加密恢复无法完成，没有后门。</td><td>离线保存 <code>MASTER_KEY</code>、备份密码和 <code>.env</code>。</td></tr>
+        <tr><td>未包含附件/证书卷</td><td>只恢复数据库会缺少附件或 Caddy 证书。</td><td>按灾难恢复文档同时保存卷和证书目录。</td></tr>
+        <tr><td>未做外部渗透测试</td><td>代码测试不能证明所有路径安全。</td><td>上线前做独立审计、依赖扫描和真实攻击面测试。</td></tr>
+      </tbody>
+    </table></div>
+
+    <h2>10. 上线前安全检查</h2>
+    <div class="steps">
+      <li>修改默认管理员密码，关闭测试账号。</li>
+      <li>关闭匿名创建与公开注册，或设置严格额度。</li>
+      <li>启用 HTTPS、HSTS、私密站点门禁和管理员 IP allowlist（按需）。</li>
+      <li>轮换 <code>MASTER_KEY</code> 前评估旧备份兼容性；生成后不要随意更换。</li>
+      <li>保存一次已成功恢复演练的 V2 备份到异地。</li>
+      <li>检查 Telegram 白名单、全局转发和 AI Key 权限。</li>
+      <li>执行 <code>npm test</code>、<code>npm run check:modules</code>、<code>npm run build</code> 和 <code>npm audit --omit=dev</code>。</li>
+      <li>监控磁盘、发件队列、失败登录、25 端口和证书续期。</li>
+    </div>
+
+    <div class="note"><div><strong>报告安全问题：</strong>请勿在公开 Issue 中粘贴 Token、密码、备份文件或可利用细节。先通过仓库维护者提供的私密渠道联系，并附带版本、复现步骤和影响范围。</div></div>
+    <p>完整审计和残余风险见 <a href="https://github.com/J2026-dev/TempMail/blob/main/docs/security.md">docs/security.md</a>。</p>
+
+    <div class="pager-links"><a href="migration.html">← Cloudflare 迁移</a><a href="faq.html">下一篇：常见问题 →</a></div>
+    <footer class="footer">Temp Mail · <a href="https://github.com/J2026-dev/TempMail">GitHub 仓库</a></footer>
+  </article></main>
+</div>
+<script src="assets/docs.js"></script>
+</body>
+</html>

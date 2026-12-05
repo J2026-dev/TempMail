@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Temp Mail DNS、MX、SPF、DKIM、DMARC、PTR 与自动 HTTPS 配置指南。">
+  <title>DNS 与 HTTPS · Temp Mail 文档</title>
+  <link rel="stylesheet" href="assets/docs.css">
+</head>
+<body>
+<a class="skip-link" href="#main">跳到正文</a>
+<header class="topbar">
+  <a class="brand" href="index.html"><span class="brand-mark">TM</span><span>Temp Mail<small>SELF-HOSTED POST</small></span></a>
+  <div class="top-actions">
+    <a class="hide-mobile" href="https://github.com/J2026-dev/TempMail">GitHub</a>
+    <a class="hide-mobile" href="quick-start.html">部署指南</a>
+    <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-label="打开文档导航">☰</button>
+  </div>
+</header>
+<div class="shell">
+  <aside class="sidebar" data-docs-nav></aside>
+  <main class="doc-main" id="main"><article class="doc-content">
+    <p class="eyebrow">DNS · TLS · DELIVERABILITY</p>
+    <h1>DNS 与 HTTPS</h1>
+    <p class="lead">最容易配错的地方不是“域名不够多”，而是把邮箱域名、网页域名和 SMTP 主机名混成了一个名字。下面以通用示例 <code>example.com</code> 与 <code>mail.example.com</code> 说明。</p>
+
+    <div class="warning"><div><strong>先记住一句话：</strong>邮箱地址是 <code>name@example.com</code>，网页是 <code>https://mail.example.com</code>。因此 MX 记录要配置在邮箱域名 <code>example.com</code> 上，值为 <code>10 mail.example.com</code>。</div></div>
+
+    <h2>1. 三个名字分别是什么</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>名称</th><th>本站示例</th><th>用途</th></tr></thead>
+      <tbody>
+        <tr><td>邮箱域名 <code>MAIL_DOMAIN</code></td><td><code>example.com</code></td><td>生成 <code>user@example.com</code> 地址。MX、SPF、DKIM、DMARC 都围绕它配置。</td></tr>
+        <tr><td>网页域名 <code>WEB_DOMAIN</code></td><td><code>mail.example.com</code></td><td>浏览器访问、API、登录和管理后台。Caddy 为它申请 HTTPS。</td></tr>
+        <tr><td>SMTP 主机名 <code>SMTP_HOSTNAME</code></td><td><code>mail.example.com</code></td><td>MX 目标、STARTTLS 证书名、HELO 主机名和推荐 PTR/rDNS 值。</td></tr>
+      </tbody>
+    </table></div>
+    <p>网页域名可以换成完全不同的名字，例如 <code>web.example.net</code>；邮件地址仍可使用 <code>@example.com</code>。只要安装器分别填写正确，三者无需相同。</p>
+
+    <h2>2. 本站实际记录</h2>
+    <p>假设 VPS 公网 IPv4 为 <code>203.0.113.10</code>，在 Cloudflare、DNSPod 等“相对名称”面板填写：</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>类型</th><th>名称/主机</th><th>优先级</th><th>内容/目标</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>A</td><td><code>mail</code></td><td>—</td><td><code>203.0.113.10</code></td><td>解析为 <code>mail.example.com</code>，供网页与 SMTP 使用。</td></tr>
+        <tr><td>MX</td><td><code>@</code></td><td><code>10</code></td><td><code>mail.example.com</code></td><td>把 <code>example.com</code> 的来信交给本机。</td></tr>
+        <tr><td>TXT</td><td><code>@</code></td><td>—</td><td><code>v=spf1 a mx ~all</code></td><td>声明本机发信授权。</td></tr>
+        <tr><td>TXT</td><td><code>tempmail._domainkey</code></td><td>—</td><td><code>v=DKIM1; k=rsa; p=后台公钥</code></td><td>安装后在后台复制完整公钥。</td></tr>
+        <tr><td>TXT</td><td><code>_dmarc</code></td><td>—</td><td><code>v=DMARC1; p=quarantine; rua=mailto:postmaster@example.com</code></td><td>建议先观察，再逐步收紧策略。</td></tr>
+      </tbody>
+    </table></div>
+
+    <div class="note"><div><strong>MX 的目标不是 VPS IP。</strong>MX 值通常应写成邮件服务器主机名。只有当 A/AAAA 记录能把该主机名解析到本机时，其他邮件服务器才能找到你。</div></div>
+
+    <h2>3. 面板要求完整域名时</h2>
+    <pre><code>A     mail.example.com                     203.0.113.10
+MX    example.com                          10 mail.example.com
+TXT   example.com                          "v=spf1 a mx ~all"
+TXT   tempmail._domainkey.example.com      "v=DKIM1; k=rsa; p=..."
+TXT   _dmarc.example.com                   "v=DMARC1; p=quarantine; ..."</code></pre>
+    <p>记录值末尾的 <code>.</code> 表示绝对域名。部分面板会自动补点，不需要重复填写。</p>
+
+    <h2>4. Cloudflare 特别注意</h2>
+    <div class="warning"><div><strong>SMTP 主机名必须 DNS only。</strong>承载 MX 目标的 <code>mail</code> 记录不能开启橙色云代理，否则 25 端口邮件无法直接到达 VPS。Cloudflare Email Routing 也应关闭；它会把 MX 改到 Cloudflare 自己的服务器。</div></div>
+    <ul>
+      <li><strong>网页域名</strong>可以开启 Cloudflare 代理；如果不确定，先设为 DNS only 完成证书签发。</li>
+      <li><strong>SMTP 主机名 / MX 目标</strong>必须为 DNS only。</li>
+      <li>如果网页域名与 SMTP 主机名相同，必须优先满足邮件投递，即 DNS only。</li>
+      <li>不要在 Cloudflare 开启 Email Routing，否则 MX 会被接管。</li>
+      <li>Cloudflare 的代理不会转发 TCP 25 入站或出站投递。</li>
+    </ul>
+
+    <h2>5. 网页域名与邮箱域名不同</h2>
+    <p>例如页面使用 <code>web.example.net</code>，邮件使用 <code>example.com</code>：</p>
+    <pre><code>A     web.example.net       VPS 公网 IPv4
+A     mail.example.com      VPS 公网 IPv4
+MX    example.com           10 mail.example.com
+TXT   example.com           "v=spf1 a mx ~all"
+TXT   tempmail._domainkey.example.com  "v=DKIM1; k=rsa; p=..."
+TXT   _dmarc.example.com    "v=DMARC1; p=quarantine; ..."
+PTR   VPS IP                mail.example.com</code></pre>
+    <p>安装时分别填写：邮箱域名 <code>example.com</code>、网页域名 <code>web.example.net</code>、SMTP 主机名 <code>mail.example.com</code>。不要把网页域名误填成邮箱域名，除非你确实希望邮件地址使用网页域名。</p>
+
+    <h2>6. PTR / rDNS</h2>
+    <p>PTR 通常不能在域名 DNS 面板设置，需要登录 VPS 服务商控制台：</p>
+    <pre><code>203.0.113.10  →  mail.example.com</code></pre>
+    <p>公网 IP 的 PTR 应与 <code>SMTP_HOSTNAME</code> 一致，且该主机名的 A/AAAA 能正向解析回同一 IP。正向与反向不一致会降低大型邮箱服务商的信任度。</p>
+
+    <h2>7. 端口与自动证书</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>方向</th><th>端口</th><th>用途</th></tr></thead>
+      <tbody>
+        <tr><td>入站</td><td><code>25/TCP</code></td><td>接收其他邮件服务器投递。</td></tr>
+        <tr><td>入站</td><td><code>80/TCP</code></td><td>ACME HTTP 验证与跳转 HTTPS。</td></tr>
+        <tr><td>入站</td><td><code>443/TCP</code></td><td>网页、API、HTTPS。</td></tr>
+        <tr><td>入站</td><td><code>443/UDP</code></td><td>HTTP/3，可选但推荐。</td></tr>
+        <tr><td>出站</td><td><code>25/TCP</code></td><td>向其他邮件服务器投递。</td></tr>
+      </tbody>
+    </table></div>
+    <p>Caddy 会为网页域名和 SMTP 主机名自动申请、续期证书。TLS 同步容器再把证书交给应用用于 SMTP STARTTLS。</p>
+    <pre><code>tempmail https
+tempmail diagnose
+tempmail status</code></pre>
+
+    <h2>8. 验证命令</h2>
+    <pre><code>dig +short A mail.example.com
+dig +short MX example.com
+dig +short TXT example.com
+dig +short TXT tempmail._domainkey.example.com
+dig +short TXT _dmarc.example.com
+openssl s_client -connect mail.example.com:443 -servername mail.example.com</code></pre>
+    <p>推荐从外部网络测试 25 端口：</p>
+    <pre><code>nc -vz mail.example.com 25
+openssl s_client -starttls smtp -connect mail.example.com:25 -servername mail.example.com</code></pre>
+    <div class="success"><div><strong>正确状态示例：</strong><code>dig +short MX example.com</code> 返回 <code>10 mail.example.com.</code>；<code>https://mail.example.com</code> 返回有效证书；SMTP STARTTLS 握手成功。</div></div>
+    <p>完整的服务商字段说明和排障见 <a href="https://github.com/J2026-dev/TempMail/blob/main/docs/dns.md">docs/dns.md</a>。</p>
+
+    <div class="pager-links"><a href="features.html">← 功能一览</a><a href="telegram.html">下一篇：Telegram 与 AI →</a></div>
+    <footer class="footer">Temp Mail · <a href="https://github.com/J2026-dev/TempMail">GitHub 仓库</a></footer>
+  </article></main>
+</div>
+<script src="assets/docs.js"></script>
+</body>
+</html>

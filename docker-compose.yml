@@ -1,0 +1,151 @@
+name: tempmail
+
+services:
+  tempmail-db:
+    image: postgres:15-alpine
+    container_name: tempmail-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?请在 .env 设置 POSTGRES_ADMIN_PASSWORD}
+      POSTGRES_DB: postgres
+      TEMPMAIL_DB_PASSWORD: ${DB_PASSWORD:?请在 .env 设置 DB_PASSWORD}
+    volumes:
+      - tempmail_pgdata:/var/lib/postgresql/data
+      - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - tempmail-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d tempmail"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+
+  tempmail-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tempmail-app:1.0.0
+    container_name: tempmail-app
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgres://tempmail:${DB_PASSWORD:?请在 .env 设置 DB_PASSWORD}@tempmail-db:5432/tempmail
+      WEB_ROOT: /app/web/dist
+      BACKUP_DIR: /app/backups
+      MIGRATION_DIR: /app/backups/.migration
+      UPLOAD_DIR: /app/uploads
+      SMTP_TLS_KEY_PATH: /run/tempmail-tls/tls.key
+      SMTP_TLS_CERT_PATH: /run/tempmail-tls/tls.crt
+    depends_on:
+      tempmail-db:
+        condition: service_healthy
+    ports:
+      - "${SMTP_HOST_PORT:-25}:2525"
+    volumes:
+      - tempmail_backups:/app/backups
+      - tempmail_uploads:/app/uploads
+      - tempmail_smtp_tls:/run/tempmail-tls:ro
+    networks:
+      - tempmail-net
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 45s
+    stop_grace_period: 30s
+
+  tempmail-caddy:
+    image: caddy:2.10-alpine
+    container_name: tempmail-caddy
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/opt/tempmail/caddy-entrypoint.sh"]
+    environment:
+      WEB_DOMAIN: ${WEB_DOMAIN:?请在 .env 设置 WEB_DOMAIN}
+      SMTP_HOSTNAME: ${SMTP_HOSTNAME:?请在 .env 设置 SMTP_HOSTNAME}
+      ACME_EMAIL: ${ACME_EMAIL:?请在 .env 设置 ACME_EMAIL}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-30}
+    depends_on:
+      tempmail-app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./docker/caddy-entrypoint.sh:/opt/tempmail/caddy-entrypoint.sh:ro
+      - tempmail_caddy_data:/data
+      - tempmail_caddy_config:/config
+    networks:
+      - tempmail-net
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+
+  tempmail-tls-sync:
+    image: alpine:3.21
+    container_name: tempmail-tls-sync
+    restart: unless-stopped
+    command: ["/bin/sh", "/opt/tempmail/tls-sync.sh"]
+    environment:
+      WEB_DOMAIN: ${WEB_DOMAIN:?请在 .env 设置 WEB_DOMAIN}
+      SMTP_HOSTNAME: ${SMTP_HOSTNAME:?请在 .env 设置 SMTP_HOSTNAME}
+      CADDY_DATA_DIR: /caddy-data
+      TLS_OUTPUT_DIR: /run/tempmail-tls
+      APP_UID: "10001"
+      APP_GID: "10001"
+    depends_on:
+      tempmail-caddy:
+        condition: service_started
+    volumes:
+      - ./docker/tls-sync.sh:/opt/tempmail/tls-sync.sh:ro
+      - tempmail_caddy_data:/caddy-data:ro
+      - tempmail_smtp_tls:/run/tempmail-tls
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 10s
+
+networks:
+  tempmail-net:
+    name: tempmail-net
+    driver: bridge
+
+volumes:
+  tempmail_pgdata:
+    name: tempmail_pgdata
+  tempmail_backups:
+    name: tempmail_backups
+  tempmail_uploads:
+    name: tempmail_uploads
+  tempmail_smtp_tls:
+    name: tempmail_smtp_tls
+  tempmail_caddy_data:
+    name: tempmail_caddy_data
+  tempmail_caddy_config:
+    name: tempmail_caddy_config

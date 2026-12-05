@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Temp Mail 常见问题：安装、DNS、证书、25 端口、管理员密码、Telegram、AI、备份、迁移和升级。">
+  <title>常见问题 · Temp Mail 文档</title>
+  <link rel="stylesheet" href="assets/docs.css">
+</head>
+<body>
+<a class="skip-link" href="#main">跳到正文</a>
+<header class="topbar">
+  <a class="brand" href="index.html"><span class="brand-mark">TM</span><span>Temp Mail<small>SELF-HOSTED POST</small></span></a>
+  <div class="top-actions">
+    <a class="hide-mobile" href="https://github.com/J2026-dev/TempMail">GitHub</a>
+    <a class="hide-mobile" href="quick-start.html">部署指南</a>
+    <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-label="打开文档导航">☰</button>
+  </div>
+</header>
+<div class="shell">
+  <aside class="sidebar" data-docs-nav></aside>
+  <main class="doc-main" id="main"><article class="doc-content">
+    <p class="eyebrow">FAQ · TROUBLESHOOTING</p>
+    <h1>常见问题</h1>
+    <p class="lead">先确认三个域名角色、25 端口、DNS 代理状态和 <code>MASTER_KEY</code>。绝大多数安装问题都出在这四处。</p>
+
+    <h2>安装与升级</h2>
+    <h3>支持哪些系统？</h3>
+    <p>主要用于 Ubuntu 22.04/24.04 和 Debian 12 的 VPS。建议至少 2 核、2 GB 内存、20 GB 可用磁盘。</p>
+    <h3>安装目录是什么？</h3>
+    <p>默认 <code>/opt/tempmail</code>。所有容器、网络和卷使用 <code>tempmail</code> 前缀。安装器还会创建 root 快捷命令 <code>tempmail</code>。</p>
+    <h3>安装失败如何排查？</h3>
+    <pre><code>tempmail status
+tempmail logs
+tempmail diagnose
+docker compose ps
+docker compose logs --tail=200</code></pre>
+    <h3>如何升级？会删除数据吗？</h3>
+    <pre><code>tempmail update</code></pre>
+    <p>升级不会删除 PostgreSQL、备份、上传或 Caddy 卷。升级前仍建议创建备份。更新器会从独立进程执行，避免覆盖正在读取的脚本。</p>
+
+    <h2>域名与 DNS</h2>
+    <h3>网页是 mail.example.com，邮箱为什么是 name@example.com？</h3>
+    <p>它们本来就是两个配置：<code>WEB_DOMAIN</code> 决定浏览器访问地址，<code>MAIL_DOMAIN</code> 决定邮箱后缀。安装器分别询问，可完全使用不同域名。</p>
+    <h3>MX 应该写在哪？</h3>
+    <div class="warning"><div><strong>MX 名称是邮箱域名的 <code>@</code>，值是 <code>10 mail.example.com</code>。</strong>不要把 MX 值写成 VPS IP；也不要因为网页在 <code>mail.example.com</code>，就把 MX 名称写成 <code>mail</code>。</div></div>
+    <h3>Cloudflare 代理能开吗？</h3>
+    <p>SMTP 主机名和 MX 目标必须是 <strong>DNS only</strong>，不能开启橙色云代理。网页域名若与 SMTP 主机名相同，也只能使用 DNS only。Cloudflare Email Routing 必须关闭。</p>
+    <h3>DNS 改了多久生效？</h3>
+    <p>通常几分钟，缓存 TTL 长时可能需要更久。使用 <code>dig</code>、公共 DNS 和外部网络多处验证，不要只看浏览器缓存。</p>
+
+    <h2>HTTPS 与 25 端口</h2>
+    <h3>HTTPS 证书签发失败？</h3>
+    <ul>
+      <li>网页域名 A/AAAA 是否指向 VPS；</li>
+      <li>80/TCP 与 443/TCP 是否从公网可达；</li>
+      <li>Cloudflare 是否代理了需要签发的域名；</li>
+      <li>ACME 邮箱是否有效；</li>
+      <li>查看 Caddy 和 TLS 同步容器日志。</li>
+    </ul>
+    <pre><code>tempmail https
+tempmail logs caddy
+tempmail logs tls-sync</code></pre>
+    <h3>能收信但不能发信？</h3>
+    <p>检查 VPS 服务商是否封禁出站 25/TCP、PTR 是否与 <code>SMTP_HOSTNAME</code> 一致、SPF/DKIM/DMARC 是否正确，以及发件队列错误。</p>
+    <pre><code>nc -vz gmail-smtp-in.l.google.com 25
+tempmail diagnose</code></pre>
+    <h3>外部邮件无法投递到本机？</h3>
+    <p>检查入站 25/TCP、服务商安全组、MX、SMTP 主机名 A 记录是否为 DNS only，以及应用 SMTP 端口监听状态。</p>
+
+    <h2>管理员与访问</h2>
+    <h3>管理员密码忘记怎么办？</h3>
+    <pre><code>tempmail</code></pre>
+    <p>在 root 运维菜单选择“重置管理员密码”，或通过管理脚本按提示操作。不要直接修改数据库中的密码哈希。</p>
+    <h3>为什么管理员登录后首页右上角有后台入口？</h3>
+    <p>这是管理员快捷入口。普通用户不会看到。后台与前台共享登录会话，但管理接口仍会单独校验管理员角色。</p>
+    <h3>私密站点密码和邮箱密码是同一个吗？</h3>
+    <p>不是。私密站点密码保护整个网站入口，成功后获得 7 天站点访问 Cookie；邮箱密码用于登录或访问某邮箱。修改站点密码会使站点访问会话失效。</p>
+
+    <h2>Telegram 与 AI</h2>
+    <h3>匿名创建关闭后，管理员还能用 Bot 建邮箱吗？</h3>
+    <p>可以。全局 Bot 管理员和后台配置的特权 Telegram User ID 白名单仍可使用 <code>/new</code>。普通用户会收到拒绝提示。</p>
+    <h3>为什么随机邮箱不是纯随机字符？</h3>
+    <p>省略前缀时会生成 6 位小写字母和数字混合前缀，并保证至少包含一个字母和一个数字，便于阅读和减少全数字/全字母组合。</p>
+    <h3>管理员会不会收到两遍邮件？</h3>
+    <p>不会。全局管理员默认接收全部新邮件；如果同一 Chat 又绑定了具体邮箱，系统会识别并去重。</p>
+    <h3>输入 <code>/</code> 没有命令提示？</h3>
+    <p>重启应用让 Bot 重新注册 <code>setMyCommands</code>，并检查 Bot Token 与网络。命令菜单由 Telegram 客户端缓存，必要时重新打开聊天。</p>
+    <h3>AI 配置应该填什么？</h3>
+    <p>填写兼容 OpenAI 的 Base URL、模型和 Key。接口至少支持 <code>/chat/completions</code>。Pipio 等服务通常要求 Base URL 以 <code>/v1</code> 结尾，具体以服务商文档为准。</p>
+
+    <h2>邮件与界面</h2>
+    <h3>为什么没有选中邮件时右侧是空的？</h3>
+    <p>系统在有邮件时默认打开第一封；如果没有邮件或列表尚未加载，右侧显示明确的空状态，而不是留下无意义空白。</p>
+    <h3>为什么某些表格需要横向滚动？</h3>
+    <p>后台操作列较多时，表格内部允许横向滚动，避免整页溢出或按钮被截断。移动端卡片、表单和弹窗应保持在视口内。</p>
+    <h3>删除邮箱后还能恢复吗？</h3>
+    <p>可以。邮箱进入 30 天回收站，后台可按删除来源、邮件数和截止时间查看并一键恢复；Bot 也可用 <code>/trash</code> 和 <code>/restore</code>。超过保留期后不再保证恢复。</p>
+
+    <h2>备份与迁移</h2>
+    <h3>为什么换了 VPS 后旧备份无法恢复？</h3>
+    <p>V2 备份依赖同一个 <code>MASTER_KEY</code> 验签；加密备份还需要备份密码。新实例必须恢复原 <code>.env</code> 或至少保持相同 <code>MASTER_KEY</code>。</p>
+    <h3>恢复会覆盖当前数据吗？</h3>
+    <p>会。恢复前系统会尝试创建安全快照，但恢复本身仍会覆盖数据库并清除登录会话。生产环境操作前必须再次确认。</p>
+    <h3>Cloudflare 导出只选 Data 可以吗？</h3>
+    <p>不建议。请选择 <strong>Schema + Data</strong>，让迁移器识别表结构。只有 INSERT 的文件通常会缺少关键结构信息。</p>
+    <h3>迁移后发现邮件少了？</h3>
+    <p>查看预检报告中的跳过项和警告。旧版本字段、附件或平台专属设置可能无法完全映射。先在低峰期迁移并抽样核对，再切换 MX。</p>
+
+    <h2>安全与隐私</h2>
+    <h3>这项目能保证邮件不进垃圾箱吗？</h3>
+    <p>不能。自建 SMTP 的送达率取决于 IP 信誉、PTR、SPF、DKIM、DMARC、内容、退信和投诉治理。代码只能提供协议和签名能力，不能替代信誉运营。</p>
+    <h3>AI 会把邮件发到哪里？</h3>
+    <p>发送到你配置的 OpenAI 兼容服务。邮件正文会离开本机，受该服务商隐私政策约束。敏感邮件不要使用第三方 AI。</p>
+    <h3>发现安全问题怎么办？</h3>
+    <p>不要在公开 Issue 粘贴 Token、密码、备份或可利用细节。通过维护者私密渠道报告版本、复现步骤和影响范围。</p>
+
+    <div class="success"><div><strong>还有问题？</strong>先运行 <code>tempmail diagnose</code>，保存状态、日志和错误时间，再提交 Issue。不要附带真实密码、Bot Token、AI Key 或未脱敏邮件。</div></div>
+    <div class="pager-links"><a href="security.html">← 安全设计</a><a href="index.html">返回项目概览 →</a></div>
+    <footer class="footer">Temp Mail · <a href="https://github.com/J2026-dev/TempMail">GitHub 仓库</a></footer>
+  </article></main>
+</div>
+<script src="assets/docs.js"></script>
+</body>
+</html>

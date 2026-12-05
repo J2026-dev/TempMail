@@ -1,0 +1,26 @@
+{
+  "name": "@tempmail/server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "dev": "node --watch src/index.js",
+    "start": "node src/index.js",
+    "test": "node --test",
+    "check": "node --check src/index.js",
+    "check:modules": "node scripts/check-modules.js",
+    "backup": "node src/cli/backup.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "mailparser": "^3.7.2",
+    "multer": "^2.5.0",
+    "nodemailer": "^10.6.3",
+    "pg": "^8.13.1",
+    "sanitize-html": "^2.14.0",
+    "smtp-server": "^3.16.0",
+    "zod": "^4.6.7"
+  }
+}

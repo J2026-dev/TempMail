@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Temp Mail 自托管临时邮箱与轻量邮局：Docker、PostgreSQL、SMTP、Telegram Bot、AI 邮件摘要、备份恢复与 Cloudflare 迁移。">
+  <title>Temp Mail 文档</title>
+  <link rel="stylesheet" href="assets/docs.css">
+</head>
+<body>
+<a class="skip-link" href="#main">跳到正文</a>
+<header class="topbar">
+  <a class="brand" href="index.html"><span class="brand-mark">TM</span><span>Temp Mail<small>SELF-HOSTED POST</small></span></a>
+  <div class="top-actions">
+    <a class="hide-mobile" href="https://github.com/J2026-dev/TempMail">GitHub</a>
+    <a class="hide-mobile" href="quick-start.html">部署指南</a>
+    <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-label="打开文档导航">☰</button>
+  </div>
+</header>
+<div class="shell">
+  <aside class="sidebar" data-docs-nav></aside>
+  <main class="doc-main" id="main">
+    <article class="doc-content">
+      <section class="hero">
+        <div>
+          <p class="eyebrow">TEMP MAIL · SELF-HOSTED</p>
+          <h1>你的域名，<br>你的邮局。</h1>
+          <p class="lead">在 VPS 上运行一套完整、可维护的临时邮箱与轻量邮局。支持无限期邮箱、发信、Telegram、AI 摘要、管理员审计、本地与 WebDAV 备份，以及 Cloudflare Temp Email 迁移。</p>
+          <div class="badges">
+            <span class="badge">Docker Compose</span>
+            <span class="badge">PostgreSQL</span>
+            <span class="badge">Automatic HTTPS</span>
+            <span class="badge">SMTP / STARTTLS</span>
+            <span class="badge red">数据自持</span>
+          </div>
+          <p><a class="badge" href="quick-start.html">开始安装 →</a>　<a class="badge" href="features.html">查看完整功能</a></p>
+        </div>
+        <aside class="hero-card">
+          <strong>一条命令开始</strong>
+          <p>Ubuntu / Debian VPS，至少 2 核 2 GB 内存，并允许 25、80、443 端口。</p>
+          <pre><code>curl -fsSL \
+  https://raw.githubusercontent.com/J2026-dev/TempMail/main/scripts/install.sh \
+  -o /tmp/tempmail-install.sh
+bash /tmp/tempmail-install.sh</code></pre>
+        </aside>
+      </section>
+
+      <div class="note"><div><strong>网页域名与邮箱域名可以不同。</strong>例如页面使用 <code>mail.example.com</code>，邮箱地址仍然可以是 <code>name@example.com</code>。MX 记录配置在邮箱域名上，HTTPS 证书配置在网页域名上。</div></div>
+
+      <h2>它解决什么问题</h2>
+      <div class="card-grid">
+        <a class="card-link" href="features.html"><strong>临时邮箱，也能长期使用</strong><span>匿名邮箱、账户邮箱、永久邮箱、多邮箱绑定、访问密码、收信/发件权限与有效期管理。</span></a>
+        <a class="card-link" href="telegram.html"><strong>Telegram 与 AI 联动</strong><span>新邮件转发、验证码提取、多邮箱切换、Bot 创建邮箱、管理员广播与 OpenAI 兼容接口摘要。</span></a>
+        <a class="card-link" href="backup.html"><strong>可验证的备份恢复</strong><span>PostgreSQL custom dump、HMAC 完整性校验、可选 AES-256-GCM 密码加密、本地与 WebDAV 目的地。</span></a>
+        <a class="card-link" href="migration.html"><strong>从 Cloudflare 平滑迁移</strong><span>直接识别 Cloudflare D1 的 Schema + Data 网页导出，预检后导入用户、邮箱、收件和发件记录。</span></a>
+      </div>
+
+      <h2>运行架构</h2>
+      <div class="table-wrap"><table>
+        <thead><tr><th>容器</th><th>职责</th></tr></thead>
+        <tbody>
+          <tr><td><code>tempmail-caddy</code></td><td>反向代理，自动申请和续期 HTTPS 证书。</td></tr>
+          <tr><td><code>tempmail-app</code></td><td>Web/API、SMTP 收信、发信队列和 Telegram Bot。</td></tr>
+          <tr><td><code>tempmail-db</code></td><td>PostgreSQL 数据库，和项目一起部署。</td></tr>
+          <tr><td><code>tempmail-tls-sync</code></td><td>把网页证书同步给 SMTP STARTTLS 使用。</td></tr>
+        </tbody>
+      </table></div>
+
+      <h2>快速入口</h2>
+      <ol class="steps">
+        <li><strong>规划域名：</strong>分别确定邮箱域名、网页域名、SMTP/MX 主机名。</li>
+        <li><strong>运行安装器：</strong>自动安装 Docker、生成密钥、启动 PostgreSQL、应用和 Caddy。</li>
+        <li><strong>配置 DNS：</strong>添加 A、MX、SPF、DKIM、DMARC，并确认 MX 目标为 DNS only。</li>
+        <li><strong>登录后台：</strong>设置默认邮箱权限、Telegram Bot、AI 和备份策略。</li>
+      </ol>
+
+      <div class="warning"><div><strong>请优先阅读 DNS 指南。</strong>MX 记录的主机名是邮箱域名本身，目标通常是 <code>mail.你的邮箱域名</code>；不要把 MX 指向裸 IP，也不要在 Cloudflare 开启 Email Routing。</div></div>
+
+      <div class="pager-links"><span></span><a href="quick-start.html">下一篇：快速安装 →</a></div>
+      <footer class="footer">Temp Mail · <a href="https://github.com/J2026-dev/TempMail">GitHub 仓库</a> · 文档随主分支自动发布</footer>
+    </article>
+  </main>
+</div>
+<script src="assets/docs.js"></script>
+</body>
+</html>

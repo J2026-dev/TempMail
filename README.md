@@ -1,0 +1,122 @@
+# Temp Mail
+
+一个面向 VPS 自托管场景的临时邮箱与轻量邮局。项目使用 Node.js、Vue、PostgreSQL、SMTP 网关和 Caddy，支持网页收发信、Telegram Bot、管理员后台、Cloudflare Temp Email 迁移、定时备份和一键部署。
+
+> 仓库：<https://github.com/J2026-dev/TempMail>
+> 文档站：<https://j2026-dev.github.io/TempMail/>
+
+## 功能
+
+- 临时邮箱：匿名创建、账户创建、自定义前缀、有效期、密码登录、别名和成员协作。
+- 邮件：收件箱、搜索、星标、附件、回复、转发、草稿、发件箱和本地/外部投递。
+- 邮局：自有 SMTP 出站投递、DKIM 签名、STARTTLS、SPF/DMARC 指引、入站 25 端口。
+- Telegram：绑定邮箱、新建临时/永久邮箱、查看收件箱和验证码、发送邮件、AI 邮件摘要、管理员全局转发与去重。
+- 管理后台：域名、DNS 检查、用户、邮箱收发信与发件权限、队列、审计日志、系统设置、OpenAI 兼容 AI 配置和私密站点门禁。
+- 安全性：scrypt 密码哈希、CSRF/Origin 校验、限流、CSP、上传限制、审计日志、邮件 HTML 清洗和 AI/WebDAV 出站地址校验。
+- 备份：本地或 WebDAV、自动计划、AES-256-GCM 加密、SHA-256 清单校验、一键恢复。
+- 迁移：支持 Cloudflare Temp Email 的 SQLite、SQL 和 JSON 导出，包括 Dashboard 的 D1“Schema + Data”网页导出；先预检再导入。
+- 部署：Docker Compose、PostgreSQL、Caddy 自动 HTTPS、UFW 检测、`tempmail-*` 资源前缀。
+
+## 架构
+
+| 服务 | 作用 |
+| --- | --- |
+| `tempmail-caddy` | 反向代理、自动申请和续期 HTTPS 证书 |
+| `tempmail-app` | Web/API、SMTP 收信和发件队列 |
+| `tempmail-db` | PostgreSQL 数据库 |
+| `tempmail-tls-sync` | 将 Caddy 证书同步给 SMTP STARTTLS |
+
+所有容器、网络和卷均使用 `tempmail` 前缀。
+
+## 一键安装
+
+仅支持 Ubuntu/Debian，使用 root 执行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/J2026-dev/TempMail/main/scripts/install.sh -o /tmp/tempmail-install.sh
+bash /tmp/tempmail-install.sh
+```
+
+安装器会引导填写：
+
+- 邮箱域名，例如 `example.com`
+- 网页域名，例如 `mail.example.com`
+- SMTP/证书主机名，例如 `mail.example.com`
+- VPS 公网 IPv4
+- 证书通知邮箱和管理员登录邮箱
+
+默认安装目录为 `/opt/tempmail`。安装完成后会显示 DKIM 公钥、管理员账号和 DNS 配置。首次登录后请立即在管理后台完成域名与邮件设置。
+
+完整的 DNS、端口、Cloudflare 和首次安装说明见 [部署文档](docs/install.md)。
+
+## 域名说明
+
+- `WEB_DOMAIN`：浏览器访问地址，例如 `mail.example.com`。
+- `MAIL_DOMAIN`：可创建临时邮箱的邮件域名，例如 `example.com`。
+- `DEFAULT_DOMAIN`：新邮箱默认使用的邮件域名，通常与 `MAIL_DOMAIN` 相同。
+- `SMTP_HOSTNAME`：MX 指向、STARTTLS 证书和 HELO 使用的主机名，例如 `mail.example.com`。
+- `PUBLIC_URL`：应用的 HTTPS 公网地址，通常为 `https://$WEB_DOMAIN`。
+
+网页域名和邮箱域名可以完全不同。修改域名可运行：
+
+```bash
+cd /opt/tempmail
+./scripts/manage.sh domain mail.example.com example.com mail.example.com
+```
+
+## 常用命令
+
+安装器会创建 root 快捷命令 `tempmail`。直接运行会打开交互式运维菜单：
+
+```bash
+tempmail
+tempmail status
+tempmail logs
+tempmail diagnose
+tempmail https
+tempmail update
+tempmail backup create local
+tempmail backup create webdav
+tempmail backup restore tempmail-20261202T030000Z.tmbackup
+```
+
+也可以进入安装目录后运行 `./scripts/manage.sh`：
+
+```bash
+cd /opt/tempmail
+./scripts/manage.sh status
+```
+
+## 必要端口
+
+- 入站：`25/TCP`、`80/TCP`、`443/TCP`、`443/UDP`
+- 出站：`25/TCP`
+
+多数云厂商默认封禁入站或出站 25 端口，需要先在服务商控制台申请解封。PTR/rDNS 也必须在 VPS 服务商处设置。
+
+## 文档
+
+在线文档：<https://j2026-dev.github.io/TempMail/>
+
+- [安装、HTTPS 与首次配置](docs/install.md)
+- [DNS 与邮件送达](docs/dns.md)
+- [Cloudflare Temp Email 迁移](docs/migration-cloudflare.md)
+- [备份与恢复](docs/backup-restore.md)
+- [Telegram Bot](docs/telegram.md)
+- [安全审计与残余风险](docs/security.md)
+- [后续路线图](docs/roadmap.md)
+
+## 开发
+
+```bash
+npm ci
+npm test
+npm run check:modules
+npm run build
+```
+
+本地开发需要 PostgreSQL。生产环境必须使用 HTTPS、随机密钥和受限防火墙。
+
+## 许可与使用边界
+
+本项目用于个人或组织自建的临时邮件服务。部署者需要自行承担域名信誉、垃圾邮件治理、数据合规、日志留存和所在地区法律法规要求。请勿用于群发垃圾邮件、钓鱼、欺诈或规避平台规则。

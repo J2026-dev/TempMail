@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="从 Cloudflare Temp Email 迁移到 Temp Mail：D1 网页导出、Wrangler、SQLite、JSON、预检与回滚。">
+  <title>Cloudflare 迁移 · Temp Mail 文档</title>
+  <link rel="stylesheet" href="assets/docs.css">
+</head>
+<body>
+<a class="skip-link" href="#main">跳到正文</a>
+<header class="topbar">
+  <a class="brand" href="index.html"><span class="brand-mark">TM</span><span>Temp Mail<small>SELF-HOSTED POST</small></span></a>
+  <div class="top-actions">
+    <a class="hide-mobile" href="https://github.com/J2026-dev/TempMail">GitHub</a>
+    <a class="hide-mobile" href="quick-start.html">部署指南</a>
+    <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-label="打开文档导航">☰</button>
+  </div>
+</header>
+<div class="shell">
+  <aside class="sidebar" data-docs-nav></aside>
+  <main class="doc-main" id="main"><article class="doc-content">
+    <p class="eyebrow">MIGRATION FROM CLOUDFLARE TEMP EMAIL</p>
+    <h1>从 Cloudflare 迁移</h1>
+    <p class="lead">不用手写 SQL。Temp Mail 可以识别 Cloudflare Dashboard 导出的 D1“Schema + Data”SQL，也支持 Wrangler SQL、SQLite 数据库和结构化 JSON。</p>
+
+    <div class="note"><div><strong>先预检，再导入。</strong>迁移页会统计用户、邮箱、收件、发件、跳过项和警告。不要直接在生产实例上首次尝试未知导出文件。</div></div>
+
+    <h2>1. 支持的文件</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>格式</th><th>扩展名</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>Cloudflare 网页导出</td><td><code>.sql</code></td><td>D1 Export 选择 <strong>Schema + Data</strong>。</td></tr>
+        <tr><td>Wrangler 导出</td><td><code>.sql</code></td><td>由 <code>wrangler d1 export</code> 生成。</td></tr>
+        <tr><td>D1 / SQLite 文件</td><td><code>.sqlite</code> / <code>.db</code></td><td>以只读副本打开并在临时目录处理。</td></tr>
+        <tr><td>JSON 导出</td><td><code>.json</code></td><td>顶层需包含可识别的 <code>users</code>、<code>address</code>、<code>raw_mails</code>、<code>sendbox</code> 等数组。</td></tr>
+      </tbody>
+    </table></div>
+    <p>当前单文件最大 256 MB，不自动解包 <code>.zip</code> 或 <code>.gz</code>。请先解压，不要把压缩包改后缀直接上传。</p>
+
+    <h2>2. Cloudflare Dashboard 导出</h2>
+    <ol class="steps">
+      <li>登录 Cloudflare Dashboard。</li>
+      <li>打开 <strong>Workers &amp; Pages → D1</strong>，选择原 Temp Email 数据库。</li>
+      <li>进入 <strong>Export</strong>。</li>
+      <li>选择包含表结构的数据导出，即 <strong>Schema + Data</strong>。</li>
+      <li>下载 <code>.sql</code> 文件，不要只保留 INSERT 语句。</li>
+      <li>在 Temp Mail 后台打开“Cloudflare 迁移”，上传该文件。</li>
+    </ol>
+    <p>典型 D1 导出开头包含：</p>
+    <pre><code>PRAGMA defer_foreign_keys=TRUE;
+CREATE TABLE ...
+INSERT INTO ...</code></pre>
+    <p>若只有 INSERT、没有 <code>CREATE TABLE</code>，系统无法识别源表结构，通常会拒绝或给出严重警告。</p>
+
+    <h2>3. Wrangler 导出</h2>
+    <pre><code>npx wrangler d1 export &lt;数据库名&gt; --remote --output cloudflare-export.sql</code></pre>
+    <p>登录方式、数据库名和参数以当前 Wrangler 版本及 Cloudflare 官方文档为准。导出文件应视为不可信输入。</p>
+
+    <h2>4. 导入前准备</h2>
+    <ol class="steps">
+      <li>停止向旧项目写入，或选择低峰期。</li>
+      <li>在 Temp Mail 后台先添加原邮箱域名。</li>
+      <li>为导出文件保存校验值和独立副本。</li>
+      <li>先执行预检，确认可映射字段和跳过项。</li>
+      <li>在导入前创建一份当前 Temp Mail 备份。</li>
+    </ol>
+
+    <h2>5. 会迁移什么</h2>
+    <ul>
+      <li>用户和邮箱地址。</li>
+      <li>邮箱所有者关系、可识别成员权限。</li>
+      <li>收件、发件、时间、已读状态及可识别附件元数据。</li>
+      <li>迁移报告中的警告和跳过项。</li>
+    </ul>
+    <p>源站管理员密码、JWT、平台密钥和部分 Cloudflare 专属设置不会直接导入。DKIM 私钥应在 Temp Mail 中重新生成；旧实例若仍在线，不要同时保留相同 MX。</p>
+
+    <h2>6. 预检与导入</h2>
+    <ol class="steps">
+      <li>以管理员登录 Temp Mail。</li>
+      <li>打开“Cloudflare 迁移”。</li>
+      <li>上传文件并选择“预检”。</li>
+      <li>核对用户、邮箱、收件、发件、跳过项和错误。</li>
+      <li>确认警告后再执行导入。</li>
+      <li>打开用户、邮箱、收件箱和发件箱抽样核对。</li>
+    </ol>
+    <div class="warning"><div><strong>不要忽略表结构警告。</strong>字段映射错误可能导致邮件归属、时间或附件信息不完整。出现未知表或大量跳过项时，先保留导出文件并检查版本差异。</div></div>
+
+    <h2>7. 安全边界</h2>
+    <p>迁移器启用 SQLite authorizer，并拒绝：</p>
+    <ul>
+      <li><code>ATTACH</code> / <code>DETACH</code>；</li>
+      <li>危险 PRAGMA，仅允许有限的 dump 兼容项；</li>
+      <li>加载扩展、创建触发器、视图或虚拟表；</li>
+      <li>文件读写等危险 SQLite 函数；</li>
+      <li>明确危险的 SQL 语句。</li>
+    </ul>
+    <p>这能降低恶意导出文件的风险，但不能替代对来源、完整性和版本兼容性的判断。</p>
+
+    <h2>8. 切换上线</h2>
+    <ol class="steps">
+      <li>先在 Temp Mail 完成收件和发件测试。</li>
+      <li>核对 DKIM、SPF、DMARC 和 PTR。</li>
+      <li>将 MX 从 Cloudflare Email Routing 或旧服务切换到 <code>10 mail.example.com</code>。</li>
+      <li>观察旧服务是否仍有新邮件，确认 DNS 缓存逐步收敛。</li>
+      <li>旧服务至少保留一段时间只读，确认无回滚需求后再下线。</li>
+    </ol>
+
+    <h2>9. 回滚</h2>
+    <p>导入前创建的 Temp Mail 备份就是回滚点。出现严重数据问题时，可在“备份与恢复”中执行恢复；恢复会覆盖当前数据库并清除所有登录会话。</p>
+    <p>完整迁移说明见 <a href="https://github.com/J2026-dev/TempMail/blob/main/docs/migration-cloudflare.md">docs/migration-cloudflare.md</a>。</p>
+
+    <div class="pager-links"><a href="backup.html">← 备份与恢复</a><a href="security.html">下一篇：安全设计 →</a></div>
+    <footer class="footer">Temp Mail · <a href="https://github.com/J2026-dev/TempMail">GitHub 仓库</a></footer>
+  </article></main>
+</div>
+<script src="assets/docs.js"></script>
+</body>
+</html>

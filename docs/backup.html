@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Temp Mail 备份与恢复：PostgreSQL custom dump、HMAC 校验、AES-256-GCM、本地与 WebDAV、一键恢复。">
+  <title>备份与恢复 · Temp Mail 文档</title>
+  <link rel="stylesheet" href="assets/docs.css">
+</head>
+<body>
+<a class="skip-link" href="#main">跳到正文</a>
+<header class="topbar">
+  <a class="brand" href="index.html"><span class="brand-mark">TM</span><span>Temp Mail<small>SELF-HOSTED POST</small></span></a>
+  <div class="top-actions">
+    <a class="hide-mobile" href="https://github.com/J2026-dev/TempMail">GitHub</a>
+    <a class="hide-mobile" href="quick-start.html">部署指南</a>
+    <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-label="打开文档导航">☰</button>
+  </div>
+</header>
+<div class="shell">
+  <aside class="sidebar" data-docs-nav></aside>
+  <main class="doc-main" id="main"><article class="doc-content">
+    <p class="eyebrow">BACKUP · RESTORE · DISASTER RECOVERY</p>
+    <h1>备份与恢复</h1>
+    <p class="lead">备份不是“导出一个 SQL 文件”就结束。这里使用 PostgreSQL custom dump、可验证信封和固定恢复参数，并支持本地、WebDAV 与自动计划。</p>
+
+    <div class="warning"><div><strong>恢复会覆盖当前数据库。</strong>执行前确认备份文件、<code>MASTER_KEY</code>、备份密码和时间点。系统会尝试自动创建安全快照，但它不能替代异地备份。</div></div>
+
+    <h2>1. 备份包含什么</h2>
+    <ul>
+      <li>用户、邮箱、域名、邮件、草稿和发件记录。</li>
+      <li>附件元数据、设置、审计、会话和计划任务。</li>
+      <li>自包含 V2 信封头、HMAC 签名与 SHA-256 校验信息。</li>
+      <li>可选 AES-256-GCM 加密后的 PostgreSQL custom dump。</li>
+    </ul>
+    <p>上传文件与 Caddy 证书分别保存在 Docker 卷中。数据库备份不会自动包含这两个卷，完整灾难恢复还应保存 <code>.env</code>、附件卷和证书卷。</p>
+
+    <h2>2. V2 备份信封</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>部分</th><th>作用</th></tr></thead>
+      <tbody>
+        <tr><td>魔术字 <code>TMBACKUP-V2</code></td><td>快速确认文件格式。</td></tr>
+        <tr><td>JSON 信封头</td><td>记录文件名、时间、大小、SHA-256、加密参数和版本。</td></tr>
+        <tr><td>PostgreSQL custom dump</td><td>由 <code>pg_restore</code> 解析，不执行任意 SQL 文本。</td></tr>
+        <tr><td>HMAC 签名</td><td>使用 <code>MASTER_KEY</code> 派生，检测文件头与内容篡改。</td></tr>
+        <tr><td>GCM 认证标签</td><td>启用密码加密时验证密文完整性。</td></tr>
+      </tbody>
+    </table></div>
+    <p>文件名、大小、校验值、加密参数或 HMAC 任一不匹配，恢复都会被拒绝。</p>
+
+    <h2>3. 必须保存的密钥</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>项目</th><th>用途</th><th>丢失后果</th></tr></thead>
+      <tbody>
+        <tr><td><code>MASTER_KEY</code></td><td>备份签名、AI Key 加密等。</td><td>旧 V2 备份无法验签，部分加密设置无法恢复。</td></tr>
+        <tr><td>备份密码</td><td>解密 AES-256-GCM 数据。</td><td>加密备份无法恢复，没有后门。</td></tr>
+        <tr><td>数据库密码</td><td>容器连接 PostgreSQL。</td><td>灾难恢复时无法复用原 <code>.env</code>。</td></tr>
+        <tr><td><code>.env</code></td><td>密钥、域名、数据库和运行配置。</td><td>无法完整恢复原实例。</td></tr>
+      </tbody>
+    </table></div>
+    <div class="note"><div><strong>分开保存：</strong>把备份、<code>.env</code>、<code>MASTER_KEY</code> 和备份密码放在不同的安全位置。不要写入 Git、工单或聊天记录。</div></div>
+
+    <h2>4. 存储位置</h2>
+    <h3>本地</h3>
+    <pre><code>/opt/tempmail/backups
+# Docker 卷：tempmail_backups</code></pre>
+    <h3>WebDAV 异地</h3>
+    <p>支持 HTTPS 和可选 HTTP（仅建议内网测试）。WebDAV 目标会解析地址并拒绝回环、私网、链路本地、元数据和保留地址，同时拒绝重定向。生产环境请使用 HTTPS 和专用应用密码。</p>
+
+    <h2>5. 自动备份</h2>
+    <p>管理后台可设置：</p>
+    <ul>
+      <li>是否启用定时备份。</li>
+      <li>每天执行时间。</li>
+      <li>本地或 WebDAV 目的地。</li>
+      <li>保留天数。</li>
+      <li>可选加密密码。</li>
+    </ul>
+    <p>保留策略按文件名时间判断，会清理超过期限的本地或 WebDAV 备份及其旧版 JSON 清单。</p>
+    <div class="note"><div><strong>验证状态（2026-12-05）：</strong>加密备份已完成真实创建与一键恢复；WebDAV 保留策略已用隔离测试文件实跑，确认备份与 <code>.json</code> 清单一并被清理，近期备份不受影响。</div></div>
+
+    <h2>6. 手动备份</h2>
+    <pre><code>cd /opt/tempmail
+./scripts/manage.sh backup create local
+./scripts/manage.sh backup create webdav
+./scripts/manage.sh backup status
+./scripts/manage.sh backup list</code></pre>
+    <p>也可以直接运行 <code>tempmail</code> 打开 root 运维菜单。命令行会在终端安全提示输入备份密码，不通过容器环境变量传递密码。</p>
+
+    <h2>7. 一键恢复</h2>
+    <p>管理后台“备份与恢复”可上传 V2 文件，或从已列出的本地/WebDAV 备份直接恢复。命令行示例：</p>
+    <pre><code>cd /opt/tempmail
+./scripts/manage.sh backup restore tempmail-20261202T030000Z.tmbackup
+./scripts/manage.sh backup restore tempmail-20261202T030000Z.tmbackup --remote</code></pre>
+    <p>恢复流程：</p>
+    <ol class="steps">
+      <li>校验文件名、V2 信封头、大小和 HMAC。</li>
+      <li>按需解密，校验 GCM 标签与 SHA-256。</li>
+      <li>检查解压后大小上限，并使用 <code>pg_restore</code> 预检。</li>
+      <li>自动创建本地安全快照；快照失败则中止。</li>
+      <li>在单事务中执行 <code>pg_restore --no-owner --no-privileges --clean --if-exists --single-transaction --exit-on-error</code>。</li>
+      <li>清除全部历史登录会话并重启应用。</li>
+    </ol>
+    <p>恢复后所有用户都需要重新登录。管理员应核对域名、邮件、Telegram、AI 和备份设置。</p>
+
+    <h2>8. 灾难恢复顺序</h2>
+    <ol class="steps">
+      <li>在新 VPS 安装 Temp Mail，暂时不开放 25 端口。</li>
+      <li>恢复相同 <code>.env</code>，至少保持相同 <code>MASTER_KEY</code> 和数据库密码。</li>
+      <li>恢复数据库与备份密码。</li>
+      <li>恢复上传文件和 Caddy 证书卷。</li>
+      <li>核对用户、邮箱、附件、发件队列和域名。</li>
+      <li>切换 DNS 的 A/AAAA 与 MX。</li>
+      <li>配置 PTR/rDNS，验证 HTTPS 和 STARTTLS。</li>
+      <li>最后开放 25 端口并切换外部投递。</li>
+    </ol>
+
+    <div class="success"><div><strong>建议：</strong>至少保留一份异地备份，每季度做一次真实恢复演练，并记录恢复耗时。只有成功恢复过的备份才是可靠备份。</div></div>
+    <p>完整格式、兼容性和故障说明见 <a href="https://github.com/J2026-dev/TempMail/blob/main/docs/backup-restore.md">docs/backup-restore.md</a>。</p>
+
+    <div class="pager-links"><a href="telegram.html">← Telegram 与 AI</a><a href="migration.html">下一篇：Cloudflare 迁移 →</a></div>
+    <footer class="footer">Temp Mail · <a href="https://github.com/J2026-dev/TempMail">GitHub 仓库</a></footer>
+  </article></main>
+</div>
+<script src="assets/docs.js"></script>
+</body>
+</html>

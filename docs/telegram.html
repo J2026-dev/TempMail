@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Temp Mail Telegram Bot 与 AI 邮件摘要配置：多邮箱、命令菜单、管理员转发、验证码提取和 OpenAI 兼容接口。">
+  <title>Telegram 与 AI · Temp Mail 文档</title>
+  <link rel="stylesheet" href="assets/docs.css">
+</head>
+<body>
+<a class="skip-link" href="#main">跳到正文</a>
+<header class="topbar">
+  <a class="brand" href="index.html"><span class="brand-mark">TM</span><span>Temp Mail<small>SELF-HOSTED POST</small></span></a>
+  <div class="top-actions">
+    <a class="hide-mobile" href="https://github.com/J2026-dev/TempMail">GitHub</a>
+    <a class="hide-mobile" href="quick-start.html">部署指南</a>
+    <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-label="打开文档导航">☰</button>
+  </div>
+</header>
+<div class="shell">
+  <aside class="sidebar" data-docs-nav></aside>
+  <main class="doc-main" id="main"><article class="doc-content">
+    <p class="eyebrow">TELEGRAM · OPENAI-COMPATIBLE AI</p>
+    <h1>Telegram 与 AI</h1>
+    <p class="lead">把收信、验证码、发信和 AI 摘要放进 Telegram。Bot 可绑定多个邮箱，管理员还能默认接收全站新邮件，并自动避免重复推送。</p>
+
+    <h2>1. 创建 Bot</h2>
+    <ol class="steps">
+      <li>在 Telegram 中找到 <strong>@BotFather</strong>。</li>
+      <li>发送 <code>/newbot</code>，按提示设置显示名称和用户名。</li>
+      <li>复制 Bot Token，只填入 Temp Mail 管理后台，不要提交到 Git。</li>
+      <li>向 Bot 发送一条消息，或通过 <code>@userinfobot</code> 获取自己的数字 User ID。</li>
+      <li>把该数字 ID 填入“Telegram 全局管理员 Chat ID”。</li>
+    </ol>
+    <div class="warning"><div><strong>Token 泄露后立即撤销。</strong>Bot Token 可以完全接管机器人。怀疑泄露时，在 BotFather 使用 <code>/revoke</code> 重新生成，并同步更新后台。</div></div>
+
+    <h2>2. 后台配置</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>配置</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>启用 Telegram</td><td>启动长轮询服务，不需要入站 Webhook 或开放额外端口。</td></tr>
+        <tr><td>Bot Token</td><td>BotFather 发放的令牌，保存后不回显。</td></tr>
+        <tr><td>全局管理员 Chat ID</td><td>接收全站所有新邮件；也可使用 Bot 管理命令。</td></tr>
+        <tr><td>特权用户 ID</td><td>每行或逗号分隔的数字 User ID。匿名创建关闭时仍可通过 <code>/new</code> 建档。</td></tr>
+        <tr><td>默认通知</td><td>控制新邮件、验证码和错误提醒；绑定邮箱可在 Bot 内单独切换。</td></tr>
+        <tr><td>Bot 默认创建类型</td><td>选择 <code>/new</code> 默认创建临时邮箱还是永久邮箱。</td></tr>
+        <tr><td>临时邮箱默认有效期</td><td>设置 1 至 720 小时的默认时长；命令中的 <code>30m</code>、<code>12h</code>、<code>7d</code> 可覆盖。</td></tr>
+      </tbody>
+    </table></div>
+    <p>服务器需要能访问 <code>https://api.telegram.org</code>。项目使用长轮询，不依赖 Telegram API 代理配置。</p>
+
+    <h2>3. 绑定多个邮箱</h2>
+    <ol class="steps">
+      <li>登录网页，打开 Telegram 绑定页面。</li>
+      <li>生成一次性绑定码。</li>
+      <li>在 Bot 私聊发送 <code>/bind &lt;绑定码&gt;</code>。</li>
+      <li>重复此流程可追加更多邮箱，不会覆盖之前绑定。</li>
+      <li>使用 <code>/address</code> 查看全部地址和通知状态，用 <code>/use</code> 切换当前邮箱。</li>
+    </ol>
+    <div class="note"><div><strong>管理员去重：</strong>如果全局管理员 Chat 已经默认接收所有邮件，同时又绑定了某个具体邮箱，该邮箱新邮件只发送一次，不会重复。</div></div>
+
+    <h2>4. 命令菜单</h2>
+    <p>Bot 启动后会调用 Telegram 的 <code>setMyCommands</code> 同步命令，输入 <code>/</code> 即可看到提示。</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>命令</th><th>用途</th></tr></thead>
+      <tbody>
+        <tr><td><code>/start</code></td><td>显示帮助和可用命令。</td></tr>
+        <tr><td><code>/new [前缀] [30m|12h|7d|permanent]</code></td><td>按后台默认策略创建；可指定精确有效期或永久邮箱。省略前缀时生成 6 位字母数字混合地址，创建后回显实际到期时间。</td></tr>
+        <tr><td><code>/bind &lt;绑定码&gt;</code></td><td>追加绑定网页创建的邮箱。</td></tr>
+        <tr><td><code>/address</code></td><td>查看全部绑定邮箱、当前地址和通知状态。</td></tr>
+        <tr><td><code>/use &lt;地址或序号&gt;</code></td><td>切换当前邮箱并开启通知。</td></tr>
+        <tr><td><code>/inbox [地址或序号]</code></td><td>查看最新邮件；<code>/mails</code> 为兼容别名。</td></tr>
+        <tr><td><code>/code [地址或序号]</code></td><td>提取最新邮件中的验证码。</td></tr>
+        <tr><td><code>/ai [地址或序号] [邮件序号]</code></td><td>使用后台 AI 配置总结指定邮件；也可回复某条新邮件通知并发送 <code>/ai</code>，只总结该封邮件。命令不区分大小写。</td></tr>
+        <tr><td><code>/send 收件人|主题|正文</code></td><td>通过当前邮箱发送邮件，多个收件人用逗号分隔。</td></tr>
+        <tr><td><code>/status [地址或序号]</code></td><td>查看绑定、有效期和发件额度。</td></tr>
+        <tr><td><code>/delete [地址或序号]</code></td><td>把 Bot 创建的邮箱移入 30 天回收站，需要确认。</td></tr>
+        <tr><td><code>/trash</code> / <code>/restore</code></td><td>查看删除项，并恢复邮箱或失效绑定。</td></tr>
+        <tr><td><code>/cleaninvalidaddress</code></td><td>清理当前 Telegram 的失效绑定，记录进入回收站。</td></tr>
+        <tr><td><code>/unbind [地址或序号|all]</code></td><td>解除一个或全部绑定。</td></tr>
+        <tr><td><code>/admin</code></td><td>管理员查看转发、白名单和去重状态。</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>命令示例</h3>
+    <pre><code>/new
+/new hello 30m
+/new hello 7d
+/new hello permanent
+/address
+/use 2
+/code 2
+/ai 2 3
+/send user@example.com|测试主题|这是一封测试邮件</code></pre>
+
+    <h2>5. 验证码与 HTML 邮件</h2>
+    <p>新邮件通知会尽量提取验证码，并正确解析 HTML 正文，而不是把完整标签直接转发。通知通常包含：</p>
+    <ul>
+      <li>实际收件邮箱</li>
+      <li>发件人</li>
+      <li>邮件主题</li>
+      <li>识别到的验证码（如有）</li>
+      <li>8 位邮件编号与“回复本消息并发送 /ai”提示</li>
+    </ul>
+    <p>附件内容不会直接发送到 Telegram。敏感邮件建议启用私密站点、限制 Bot 使用者，并在阅读后删除 Telegram 消息。</p>
+
+    <h2>6. AI 摘要</h2>
+    <ol class="steps">
+      <li>在管理后台打开“系统设置 → OpenAI 兼容助手”。</li>
+      <li>填写 Base URL、模型和 API Key。</li>
+      <li>可使用 OpenAI、Pipio 中国或 Pipio 海外预设，也可填写其他 OpenAI 兼容服务。</li>
+      <li>点击读取模型列表，确认服务支持 <code>/models</code>。</li>
+      <li>保存后，在 Bot 中发送 <code>/ai</code> 或 <code>/AI</code> 测试。</li>
+      <li>要总结某一封邮件，直接回复新邮件通知并发送 <code>/ai</code>；Bot 会按通知中的邮件编号定位并校验邮箱绑定。</li>
+    </ol>
+    <p>接口至少需要兼容 <code>/chat/completions</code>。AI 只应收到经过裁剪的邮件文本；系统提示与邮件正文分离，避免邮件内容直接覆盖机器人指令。AI 返回内容到达 Telegram 前会清理粗体、代码围栏、表格等无法稳定渲染的 Markdown 标记。涉及验证码、账号和隐私时，请自行评估第三方 AI 服务的数据政策。</p>
+    <div class="note"><div><strong>Pipio / 中转站：</strong>Base URL 通常以 <code>/v1</code> 结尾，模型名和中转服务套餐以服务商文档为准。可参考 <a href="https://pipio.io/docs/quickstart" rel="noreferrer">Pipio Quickstart</a>。若读取模型失败，但仍支持 <code>/chat/completions</code>，可手动填写模型名。</div></div>
+
+    <h2>7. 管理员创建与匿名开关</h2>
+    <ul>
+      <li>关闭网页匿名创建后，普通 Telegram 用户不能通过 Bot 绕过限制。</li>
+      <li>Bot 管理员和“特权用户 ID”白名单仍可用 <code>/new</code> 创建邮箱。</li>
+      <li>白名单只接受数字 User ID，不接受用户名、群组 Chat ID 或手机号。</li>
+      <li>全局管理员默认接收所有新邮件；绑定具体邮箱后会自动去重。</li>
+    </ul>
+
+    <h2>8. 排障</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>现象</th><th>检查</th></tr></thead>
+      <tbody>
+        <tr><td>Bot 不回复</td><td>Token 是否正确、容器能否访问 <code>api.telegram.org</code>、应用日志是否显示 polling 错误。</td></tr>
+        <tr><td>输入 <code>/</code> 没有菜单</td><td>重启应用让 Bot 重新执行 <code>setMyCommands</code>；确认 BotFather 中未设置冲突命令。</td></tr>
+        <tr><td>只收到一次 / 重复收到</td><td>检查全局管理员默认转发、具体邮箱绑定和通知开关。</td></tr>
+        <tr><td>验证码缺失</td><td>邮件可能使用图片验证码或特殊模板；查看网页原文并反馈样本。</td></tr>
+        <tr><td>AI 报错</td><td>检查 Base URL、模型名、Key、额度、出口网络和 <code>/chat/completions</code> 兼容性。</td></tr>
+      </tbody>
+    </table></div>
+    <div class="warning"><div><strong>生产建议：</strong>只允许私聊使用 Bot，限制特权用户，关闭群组加入，并定期轮换 Bot Token 与 AI Key。</div></div>
+    <p>完整命令说明见 <a href="https://github.com/J2026-dev/TempMail/blob/main/docs/telegram.md">docs/telegram.md</a>。</p>
+
+    <div class="pager-links"><a href="dns.html">← DNS 与 HTTPS</a><a href="backup.html">下一篇：备份与恢复 →</a></div>
+    <footer class="footer">Temp Mail · <a href="https://github.com/J2026-dev/TempMail">GitHub 仓库</a></footer>
+  </article></main>
+</div>
+<script src="assets/docs.js"></script>
+</body>
+</html>

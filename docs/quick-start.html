@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Temp Mail 在 VPS 上的快速安装、首次配置、HTTPS 与 DNS 检查步骤。">
+  <title>快速安装 · Temp Mail</title>
+  <link rel="stylesheet" href="assets/docs.css">
+</head>
+<body>
+<a class="skip-link" href="#main">跳到正文</a>
+<header class="topbar">
+  <a class="brand" href="index.html"><span class="brand-mark">TM</span><span>Temp Mail<small>SELF-HOSTED POST</small></span></a>
+  <div class="top-actions"><a class="hide-mobile" href="https://github.com/J2026-dev/TempMail">GitHub</a><a class="hide-mobile" href="features.html">功能</a><button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-label="打开文档导航">☰</button></div>
+</header>
+<div class="shell">
+  <aside class="sidebar" data-docs-nav></aside>
+  <main class="doc-main" id="main"><article class="doc-content">
+    <p class="eyebrow">GETTING STARTED</p>
+    <h1>快速安装</h1>
+    <p class="lead">安装器会准备 Docker、PostgreSQL、应用、Caddy、TLS 同步器和管理员账户。默认安装目录为 <code>/opt/tempmail</code>，所有容器均使用 <code>tempmail-</code> 前缀。</p>
+
+    <div class="note"><div><strong>推荐系统：</strong>Ubuntu 22.04/24.04、Debian 12；至少 2 核 CPU、2 GB 内存、20 GB 可用磁盘；服务商允许入站 25/80/443 和出站 25。</div></div>
+
+    <h2>1. 先规划三个名字</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>用途</th><th>示例</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>邮箱域名</td><td><code>example.com</code></td><td>邮箱地址为 <code>name@example.com</code>。MX、SPF、DKIM、DMARC 配置在这里。</td></tr>
+        <tr><td>网页域名</td><td><code>mail.example.com</code></td><td>浏览器访问地址。Caddy 为它自动申请 HTTPS 证书。</td></tr>
+        <tr><td>SMTP 主机名</td><td><code>mail.example.com</code></td><td>MX 目标、STARTTLS 证书名和推荐 PTR/rDNS 值。</td></tr>
+      </tbody>
+    </table></div>
+    <p>网页域名与邮箱域名可以完全不同。例如页面使用 <code>web.example.net</code>，邮箱仍使用 <code>example.com</code>。</p>
+
+    <h2>2. 添加基础 DNS</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>类型</th><th>名称</th><th>值</th></tr></thead>
+      <tbody>
+        <tr><td>A</td><td><code>mail</code></td><td>VPS 公网 IPv4</td></tr>
+        <tr><td>MX</td><td><code>@</code></td><td><code>10 mail.example.com</code></td></tr>
+        <tr><td>TXT</td><td><code>@</code></td><td><code>v=spf1 a mx ~all</code></td></tr>
+      </tbody>
+    </table></div>
+    <div class="warning"><div><strong>Cloudflare 用户：</strong><code>mail</code> 记录必须为 <strong>DNS only</strong>，不能开启橙色云代理；同时关闭 Email Routing。DKIM 公钥和 PTR 可在安装完成后再配置。</div></div>
+
+    <h2>3. 运行一键安装</h2>
+    <pre><code>curl -fsSL https://raw.githubusercontent.com/J2026-dev/TempMail/main/scripts/install.sh -o /tmp/tempmail-install.sh
+bash /tmp/tempmail-install.sh</code></pre>
+    <p>安装器会交互询问邮箱域名、网页域名、SMTP 主机名、公网 IP、ACME 邮箱、管理员邮箱和密码。密码留空时自动生成，终端只显示一次，请立即保存。</p>
+    <p>安装结束后可以直接运行 <code>tempmail</code> 打开 root 运维菜单。常用命令包括 <code>tempmail status</code>、<code>tempmail diagnose</code>、<code>tempmail logs</code>、<code>tempmail update</code>、<code>tempmail updates</code>、<code>tempmail rollback latest</code> 和 <code>tempmail backup create local</code>。</p>
+
+    <h2>4. 完成 DNS 与 HTTPS</h2>
+    <p>安装完成后在管理后台「域名与 DNS」页面复制 DKIM 公钥，并补充以下记录：</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>类型</th><th>名称</th><th>值</th></tr></thead>
+      <tbody>
+        <tr><td>TXT</td><td><code>tempmail._domainkey</code></td><td><code>v=DKIM1; k=rsa; p=公钥</code></td></tr>
+        <tr><td>TXT</td><td><code>_dmarc</code></td><td><code>v=DMARC1; p=quarantine; rua=mailto:postmaster@example.com</code></td></tr>
+      </tbody>
+    </table></div>
+    <p>在 VPS 服务商控制台把 PTR/rDNS 设置为 SMTP 主机名。DNS 生效后运行：</p>
+    <pre><code>tempmail diagnose
+tempmail https</code></pre>
+
+    <h2>5. 首次登录后台</h2>
+    <ol class="steps">
+      <li>打开 <code>https://你的网页域名</code>，使用管理员邮箱和密码登录。</li>
+      <li>检查应用名称、默认邮箱域名、SMTP 主机名和域名状态。</li>
+      <li>关闭匿名创建或注册；按需设置新邮箱默认收信、发件权限。</li>
+      <li>配置 Telegram Bot、管理员 Chat ID 与 AI OpenAI 兼容接口。</li>
+      <li>执行一次手动备份，并验证下载文件。</li>
+    </ol>
+
+    <h2>6. 安装后检查清单</h2>
+    <ul>
+      <li><code>dig +short MX example.com</code> 返回 <code>10 mail.example.com.</code>。</li>
+      <li><code>https://mail.example.com</code> 返回有效证书和 200 状态。</li>
+      <li>向新邮箱地址发送测试邮件，网页与 Telegram 均能收到。</li>
+      <li>从网页发送一封邮件，发件队列显示「已发送」。</li>
+      <li>管理员可以查看审计记录、邮箱与邮件回收站。</li>
+      <li>创建备份后能通过校验；恢复操作前还会自动生成安全快照。</li>
+    </ul>
+
+    <div class="success"><div><strong>升级与回滚。</strong>升级不会删除 PostgreSQL、邮件、附件、备份和 Caddy 证书。更新器会先创建源码、配置和数据库快照；失败时自动恢复，也可运行 <code>tempmail updates</code> 查看快照并用 <code>tempmail rollback latest</code> 手动回滚。</div></div>
+    <div class="pager-links"><a href="index.html">← 项目概览</a><a href="features.html">下一篇：功能一览 →</a></div>
+    <footer class="footer">Temp Mail · <a href="https://github.com/J2026-dev/TempMail">GitHub 仓库</a></footer>
+  </article></main>
+</div>
+<script src="assets/docs.js"></script>
+</body>
+</html>

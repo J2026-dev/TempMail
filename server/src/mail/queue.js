@@ -1,0 +1,165 @@
+import { query, transaction } from '../db.js';
+import { deliverMessage } from './mailer.js';
+import { eventBus } from '../events.js';
+import { mailboxSendBlockReason } from '../mailbox-permissions.js';
+
+let running = false;
+let timer;
+
+export async function queueOutbound(sentMessageId) {
+  await query(
+    `INSERT INTO outbound_queue (sent_message_id, status, next_attempt_at)
+     VALUES ($1, 'queued', now()) ON CONFLICT (sent_message_id) DO NOTHING`,
+    [sentMessageId]
+  );
+}
+
+async function claimOne() {
+  return transaction(async (client) => {
+    const { rows } = await client.query(
+      `SELECT q.* FROM outbound_queue q
+        WHERE (q.status IN ('queued','retry') AND q.next_attempt_at <= now())
+           OR (q.status = 'sending' AND q.locked_at < now() - interval '15 minutes')
+        ORDER BY q.next_attempt_at ASC
+        FOR UPDATE SKIP LOCKED LIMIT 1`
+    );
+    if (!rows[0]) return null;
+    await client.query(
+      `UPDATE outbound_queue
+          SET status='sending', attempts=attempts+1, locked_at=now(), updated_at=now()
+        WHERE id=$1`,
+      [rows[0].id]
+    );
+    return { ...rows[0], attempts: rows[0].attempts + 1 };
+  });
+}
+
+async function deliveredDomains(queueId) {
+  const { rows } = await query(
+    "SELECT recipient_domain FROM outbound_delivery_targets WHERE queue_id=$1 AND status='delivered'",
+    [queueId]
+  );
+  return new Set(rows.map((row) => row.recipient_domain));
+}
+
+async function markDelivered(queueId, recipientDomain) {
+  await query(
+    `INSERT INTO outbound_delivery_targets(queue_id,recipient_domain,status,attempts,last_error,delivered_at)
+     VALUES($1,$2,'delivered',1,NULL,now())
+     ON CONFLICT(queue_id,recipient_domain) DO UPDATE
+       SET status='delivered', attempts=outbound_delivery_targets.attempts+1,
+           last_error=NULL, delivered_at=COALESCE(outbound_delivery_targets.delivered_at,now()),
+           updated_at=now()`,
+    [queueId, recipientDomain]
+  );
+}
+
+async function markFailed(queueId, recipientDomain, error) {
+  await query(
+    `INSERT INTO outbound_delivery_targets(queue_id,recipient_domain,status,attempts,last_error,delivered_at,updated_at)
+     VALUES($1,$2,'failed',1,$3,NULL,now())
+     ON CONFLICT(queue_id,recipient_domain) DO UPDATE
+       SET status='failed', attempts=outbound_delivery_targets.attempts+1,
+           last_error=$3, updated_at=now()
+       WHERE outbound_delivery_targets.status <> 'delivered'`,
+    [queueId, recipientDomain, String(error?.message || error).slice(0, 2000)]
+  );
+}
+
+async function processOne() {
+  const job = await claimOne();
+  if (!job) return false;
+  try {
+    const { rows } = await query(
+      `SELECT sm.*, m.label AS mailbox_label, m.address AS mailbox_address,
+              m.deleted_at, m.disabled, m.expires_at, m.can_send,
+              d.id AS domain_id, d.name AS domain_name, d.status AS domain_status,
+              d.dkim_selector, d.dkim_private_key_enc
+         FROM sent_messages sm JOIN mailboxes m ON m.id=sm.mailbox_id
+         LEFT JOIN domains d ON d.name = split_part(sm.from_address, '@', 2)
+        WHERE sm.id=$1`,
+      [job.sent_message_id]
+    );
+    const sent = rows[0];
+    if (!sent) throw new Error('待发送邮件不存在');
+    const blocked = mailboxSendBlockReason(sent);
+    if (blocked) throw new Error(blocked.message);
+    const { rows: attachments } = await query(
+      'SELECT filename, content_type, content_id, data FROM attachments WHERE sent_message_id=$1',
+      [sent.id]
+    );
+    await query("UPDATE sent_messages SET status='sending',error=NULL,updated_at=now() WHERE id=$1", [sent.id]);
+    await deliverMessage({
+      sent: { ...sent, mailbox_label: sent.mailbox_label, domain: undefined },
+      domain: sent.dkim_private_key_enc
+        ? { name: sent.domain_name, dkim_selector: sent.dkim_selector, dkim_private_key_enc: sent.dkim_private_key_enc }
+        : null,
+      attachments,
+      skipDomains: await deliveredDomains(job.id),
+      onDomainDelivered: (domain) => markDelivered(job.id, domain),
+      onDomainFailed: (domain, error) => markFailed(job.id, domain, error)
+    });
+    await transaction(async (client) => {
+      await client.query(
+        "UPDATE outbound_queue SET status='sent',last_error=NULL,locked_at=NULL,updated_at=now() WHERE id=$1",
+        [job.id]
+      );
+      await client.query(
+        "UPDATE sent_messages SET status='sent',sent_at=now(),updated_at=now(),error=NULL WHERE id=$1",
+        [sent.id]
+      );
+      eventBus.emit('outbound:sent', {
+        mailboxId: sent.mailbox_id, to: sent.to_addresses, subject: sent.subject, messageId: sent.message_id
+      });
+    });
+  } catch (error) {
+    const final = job.attempts >= job.max_attempts;
+    const delaySeconds = Math.min(3600, Math.pow(2, job.attempts) * 60);
+    await transaction(async (client) => {
+      await client.query(
+        `UPDATE outbound_queue SET status=$2,last_error=$3,locked_at=NULL,
+                next_attempt_at=now()+($4 || ' seconds')::interval,updated_at=now()
+          WHERE id=$1`,
+        [job.id, final ? 'failed' : 'retry', String(error.message).slice(0, 2000), String(delaySeconds)]
+      );
+      await client.query(
+        "UPDATE sent_messages SET status=$2,error=$3,updated_at=now() WHERE id=$1",
+        [job.sent_message_id, final ? 'failed' : 'queued', String(error.message).slice(0, 2000)]
+      );
+    });
+    if (final) {
+      const { rows: failedInfo } = await query(
+        'SELECT mailbox_id,to_addresses,subject FROM sent_messages WHERE id=$1',
+        [job.sent_message_id]
+      );
+      eventBus.emit('outbound:failed', {
+        mailboxId: failedInfo[0]?.mailbox_id,
+        to: failedInfo[0]?.to_addresses,
+        subject: failedInfo[0]?.subject,
+        error: error.message
+      });
+    }
+    console.error('[outbound] 发送失败', error.message);
+  }
+  return true;
+}
+
+export async function runOutboundOnce() {
+  if (running) return;
+  running = true;
+  try {
+    for (let i = 0; i < 5; i += 1) if (!(await processOne())) break;
+  } finally {
+    running = false;
+  }
+}
+
+export function startOutboundWorker() {
+  timer = setInterval(runOutboundOnce, 5000);
+  timer.unref?.();
+  runOutboundOnce().catch((error) => console.error('[outbound] worker', error.message));
+}
+
+export function stopOutboundWorker() {
+  if (timer) clearInterval(timer);
+}
