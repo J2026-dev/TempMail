@@ -7,7 +7,7 @@
   <title>Temp Mail 文档</title>
   <link rel="stylesheet" href="assets/docs.css">
 </head>
-<body>
+<body class="docs-home">
 <a class="skip-link" href="#main">跳到正文</a>
 <header class="topbar">
   <a class="brand" href="index.html"><span class="brand-mark">TM</span><span>Temp Mail<small>SELF-HOSTED POST</small></span></a>
@@ -21,26 +21,31 @@
   <aside class="sidebar" data-docs-nav></aside>
   <main class="doc-main" id="main">
     <article class="doc-content">
-      <section class="hero">
-        <div>
+      <section class="hero" aria-labelledby="home-title">
+        <div class="hero-intro">
           <p class="eyebrow">TEMP MAIL · SELF-HOSTED</p>
-          <h1>你的域名，<br>你的邮局。</h1>
+          <h1 id="home-title"><span>你的域名，</span> <span>你的邮局。</span></h1>
           <p class="lead">在 VPS 上运行一套完整、可维护的临时邮箱与轻量邮局。支持无限期邮箱、发信、Telegram、AI 摘要、管理员审计、本地与 WebDAV 备份，以及 Cloudflare Temp Email 迁移。</p>
+          <div class="hero-actions">
+            <a class="hero-action primary" href="quick-start.html">开始安装 <span aria-hidden="true">→</span></a>
+            <a class="hero-action" href="features.html">查看完整功能</a>
+          </div>
           <div class="badges">
             <span class="badge">Docker Compose</span>
             <span class="badge">PostgreSQL</span>
-            <span class="badge">Automatic HTTPS</span>
+            <span class="badge">自动 HTTPS</span>
             <span class="badge">SMTP / STARTTLS</span>
             <span class="badge red">数据自持</span>
           </div>
-          <p><a class="badge" href="quick-start.html">开始安装 →</a>　<a class="badge" href="features.html">查看完整功能</a></p>
         </div>
-        <aside class="hero-card">
-          <strong>一条命令开始</strong>
+        <aside class="hero-card" aria-labelledby="install-title">
+          <div class="hero-card-header" data-copy-toolbar>
+            <h2 id="install-title">一键安装</h2>
+          </div>
           <p>Ubuntu / Debian VPS，至少 2 核 2 GB 内存，并允许 25、80、443 端口。</p>
           <pre><code>curl -fsSL \
-  https://raw.githubusercontent.com/J2026-dev/TempMail/main/scripts/install.sh \
-  -o /tmp/tempmail-install.sh
+  -o /tmp/tempmail-install.sh \
+  https://raw.githubusercontent.com/J2026-dev/TempMail/main/scripts/install.sh &amp;&amp;
 bash /tmp/tempmail-install.sh</code></pre>
         </aside>
       </section>
@@ -76,7 +81,7 @@ bash /tmp/tempmail-install.sh</code></pre>
 
       <div class="warning"><div><strong>请优先阅读 DNS 指南。</strong>MX 记录的主机名是邮箱域名本身，目标通常是 <code>mail.你的邮箱域名</code>；不要把 MX 指向裸 IP，也不要在 Cloudflare 开启 Email Routing。</div></div>
 
-      <div class="pager-links"><span></span><a href="quick-start.html">下一篇：快速安装 →</a></div>
+      <div class="pager-links"><a href="quick-start.html">下一篇：快速安装 →</a></div>
       <footer class="footer">Temp Mail · <a href="https://github.com/J2026-dev/TempMail">GitHub 仓库</a> · 文档随主分支自动发布</footer>
     </article>
   </main>

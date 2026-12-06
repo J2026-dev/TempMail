@@ -75,18 +75,15 @@ function setupMenu() {
 
 function setupCodeCopy() {
   for (const pre of document.querySelectorAll('pre')) {
+    const code = pre.querySelector('code');
+    const toolbar = pre.parentElement?.querySelector(':scope > [data-copy-toolbar]');
+    const text = (code ?? pre).textContent;
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'copy-code';
     button.textContent = '复制';
     button.setAttribute('aria-label', '复制此代码块');
-    Object.assign(button.style, {
-      position: 'absolute', right: '10px', top: '9px', padding: '4px 8px',
-      border: '1px solid rgba(255,255,255,.28)', borderRadius: '6px',
-      color: '#dceafa', background: 'rgba(255,255,255,.08)', cursor: 'pointer', fontSize: '11px'
-    });
     button.addEventListener('click', async () => {
-      const text = pre.querySelector('code')?.innerText || pre.innerText;
       try {
         await navigator.clipboard.writeText(text);
         button.textContent = '已复制';
@@ -95,7 +92,7 @@ function setupCodeCopy() {
       }
       setTimeout(() => { button.textContent = '复制'; }, 1600);
     });
-    pre.append(button);
+    (toolbar ?? pre).append(button);
   }
 }
 
