@@ -11,11 +11,16 @@ COMPOSE=(docker compose --project-directory "$INSTALL_DIR" --env-file "$ENV_FILE
 log() { printf '\033[1;32m[tempmail]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[tempmail]\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[1;31m[tempmail]\033[0m %s\n' "$*" >&2; exit 1; }
-trap 'warn "安装失败。修复问题后可重新运行同一脚本，已有密钥会保留。"' ERR
 
-[[ ${EUID:-$(id -u)} -eq 0 ]] || die "请使用 root 或 sudo bash scripts/install.sh 运行"
-
-if { : </dev/tty; } 2>/dev/null; then exec 3</dev/tty; else exec 3<&0; fi
+open_prompt_terminal() {
+  # Use the controlling terminal even if stdin is a pipe. Prompts must not go
+  # to stdout because callers capture the answers with command substitution.
+  if { exec 3<>/dev/tty; } 2>/dev/null; then
+    exec 4>&3
+  else
+    exec 3<&0 4>&2
+  fi
+}
 
 env_value() {
   local key="$1" file="${2:-$ENV_FILE}"
@@ -40,9 +45,9 @@ prompt() {
     return
   fi
   if [[ -n "$default" ]]; then
-    printf '%s [%s]: ' "$label" "$default" >&3
+    printf '%s [%s]: ' "$label" "$default" >&4
   else
-    printf '%s: ' "$label" >&3
+    printf '%s: ' "$label" >&4
   fi
   IFS= read -r -u 3 value || die "读取终端输入失败"
   printf '%s' "${value:-$default}"
@@ -52,9 +57,9 @@ prompt_secret() {
   local key="$1" label="$2" allow_empty="${3:-0}" value
   if [[ -n ${!key:-} ]]; then printf '%s' "${!key}"; return; fi
   if [[ ! -t 3 ]]; then die "非交互安装必须提供环境变量 $key"; fi
-  printf '%s: ' "$label" >&3
+  printf '%s: ' "$label" >&4
   IFS= read -r -s -u 3 value || die "读取终端输入失败"
-  printf '\n' >&3
+  printf '\n' >&4
   [[ -n "$value" || "$allow_empty" == "1" ]] || die "$key 不能为空"
   printf '%s' "$value"
 }
@@ -141,7 +146,7 @@ ensure_swap() {
   if swapon --show --noheadings 2>/dev/null | grep -q .; then
     return
   fi
-  [[ "${mem_kb:-0}" -lt 2097152 ]] || return
+  [[ "${mem_kb:-0}" -lt 2097152 ]] || return 0
   [[ ! -e /swapfile ]] || die "/swapfile 已存在但未启用，请手动检查后再运行安装"
   log "内存小于 2 GB，创建 2 GB /swapfile 以避免 Docker 构建时内存不足"
   if ! fallocate -l 2G /swapfile 2>/dev/null; then
@@ -196,15 +201,7 @@ load_existing() {
   ADMIN_PASSWORD="$(env_value ADMIN_PASSWORD)"
 }
 
-main() {
-  install_docker
-  ensure_swap
-  prepare_source
-  load_existing
-
-  local reinstall=0 admin_password_to_show=""
-  [[ -n "${DB_PASSWORD:-}" && -n "${POSTGRES_ADMIN_PASSWORD:-}" && -n "${MASTER_KEY:-}" ]] && reinstall=1
-
+read_install_settings() {
   local current_mail_domain current_web_domain current_smtp_hostname current_acme current_admin_email current_ip
   current_mail_domain="$(env_value MAIL_DOMAIN)"
   current_web_domain="$(env_value WEB_DOMAIN)"
@@ -215,32 +212,41 @@ main() {
   [[ -n "$current_ip" ]] || current_ip="$(detect_ip)"
 
   log '提示：邮箱域名用于生成收件地址；网页域名用于浏览器访问；SMTP 主机名用于 MX 目标和 TLS 证书，三者可以不同。'
-  MAIL_DOMAIN="${MAIL_DOMAIN:-${current_mail_domain:-}}"
-  MAIL_DOMAIN="$(prompt MAIL_DOMAIN '邮箱域名（收信地址 @ 后面的部分，例如 example.com）' "$MAIL_DOMAIN")"
+  MAIL_DOMAIN="$(prompt MAIL_DOMAIN '邮箱域名（收信地址 @ 后面的部分，例如 example.com）' "$current_mail_domain")"
   MAIL_DOMAIN="${MAIL_DOMAIN,,}"
   valid_domain "$MAIL_DOMAIN" || die "邮箱域名格式无效：$MAIL_DOMAIN"
 
-  WEB_DOMAIN="${WEB_DOMAIN:-${current_web_domain:-mail.$MAIL_DOMAIN}}"
-  WEB_DOMAIN="$(prompt WEB_DOMAIN '网页访问域名（浏览器地址，可与邮箱域名不同，例如 mail.example.com）' "$WEB_DOMAIN")"
+  WEB_DOMAIN="$(prompt WEB_DOMAIN '网页访问域名（浏览器地址，可与邮箱域名不同，例如 mail.example.com）' "${current_web_domain:-mail.$MAIL_DOMAIN}")"
   WEB_DOMAIN="${WEB_DOMAIN,,}"
   valid_domain "$WEB_DOMAIN" || die "网页域名格式无效：$WEB_DOMAIN"
 
-  SMTP_HOSTNAME="${SMTP_HOSTNAME:-${current_smtp_hostname:-mail.$MAIL_DOMAIN}}"
-  SMTP_HOSTNAME="$(prompt SMTP_HOSTNAME 'SMTP/MX/证书主机名（通常是 mail.邮箱域名，例如 mail.example.com）' "$SMTP_HOSTNAME")"
+  SMTP_HOSTNAME="$(prompt SMTP_HOSTNAME 'SMTP/MX/证书主机名（通常是 mail.邮箱域名，例如 mail.example.com）' "${current_smtp_hostname:-mail.$MAIL_DOMAIN}")"
   SMTP_HOSTNAME="${SMTP_HOSTNAME,,}"
   valid_domain "$SMTP_HOSTNAME" || die "SMTP 主机名格式无效：$SMTP_HOSTNAME"
 
-  PUBLIC_IP="${PUBLIC_IP:-${current_ip:-}}"
-  PUBLIC_IP="$(prompt PUBLIC_IP 'VPS 公网 IPv4' "$PUBLIC_IP")"
+  PUBLIC_IP="$(prompt PUBLIC_IP 'VPS 公网 IPv4' "$current_ip")"
   [[ "$PUBLIC_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "公网 IPv4 格式无效：$PUBLIC_IP"
 
-  ACME_EMAIL="${ACME_EMAIL:-${current_acme:-admin@$MAIL_DOMAIN}}"
-  ACME_EMAIL="$(prompt ACME_EMAIL 'HTTPS 证书通知邮箱' "$ACME_EMAIL")"
+  ACME_EMAIL="$(prompt ACME_EMAIL 'HTTPS 证书通知邮箱' "${current_acme:-admin@$MAIL_DOMAIN}")"
   valid_email "$ACME_EMAIL" || die "证书通知邮箱格式无效"
 
-  ADMIN_EMAIL="${ADMIN_EMAIL:-${current_admin_email:-admin@$MAIL_DOMAIN}}"
-  ADMIN_EMAIL="$(prompt ADMIN_EMAIL '管理员登录邮箱' "$ADMIN_EMAIL")"
+  ADMIN_EMAIL="$(prompt ADMIN_EMAIL '管理员登录邮箱' "${current_admin_email:-admin@$MAIL_DOMAIN}")"
   valid_email "$ADMIN_EMAIL" || die "管理员邮箱格式无效"
+}
+
+main() {
+  trap 'warn "安装失败。修复问题后可重新运行同一脚本，已有密钥会保留。"' ERR
+  [[ ${EUID:-$(id -u)} -eq 0 ]] || die "请使用 root 或 sudo bash scripts/install.sh 运行"
+  open_prompt_terminal
+  install_docker
+  ensure_swap
+  prepare_source
+  load_existing
+
+  local reinstall=0 admin_password_to_show=""
+  [[ -n "${DB_PASSWORD:-}" && -n "${POSTGRES_ADMIN_PASSWORD:-}" && -n "${MASTER_KEY:-}" ]] && reinstall=1
+
+  read_install_settings
 
   if [[ $reinstall -eq 0 ]]; then
     MASTER_KEY="$(openssl rand -base64 32 | tr -d '\n')"
@@ -448,4 +454,5 @@ SMTP STARTTLS：$tls_state
 SUMMARY
 }
 
-main "$@"
+# Also run when the installer is supplied on stdin (`curl … | bash`).
+if [[ -z ${BASH_SOURCE[0]:-} || ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

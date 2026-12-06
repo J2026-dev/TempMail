@@ -45,7 +45,16 @@ jobs:
         run: npm audit --omit=dev
 
       - name: Validate shell scripts
-        run: bash -n scripts/*.sh docker/*.sh docker/postgres-init/*.sh
+        run: |
+          for script in scripts/*.sh docker/*.sh docker/postgres-init/*.sh; do
+            bash -n "$script"
+          done
+
+      - name: Test installer prompts
+        run: |
+          bash scripts/test-install.sh
+          printf 'example.com\ninbox.example.net\n\n\nowner@example.net\ntest-only-password\n' \
+            | script --quiet --return --command 'bash scripts/test-install.sh --interactive' /dev/null
 
       - name: Test update worker
         run: bash scripts/test-update.sh
