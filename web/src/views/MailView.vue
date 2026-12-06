@@ -444,7 +444,7 @@ onBeforeUnmount(() => { window.clearInterval(timer); requestSerial++; detailSeri
         </div>
         <div class="toolbar-actions">
           <button class="icon-button" type="button" aria-label="刷新邮件" :disabled="loading" @click="loadMessages()"><RefreshCw :size="16" :class="{ spin: loading || refreshing }" /></button>
-          <button v-if="activeMailbox && !isSentFolder && canSend" class="btn primary sm" @click="openNew"><Send :size="14" />写信</button>
+          <button v-if="canSend && !isDraftFolder" class="btn primary sm" type="button" @click="openNew"><Send :size="14" />写信</button>
         </div>
       </header>
 
