@@ -74,6 +74,7 @@ const migrationBusy = ref('');
 const migrationReady = computed(() => Object.values(migrationReport.value?.ready || {}).some((count) => count > 0));
 const recommendation = ref('');
 const selectedUser = ref(null);
+const activeAdminCount = ref(null);
 const privateSite = reactive({ enabled: false, password: '', configured: false });
 const aiSettings = reactive({
   enabled: false, baseUrl: '', model: '', apiKey: '', apiKeyConfigured: false,
@@ -241,6 +242,7 @@ function hydrateSettings(data) {
 async function loadOverview() { overview.value = await api('/api/admin/overview'); }
 async function loadUsers() {
   const data = await api(`/api/admin/users?search=${encodeURIComponent(userSearch.value)}&page=${userPage.value}&limit=30`);
+  activeAdminCount.value = data.activeAdmins ?? null;
   users.value = data.items || []; usersTotal.value = data.total || 0;
 }
 async function loadDomains() {
@@ -476,6 +478,20 @@ async function revealActiveTab() {
 function openUser(user) {
   selectedUser.value = user;
   Object.assign(userDraft, { role: user.role, status: user.status, displayName: user.display_name || '', password: '' });
+}
+function userDeleteBlock(user) {
+  if (user.role === 'admin' && user.status === 'active' && activeAdminCount.value === 1) return '不能删除最后一位启用的管理员';
+  if (user.id === appState.session?.userId) return '不能删除当前登录账户';
+  return '';
+}
+function confirmDeleteUser(user) {
+  if (busy.value || userDeleteBlock(user)) return;
+  askConfirm('删除用户', `确定永久删除账户 ${user.email}？账户的登录会话与 API 密钥将失效；其邮箱和历史邮件会保留，邮箱将不再归属于该账户。`, async () => {
+    await api(`/api/admin/users/${user.id}`, { method: 'DELETE' });
+    toast('用户已删除，邮箱和邮件已保留');
+    if (users.value.length === 1 && userPage.value > 1) userPage.value--;
+    else await loadUsers();
+  }, '删除用户');
 }
 async function saveUser() {
   if (!selectedUser.value) return;
@@ -1048,7 +1064,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
                   <td>{{ user.mailbox_count }}</td>
                   <td class="muted">{{ user.last_login_at ? formatDate(user.last_login_at) : '从未登录' }}</td>
                   <td class="muted">{{ formatDate(user.created_at, { time: false }) }}</td>
-                  <td class="action-cell"><div class="actions"><button class="btn sm" type="button" @click="openUser(user)">编辑</button></div></td>
+                  <td class="action-cell"><div class="actions"><button class="btn sm" type="button" @click="openUser(user)">编辑</button><span :title="userDeleteBlock(user) || '删除用户'"><button class="btn sm danger" type="button" :disabled="Boolean(busy || userDeleteBlock(user))" :aria-label="userDeleteBlock(user) || `删除 ${user.email}`" @click="confirmDeleteUser(user)"><Trash2 :size="14" />删除</button></span></div></td>
                 </tr>
               </tbody>
             </table>

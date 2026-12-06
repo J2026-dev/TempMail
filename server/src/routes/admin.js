@@ -226,20 +226,37 @@ router.post('/messages/bulk', asyncRoute(async (req, res) => {
   sendData(res, { action: input.action, affected: rows.length, ids: rows.map((row) => row.id) });
 }));
 
+async function activeAdminCount(db = query) {
+  const { rows } = await db("SELECT count(*)::int AS count FROM users WHERE role='admin' AND status='active'");
+  return rows[0].count;
+}
+
+// Serialize deletion, demotion and disabling so concurrent requests cannot
+// both remove an administrator based on the same pre-change count.
+async function lockUserAdministration(client) {
+  await client.query('SELECT pg_advisory_xact_lock(74198, 71202)');
+}
+
+async function requireRemainingAdmin(client, user) {
+  if (user?.role === 'admin' && user.status === 'active' && await activeAdminCount(client.query.bind(client)) <= 1) {
+    throw new ApiError(409, '至少保留一个启用的管理员账户', 'last_admin');
+  }
+}
+
 router.get('/users', asyncRoute(async (req, res) => {
   const input = z.object({ search: z.string().max(200).default(''), page: z.coerce.number().int().min(1).default(1), limit: z.coerce.number().int().min(1).max(100).default(30) }).parse(req.query || {});
   const params = [];
   let where = '1=1';
   if (input.search) { params.push(`%${input.search}%`); where += ` AND (u.email ILIKE $${params.length} OR u.display_name ILIKE $${params.length})`; }
   params.push(input.limit, (input.page - 1) * input.limit);
-  const { rows } = await query(
+  const [{ rows }, activeAdmins] = await Promise.all([query(
     `SELECT u.id,u.email,u.role,u.status,u.display_name,u.last_login_at,u.created_at,
       (SELECT count(*)::int FROM mailboxes m WHERE m.owner_user_id=u.id AND m.deleted_at IS NULL) AS mailbox_count,
       count(*) OVER()::int AS total
      FROM users u WHERE ${where} ORDER BY u.created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
     params
-  );
-  sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page });
+  ), activeAdminCount()]);
+  sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page, activeAdmins });
 }));
 
 router.post('/users', asyncRoute(async (req, res) => {
@@ -297,6 +314,13 @@ router.patch('/users/:id', asyncRoute(async (req, res) => {
   values.push(req.params.id);
   const revokeSessions = Boolean(passwordHash || input.status === 'disabled');
   const user = await transaction(async (client) => {
+    if (input.role !== undefined || input.status !== undefined) {
+      await lockUserAdministration(client);
+      if (input.role === 'user' || input.status === 'disabled') {
+        const { rows: [target] } = await client.query('SELECT role,status FROM users WHERE id=$1 FOR UPDATE', [req.params.id]);
+        await requireRemainingAdmin(client, target);
+      }
+    }
     const { rows } = await client.query(`UPDATE users SET ${fields.join(',')},updated_at=now() WHERE id=$${i} RETURNING id,email,role,status,display_name`, values);
     if (!rows[0]) throw new ApiError(404, '用户不存在', 'not_found');
     if (revokeSessions) await client.query('DELETE FROM sessions WHERE user_id=$1', [req.params.id]);
@@ -304,6 +328,23 @@ router.patch('/users/:id', asyncRoute(async (req, res) => {
   });
   await audit(req, 'admin.user.update', { targetType: 'user', targetId: req.params.id, metadata: { role: input.role, status: input.status, passwordReset: Boolean(input.password) } });
   sendData(res, { ...user, sessionsRevoked: revokeSessions });
+}));
+
+router.delete('/users/:id', asyncRoute(async (req, res) => {
+  const id = z.string().uuid().parse(req.params.id).toLowerCase();
+  const user = await transaction(async (client) => {
+    await lockUserAdministration(client);
+    const { rows: [target] } = await client.query('SELECT role,status FROM users WHERE id=$1 FOR UPDATE', [id]);
+    if (!target) throw new ApiError(404, '用户不存在', 'not_found');
+    await requireRemainingAdmin(client, target);
+    if (id === req.session.userId) throw new ApiError(400, '不能删除当前登录账户，请使用另一位管理员账户操作', 'self_delete');
+    // Foreign keys revoke account sessions/keys and detach owned mailboxes;
+    // the mailboxes and their stored mail are not deleted.
+    await client.query('DELETE FROM users WHERE id=$1', [id]);
+    return target;
+  });
+  await audit(req, 'admin.user.delete', { targetType: 'user', targetId: id, metadata: { role: user.role, status: user.status } });
+  sendData(res, { deleted: true, id });
 }));
 
 async function domainDnsSettings() {

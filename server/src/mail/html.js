@@ -46,7 +46,7 @@ const allowedAttributes = {
 };
 
 // Bound the spacing restored from newsletter templates; no functions or negative offsets.
-const spacingLength = '(?:0|(?:[0-9]{1,2}|[12][0-9]{2})(?:\\.[0-9]{1,2})?px|[0-5](?:\\.[0-9]{1,2})?(?:em|rem)|[0-9]{1,2}(?:\\.[0-9]{1,2})?%)';
+const spacingLength = '(?:0|(?:[0-9]{1,2}|[12][0-9]{2})(?:\\.[0-9]{1,2})?px|(?:[0-5](?:\\.[0-9]{1,2})?|\\.[0-9]{1,2})(?:em|rem)|[0-9]{1,2}(?:\\.[0-9]{1,2})?%)';
 const padding = new RegExp(`^${spacingLength}(?:\\s+${spacingLength}){0,3}$`, 'i');
 const marginLength = `(?:${spacingLength}|auto)`;
 const margin = new RegExp(`^${marginLength}(?:\\s+${marginLength}){0,3}$`, 'i');
@@ -84,6 +84,9 @@ const allowedStyles = {
     'align-items': [/^(start|center|end|stretch|baseline|flex-start|flex-end)$/i],
     'justify-content': [/^(start|center|end|flex-start|flex-end|space-between|space-around|space-evenly)$/i],
     gap: [sidePadding],
+    'box-sizing': [/^(?:border-box|content-box)$/i],
+    'white-space': [/^(?:normal|nowrap|pre|pre-wrap|pre-line|break-spaces)$/i],
+    'table-layout': [/^auto$/i],
     'vertical-align': [/^(top|middle|bottom|baseline)$/i]
   }
 };
@@ -137,6 +140,7 @@ export function sanitizeMailHtml(value, options = {}) {
       img: ['http', 'https', 'cid']
     },
     allowedStyles,
+    nonTextTags: ['script', 'style', 'textarea', 'option', 'xmp', 'title'],
     transformTags: {
       ...(forDisplay ? { '*': (tagName, { class: _class, ...attribs }) => ({ tagName, attribs }) } : {}),
       div: (tagName, { 'data-blocked-background': blocked, ...attribs }) => {

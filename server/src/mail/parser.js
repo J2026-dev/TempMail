@@ -6,7 +6,7 @@ import { sanitizeMailHtml, htmlToText } from './html.js';
 
 const MAX_TEXT = 2_000_000;
 const MAX_PREVIEW_RECOVERY_BYTES = 8 * 1024 * 1024;
-const MAIL_HTML_LAYOUT_VERSION = 2;
+const MAIL_HTML_LAYOUT_VERSION = 3;
 
 function addressList(value) {
   if (!value) return [];

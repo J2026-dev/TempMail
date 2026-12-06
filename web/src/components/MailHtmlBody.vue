@@ -113,12 +113,13 @@ function onImageError(event) {
 .mail-image-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding-bottom: 10px; margin-bottom: 12px; border-bottom: 1px solid var(--line-soft); }
 .mail-image-toolbar small { color: var(--muted); font-size: 12px; }
 .mail-plain-content { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
-.mail-html-content { max-width: 100%; overflow-x: auto; }
+.mail-html-content { max-width: 100%; overflow-x: auto; overflow-wrap: break-word; word-break: normal; }
 .mail-html-content :deep(div) { min-width: 0; max-width: 100%; }
 .mail-html-content :deep(.mail-decoration-block) { width: 100%; max-width: min(100%, var(--mail-decoration-width, 100%)); }
 .mail-html-content :deep(.mail-decoration) { display: block; width: 100%; height: auto; }
 .mail-html-content :deep(img) { max-width: 100%; height: auto; }
 .mail-html-content :deep(a) { color: var(--primary); text-decoration: underline; }
 .mail-html-content :deep(table) { max-width: 100%; border-collapse: collapse; }
+.mail-html-content :deep(th), .mail-html-content :deep(td) { overflow-wrap: normal; }
 .mail-html-content :deep(.mail-image-placeholder) { display: inline-block; padding: 4px 7px; border: 1px dashed var(--line); border-radius: 5px; color: var(--muted); background: var(--surface-2); font-size: 11px; }
 </style>

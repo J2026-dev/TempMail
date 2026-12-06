@@ -7,6 +7,7 @@ import { cleanHtml, recoverMailHtml } from '../src/mail/parser.js';
 import { remoteImagePath, resolveRemoteImage, verifyRemoteImagePath, rasterImageType } from '../src/mail/remote-images.js';
 import { collectTelegramImageFiles, selectTelegramImages, telegramImageUpload } from '../src/telegram-images.js';
 import { TelegramService } from '../src/telegram.js';
+import { sanitizeStaticSvg } from '../src/mail/static-svg.js';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jIJcAAAAASUVORK5CYII=', 'base64');
 
@@ -64,13 +65,43 @@ test('historical newsletters recover card spacing, backgrounds and contrast in t
     }
     assert.doesNotMatch(rendered, /class="btn"|background-image:|images\.example/);
   }
-  assert.equal(await recoverMailHtml(stored, raw, { mailHtmlLayoutVersion: 2 }), stored);
+  assert.equal(await recoverMailHtml(stored, raw, { mailHtmlLayoutVersion: 3 }), stored);
   assert.equal(await recoverMailHtml(stored, 'x'.repeat(8 * 1024 * 1024 + 1), {}), stored);
   const unsigned = renderMailHtml(original, [], () => '');
   assert.match(unsigned, /data-blocked-background="unavailable"/);
   assert.doesNotMatch(unsigned, /images\.example/);
   assert.deepEqual(collectRemoteImageUrls(original), [source]);
   assert.deepEqual(collectRemoteImageUrls(cleanHtml(original)), [source]);
+});
+
+test('historical workflow notices recover table styles and button padding without leaking document titles', async () => {
+  const html = `<html><head><title>Duplicate title</title></head><body>
+    <table><tr><th style="width:24px;box-sizing:border-box">Status</th><th style="width:100%">Job</th>
+    <th style="white-space:nowrap">Annotations</th></tr></table>
+    <a href="https://example.com/run" style="padding:.75em 1.5em">View workflow run</a></body></html>`;
+  const raw = `MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n${html}`;
+  const recovered = await recoverMailHtml('<p>stored older layout</p>', raw, { mailHtmlLayoutVersion: 2 });
+  for (const source of [recovered, cleanHtml(html)]) {
+    const rendered = renderMailHtml(source, [], () => '');
+    assert.match(rendered, /box-sizing:border-box">Status/);
+    assert.match(rendered, /white-space:nowrap">Annotations/);
+    assert.match(rendered, /<a\b[^>]*style="padding:\.75em 1\.5em"[^>]*>View workflow run<\/a>/);
+    assert.doesNotMatch(rendered, /Duplicate title/);
+  }
+});
+
+test('remote SVG logos retain static geometry and discard unsupported elements and attributes', () => {
+  const source = Buffer.from(`<?xml version="1.0"?><svg width="140" height="32" viewBox="0 0 140 32" xmlns="http://www.w3.org/2000/svg">
+    <path d="M0,0 H20 V20 Z" fill="#abc"/><circle cx="30" cy="20" r="6"/>
+    <image/><animate/><text>Unsupported caption</text></svg>`);
+  const svg = sanitizeStaticSvg(source).toString();
+  assert.match(svg, /viewBox="0 0 140 32"/);
+  assert.match(svg, /<path d="M0,0 H20 V20 Z" fill="#abc">/);
+  assert.match(svg, /<circle cx="30" cy="20" r="6">/);
+  assert.doesNotMatch(svg, /<image|<animate|Unsupported caption/);
+  assert.equal(sanitizeStaticSvg(Buffer.from('<html><svg><path d="M0 0"/></svg></html>')), null);
+  assert.equal(sanitizeStaticSvg(Buffer.from('<svg><image/></svg>')), null);
+  assert.equal(sanitizeStaticSvg(Buffer.alloc(256 * 1024 + 1)), null);
 });
 
 test('Telegram prioritizes content images ahead of icons and omits explicit tracking pixels', () => {

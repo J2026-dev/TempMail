@@ -7,6 +7,7 @@ import { isBlockedIp } from '../net-utils.js';
 import { requireAuth } from '../auth.js';
 import { asyncRoute, rateLimit } from '../http.js';
 import { webImageUrl } from './html.js';
+import { sanitizeStaticSvg } from './static-svg.js';
 
 const MAX_BYTES = 5 * 1024 * 1024;
 const MAX_URL = 4096;
@@ -83,7 +84,7 @@ export async function resolveRemoteImage(value, lookup = dns.lookup) {
   return { url, ...(addresses.find((item) => item.family === 4) || addresses[0]) };
 }
 
-function getImage(url, address, family, signal) {
+function getImage(url, address, family, signal, allowStaticSvg) {
   return new Promise((resolve, reject) => {
     const transport = url.protocol === 'https:' ? https : http;
     const req = transport.get(url, {
@@ -112,15 +113,21 @@ function getImage(url, address, family, signal) {
       res.on('end', () => {
         const data = Buffer.concat(chunks, length);
         const type = rasterImageType(data);
-        if (!type) return reject(Error('不支持的图片类型'));
-        resolve({ type, data });
+        if (type) return resolve({ type, data });
+        const advertisedType = String(headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+        let svg = null;
+        try {
+          if (allowStaticSvg && advertisedType === 'image/svg+xml') svg = sanitizeStaticSvg(data);
+        } catch (error) { return reject(error); }
+        if (!svg) return reject(Error('不支持的图片类型'));
+        resolve({ type: 'image/svg+xml', data: svg });
       });
     });
     req.on('error', reject);
   });
 }
 
-export async function fetchRemoteMailImage(value) {
+export async function fetchRemoteMailImage(value, { allowStaticSvg = false } = {}) {
   await acquireDownloadSlot();
   const signal = AbortSignal.timeout(7000);
   let cancel;
@@ -132,7 +139,7 @@ export async function fetchRemoteMailImage(value) {
     let next = value;
     for (let i = 0; i < 4; i++) {
       const { url, address, family } = await Promise.race([resolveRemoteImage(next), deadline]);
-      const result = await getImage(url, address, family, signal);
+      const result = await getImage(url, address, family, signal, allowStaticSvg);
       if (!result.redirect) return result;
       next = new URL(result.redirect, url).href;
     }
@@ -148,8 +155,8 @@ export function registerRemoteImageRoute(app) {
     const url = verifyRemoteImagePath(req.query.p, req.query.s, req.session.id);
     if (!url) return res.sendStatus(404);
     try {
-      const { type, data } = await fetchRemoteMailImage(url);
-      res.set({ 'Content-Type': type, 'Cache-Control': 'private, no-store', 'Content-Security-Policy': "default-src 'none'; sandbox" });
+      const { type, data } = await fetchRemoteMailImage(url, { allowStaticSvg: true });
+      res.set({ 'Content-Type': type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-store', 'Content-Security-Policy': "default-src 'none'; base-uri 'none'; form-action 'none'; sandbox" });
       res.send(data);
     } catch { res.sendStatus(502); }
   }));
