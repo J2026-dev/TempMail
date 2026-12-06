@@ -167,6 +167,7 @@ let smtpServer;
 let stopping = false;
 let smtpTlsWatchTimer;
 const telegram = new TelegramService();
+app.locals.telegram = telegram;
 
 function smtpTlsSignature() {
   const signature = {};

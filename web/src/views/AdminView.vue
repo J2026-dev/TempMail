@@ -115,6 +115,17 @@ const telegram = reactive({
   enabled: false, chatId: '', privilegedUserIds: '', defaultMailboxMode: 'temporary', defaultTtlHours: 24,
   autoSummarizeLongMail: false, forwardRemoteImages: false, token: '', botUsername: '', tokenConfigured: false
 });
+const telegramCheck = ref(null);
+const telegramPollingMessage = computed(() => ({
+  receiving: '命令轮询已连通。请到 Bot 私聊发送 /start 验证回复。',
+  webhook_active: '该 Bot 已配置 Webhook，Temp Mail 无法用长轮询接收命令。如果 Bot 已从旧服务迁移，可解除 Webhook；仍在使用旧服务时请勿解除。',
+  polling_conflict: '另一个进程正在用同一 Token 接收命令。请停止旧 VPS、其他容器或测试程序上的 Bot 实例，再重新检测。',
+  disabled: 'Telegram 尚未启用。启用并保存后，Temp Mail 才会接收命令。',
+  unsaved: '正在检测尚未保存的 Token。保存并启用后，才能检查本实例的命令接收状态。',
+  token_invalid: '当前轮询报告 Token 无效。请检查设置后重新检测。',
+  unavailable: '当前未能接收命令。请检查容器到 api.telegram.org 的网络及应用日志。',
+  waiting: '正在等待 Temp Mail 轮询 Telegram。请稍等约 20 秒后重新检测。'
+})[telegramCheck.value?.polling]);
 const backupForm = reactive({
   enabled: false, encryptionEnabled: false, location: 'local', schedule: '03:00', retentionDays: 14, localRetentionDays: 0,
   webdavUrl: '', webdavUsername: '', webdavPassword: '', webdavAllowHttp: false,
@@ -537,6 +548,7 @@ async function saveTelegram() {
     if (telegram.token.trim()) body.telegram_bot_token = telegram.token.trim();
     await api('/api/admin/settings', { method: 'PATCH', body });
     telegram.token = '';
+    telegramCheck.value = null;
     toast('Telegram 设置已保存');
     await loadSettings();
   } catch (error) { toastError(error); }
@@ -544,13 +556,22 @@ async function saveTelegram() {
 }
 async function testTelegram() {
   busy.value = 'telegram-test';
+  telegramCheck.value = null;
   try {
     const body = { chatId: telegram.chatId.trim() || undefined };
     if (telegram.token.trim()) body.token = telegram.token.trim();
     const result = await api('/api/admin/telegram/test', { method: 'POST', body });
-    toast(`Telegram 连接成功${result.bot?.username ? `：@${result.bot.username}` : ''}`);
+    telegramCheck.value = result;
+    if (result.bot?.username && !body.token) telegram.botUsername = result.bot.username;
   } catch (error) { toastError(error); }
   finally { busy.value = ''; }
+}
+function takeOverTelegram() {
+  askConfirm('解除旧 Webhook？', '解除后，旧服务将不再通过 Webhook 接收此 Bot 的消息。待处理的 Telegram 消息不会被主动丢弃。', async () => {
+    const result = await api('/api/admin/telegram/take-over', { method: 'POST' });
+    telegramCheck.value = { ...telegramCheck.value, ...result, canTakeOver: false };
+    toast('已解除旧 Webhook。请在 Bot 私聊发送 /start');
+  }, '解除 Webhook');
 }
 async function savePrivateSite() {
   busy.value = 'private-site';
@@ -1312,7 +1333,14 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
                 <label class="field"><span>Bot 临时邮箱默认有效期（小时）</span><input v-model.number="telegram.defaultTtlHours" class="input" type="number" min="1" max="720" :disabled="telegram.defaultMailboxMode === 'permanent'" required><small>临时邮箱创建时使用；用户可在命令中写 30m、12h 或 7d 覆盖。</small></label>
               </div>
               <div class="alert">当前 Bot：{{ telegram.botUsername ? '@' + telegram.botUsername : '尚未验证' }}。用户先登录网页邮箱，在“Telegram 绑定”中获取 10 分钟有效的绑定码，再向 Bot 发送 <code>/bind 绑定码</code>。</div>
-              <div class="actions"><button class="btn primary" type="submit" :disabled="busy === 'telegram'"><LoaderCircle v-if="busy === 'telegram'" class="spin" :size="15" /><KeyRound v-else :size="15" />保存设置</button><button class="btn" type="button" :disabled="busy === 'telegram-test'" @click="testTelegram"><LoaderCircle v-if="busy === 'telegram-test'" class="spin" :size="15" /><Play v-else :size="15" />测试连接</button></div>
+              <div class="actions"><button class="btn primary" type="submit" :disabled="Boolean(busy)"><LoaderCircle v-if="busy === 'telegram'" class="spin" :size="15" /><KeyRound v-else :size="15" />保存设置</button><button class="btn" type="button" :disabled="Boolean(busy)" @click="testTelegram"><LoaderCircle v-if="busy === 'telegram-test'" class="spin" :size="15" /><Play v-else :size="15" />测试连接与命令</button></div>
+              <div v-if="telegramCheck" class="alert" :class="telegramCheck.polling === 'receiving' && telegramCheck.menuSynced && telegramCheck.testMessageSent !== false ? 'success' : 'warn'" role="status">
+                <strong>Telegram API 已连接<span v-if="telegramCheck.bot?.username">：@{{ telegramCheck.bot.username }}</span></strong>
+                <div>{{ telegramPollingMessage }}</div>
+                <div v-if="!telegramCheck.menuSynced">命令菜单同步失败，仍可手动发送命令。</div>
+                <div v-if="telegramCheck.testMessageSent === false">未能发送测试通知，请检查 Chat ID，并确认该会话能够接收 Bot 消息。</div>
+                <div v-if="telegramCheck.canTakeOver && !telegram.token.trim()" class="actions"><button class="btn" type="button" :disabled="Boolean(busy)" @click="takeOverTelegram">解除旧 Webhook</button></div>
+              </div>
             </div>
           </form>
           <section class="card command-card">

@@ -15,6 +15,7 @@ import { audit } from '../audit.js';
 import { assertMailboxCanSend, getDefaultMailboxPermissions } from '../mailbox-permissions.js';
 import { listAiModels, testAiConnection, validateAiBaseUrl } from '../ai.js';
 import { TELEGRAM_COMMANDS, normalizeTelegramUserIds } from '../telegram-policy.js';
+import { telegramApi } from '../telegram-api.js';
 import {
   backupStatus, createBackup, listLocalBackups, listRemoteBackups,
   readLocalBackup, restoreBackupPath, restoreLocalBackup, restoreRemoteBackup,
@@ -956,28 +957,40 @@ router.post('/ai/test', asyncRoute(async (req, res) => {
 
 router.post('/telegram/test', asyncRoute(async (req, res) => {
   const input = z.object({ token: z.string().max(300).optional(), chatId: z.string().max(80).optional() }).parse(req.body || {});
-  const token = input.token || decryptSecret(await getSetting('telegram_token_enc', ''));
+  const savedToken = decryptSecret(await getSetting('telegram_token_enc', ''));
+  const token = input.token || savedToken;
   if (!token) throw new ApiError(400, '尚未配置 Bot Token', 'telegram_token_required');
-  const response = await fetch(`https://api.telegram.org/bot${token}/getMe`, { signal: AbortSignal.timeout(15000) });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok || !body.ok) throw new ApiError(502, body.description || 'Telegram 连接失败', 'telegram_test_failed');
-  if (body.result?.username) await setSetting('telegram_bot_username', body.result.username);
-  const commands = await fetch(`https://api.telegram.org/bot${token}/setMyCommands`, {
-    method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ commands: TELEGRAM_COMMANDS }), signal: AbortSignal.timeout(15000)
-  });
-  const commandsBody = await commands.json().catch(() => ({}));
-  if (!commands.ok || !commandsBody.ok) throw new ApiError(502, commandsBody.description || 'Telegram 命令菜单同步失败', 'telegram_commands_failed');
-  if (input.chatId) {
-    const send = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ chat_id: input.chatId, text: 'Temp Mail 通知测试成功。', disable_web_page_preview: true }),
-      signal: AbortSignal.timeout(15000)
-    });
-    const sendBody = await send.json().catch(() => ({}));
-    if (!send.ok || !sendBody.ok) throw new ApiError(502, sendBody.description || '测试消息发送失败', 'telegram_send_failed');
+  const call = (method, payload) => telegramApi(token, method, payload, 15_000);
+  let bot;
+  try { bot = await call('getMe'); }
+  catch (error) {
+    throw new ApiError(400, error.code === 'token_invalid' ? 'Bot Token 无效' : '无法连接 Telegram，请检查服务器到 api.telegram.org 的网络', 'telegram_test_failed');
   }
-  sendData(res, { connected: true, bot: body.result });
+  const saved = token === savedToken;
+  if (saved && bot.username) await setSetting('telegram_bot_username', bot.username);
+  const [webhook, menuSynced, testMessageSent] = await Promise.all([
+    call('getWebhookInfo').catch(() => null),
+    call('setMyCommands', { commands: TELEGRAM_COMMANDS }).catch(() => false),
+    input.chatId
+      ? call('sendMessage', { chat_id: input.chatId, text: 'Temp Mail 通知测试成功。', disable_web_page_preview: true }).then(() => true, () => false)
+      : null
+  ]);
+  const enabled = saved && await getSetting('telegram_enabled', false);
+  const receiver = req.app.locals.telegram?.commandPollingState(token) || 'waiting';
+  const polling = webhook?.url ? 'webhook_active' : !saved ? 'unsaved' : !enabled ? 'disabled'
+    : receiver === 'webhook_active' && webhook ? 'waiting' : receiver;
+  sendData(res, { connected: true, bot, polling, menuSynced, testMessageSent, canTakeOver: enabled && Boolean(webhook?.url) });
+}));
+
+router.post('/telegram/take-over', asyncRoute(async (req, res) => {
+  const token = decryptSecret(await getSetting('telegram_token_enc', ''));
+  if (!token || !(await getSetting('telegram_enabled', false))) {
+    throw new ApiError(400, '请先启用 Telegram 并保存 Bot Token', 'telegram_not_enabled');
+  }
+  try { await telegramApi(token, 'deleteWebhook', { drop_pending_updates: false }, 15_000); }
+  catch { throw new ApiError(400, '无法解除 Webhook，请检查 Bot Token 和服务器网络后重试', 'telegram_webhook_remove_failed'); }
+  await audit(req, 'admin.telegram.take_over', { targetType: 'settings' });
+  sendData(res, { polling: 'waiting' });
 }));
 
 router.post('/webdav/test', asyncRoute(async (req, res) => {

@@ -130,8 +130,8 @@
     <div class="table-wrap"><table>
       <thead><tr><th>现象</th><th>检查</th></tr></thead>
       <tbody>
-        <tr><td>Bot 不回复</td><td>Token 是否正确、容器能否访问 <code>api.telegram.org</code>、应用日志是否显示 polling 错误。</td></tr>
-        <tr><td>输入 <code>/</code> 没有菜单</td><td>重启应用让 Bot 重新执行 <code>setMyCommands</code>；确认 BotFather 中未设置冲突命令。</td></tr>
+        <tr><td>能转发邮件但不回复命令</td><td>先在 Bot 私聊发送 <code>/start</code>，再到后台「Telegram → 测试连接与命令」。若提示有旧 Webhook，仅在旧服务已停用时点击「解除旧 Webhook」；若提示轮询冲突，关闭其他使用同一 Token 接收命令的实例。</td></tr>
+        <tr><td>输入 <code>/</code> 没有菜单</td><td>先手动发送命令验证。可在后台重新同步菜单，然后重新打开 Telegram 私聊。</td></tr>
         <tr><td>只收到一次 / 重复收到</td><td>检查全局管理员默认转发、具体邮箱绑定和通知开关。</td></tr>
         <tr><td>验证码缺失</td><td>邮件可能使用图片验证码或特殊模板；查看网页原文并反馈样本。</td></tr>
         <tr><td>AI 报错</td><td>检查 Base URL、模型名、Key、额度、出口网络和 <code>/chat/completions</code> 兼容性。</td></tr>

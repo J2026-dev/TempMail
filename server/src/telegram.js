@@ -10,6 +10,7 @@ import { TELEGRAM_COMMANDS, generateTelegramMailboxPrefix, isTelegramPrivileged,
 import { extractStoredVerificationCode } from './mail/parser.js';
 import { collectRemoteImageUrls, htmlToText } from './mail/html.js';
 import { collectTelegramImageFiles, telegramImageUpload, TELEGRAM_IMAGE_LIMIT, TELEGRAM_IMAGE_BYTES, TELEGRAM_REMOTE_CANDIDATE_LIMIT } from './telegram-images.js';
+import { telegramApi } from './telegram-api.js';
 
 const TELEGRAM_MESSAGE_LIMIT = 3_900;
 const TELEGRAM_MAX_ACTIVE_AUTO_SUMMARIES = 3;
@@ -268,8 +269,8 @@ export function splitTelegramHtml(value, limit = TELEGRAM_MESSAGE_LIMIT) {
 }
 
 function splitCommand(text) {
-  const match = String(text || '').match(/^\/([a-zA-Z0-9_]+)(?:@[^\s]+)?(?:\s+([\s\S]*))?$/);
-  return match ? { command: match[1].toLowerCase(), args: (match[2] || '').trim() } : null;
+  const match = String(text || '').trim().match(/^\/([a-zA-Z0-9_]+)(?:@([a-zA-Z0-9_]+))?(?:\s+([\s\S]*))?$/);
+  return match ? { command: match[1].toLowerCase(), target: match[2]?.toLowerCase(), args: (match[3] || '').trim() } : null;
 }
 
 export function buildTelegramNewMailText(item = {}) {
@@ -282,10 +283,11 @@ export class TelegramService {
     this.offset = 0;
     this.token = '';
     this.botName = '';
-    this.lastError = '';
+    this.pollingState = 'waiting';
     this.newMailboxAttempts = new Map();
     this.commandAttempts = new Map();
     this.commandsSynced = false;
+    this.nextMenuSync = 0;
     this.activeAutoSummaries = 0;
     this.activeImageForwards = 0;
     this.waitingImageForwards = [];
@@ -297,15 +299,11 @@ export class TelegramService {
   }
 
   async api(method, payload = {}) {
-    if (!this.token) throw new Error('Telegram 未配置');
-    const response = await fetch(`https://api.telegram.org/bot${this.token}/${method}`, {
-      method: 'POST',
-      ...(payload instanceof FormData ? { body: payload } : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }),
-      signal: AbortSignal.timeout(35000)
-    });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok || !body.ok) throw new Error(body.description || `Telegram HTTP ${response.status}`);
-    return body.result;
+    return telegramApi(this.token, method, payload);
+  }
+
+  commandPollingState(token) {
+    return token === this.token ? this.pollingState : 'waiting';
   }
 
   async send(chatId, text, options = {}) {
@@ -512,7 +510,8 @@ export class TelegramService {
     const replyText = message.reply_to_message?.text || message.reply_to_message?.caption || '';
     const parsed = splitCommand(message.text);
     if (!parsed) return;
-    const { command, args } = parsed;
+    const { command, args, target } = parsed;
+    if (target && this.botName && target !== this.botName.toLowerCase()) return;
     if (!this.allowCommand(`all:${userId}`, 40, 60_000)) {
       return this.send(chatId, '命令过于频繁，请稍后再试。');
     }
@@ -1059,34 +1058,53 @@ export class TelegramService {
     for (const target of targets) await this.send(target, text);
   }
 
+  async syncCommandMenu(token) {
+    try {
+      if (!this.botName) {
+        const me = await this.api('getMe');
+        if (token !== this.token) return;
+        this.botName = me.username || '';
+        await setSetting('telegram_bot_username', this.botName).catch(() => console.warn('[telegram] 无法保存 Bot 用户名'));
+        if (token !== this.token) return;
+        console.log(`[telegram] Bot 已连接 @${this.botName}`);
+      }
+      await this.api('setMyCommands', { commands: TELEGRAM_COMMANDS });
+      if (token !== this.token) return;
+      this.commandsSynced = true;
+      console.log('[telegram] 命令菜单已同步');
+    } catch {
+      console.warn('[telegram] 命令菜单同步失败，稍后重试（不影响接收命令）');
+    }
+  }
+
   async poll() {
     if (this.busy) return;
     this.busy = true;
     try {
-      const token = await this.tokenFromDb().catch(() => '');
-      if (!token) { this.token = ''; this.commandsSynced = false; return; }
+      const token = await this.tokenFromDb();
       if (token !== this.token) {
         this.token = token;
+        this.offset = 0;
+        this.botName = '';
+        this.pollingState = 'waiting';
         this.commandsSynced = false;
-        const me = await this.api('getMe');
-        this.botName = me.username || '';
-        await setSetting('telegram_bot_username', this.botName);
-        console.log(`[telegram] Bot 已连接 @${this.botName}`);
+        this.nextMenuSync = 0;
       }
-      if (!this.commandsSynced) {
-        await this.api('setMyCommands', { commands: TELEGRAM_COMMANDS });
-        this.commandsSynced = true;
-        console.log('[telegram] 命令菜单已同步');
+      if (!token) return;
+      if (!this.commandsSynced && Date.now() >= this.nextMenuSync) {
+        this.nextMenuSync = Date.now() + 120_000;
+        void this.syncCommandMenu(token);
       }
       const updates = await this.api('getUpdates', { offset: this.offset, timeout: 20, allowed_updates: ['message', 'edited_message'] });
+      this.pollingState = 'receiving';
       for (const update of updates) {
         this.offset = update.update_id + 1;
         await this.handleUpdate(update).catch((error) => console.warn('[telegram] 命令失败', error.message));
       }
-      this.lastError = '';
     } catch (error) {
-      if (error.message !== this.lastError) console.warn('[telegram]', error.message);
-      this.lastError = error.message;
+      const state = ['webhook_active', 'polling_conflict', 'token_invalid'].includes(error.code) ? error.code : 'unavailable';
+      if (this.pollingState !== state) console.warn('[telegram] 接收命令失败：', state);
+      this.pollingState = state;
     } finally { this.busy = false; }
   }
 
