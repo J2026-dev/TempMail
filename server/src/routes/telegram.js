@@ -15,6 +15,7 @@ router.post('/:mailboxId/bind-code', asyncRoute(async (req, res) => {
   await query('INSERT INTO telegram_bind_codes(code,mailbox_id,created_by,expires_at) VALUES($1,$2,$3,now()+\'10 minutes\'::interval)', [code, req.params.mailboxId, req.session.userId || null]);
   const username = await query("SELECT value FROM settings WHERE key='telegram_bot_username'");
   await audit(req, 'telegram.bind_code', { targetType: 'mailbox', targetId: req.params.mailboxId });
+  res.set('Cache-Control', 'no-store');
   sendData(res, { code, expiresIn: 600, botUsername: username.rows[0]?.value || '' });
 }));
 

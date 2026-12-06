@@ -8,11 +8,12 @@ import express from 'express';
 import { simpleParser } from 'mailparser';
 import { buildEml, emlFilename, mailZip, MAX_MAIL_EXPORT_COUNT } from '../src/mail/export.js';
 import { pool } from '../src/db.js';
-import { verifyUserPassword } from '../src/security.js';
+import { verifyUserPassword, verifyAddressPassword } from '../src/security.js';
 import { csrfGuard } from '../src/http.js';
 import { config } from '../src/config.js';
 import admin from '../src/routes/admin.js';
 import messages from '../src/routes/messages.js';
+import telegram from '../src/routes/telegram.js';
 
 const mailId = '38a1a2b5-67d7-4b88-bf67-39a48df7e5ce';
 const boxId = '55d596f5-afa8-4242-8e48-c8f319b5b22c';
@@ -60,12 +61,14 @@ test('download and creation routes enforce authorization, CSRF, limits and scope
   const calls = [];
   const raw = 'Subject: Example\r\n\r\nStored MIME';
   const password = 'test-only-password';
-  let userCreated = false;
+  let pendingUser = '';
+  const users = new Set();
   let boxCreated = false;
   let oversize = false;
   async function fakeQuery(sql, args = []) {
     calls.push({ sql, args });
-    if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql)) return {};
+    if (sql === 'BEGIN' || sql === 'ROLLBACK') { pendingUser = ''; return {}; }
+    if (sql === 'COMMIT') { if (pendingUser) users.add(pendingUser); pendingUser = ''; return {}; }
     if (sql.includes('LEFT JOIN mailbox_members')) return { rows: [{ id: boxId, domain_status: 'active', owner_user_id: accountId }] };
     if (sql.startsWith('SELECT m.*,d.name AS domain')) return { rows: [{ id: boxId }] };
     if (sql.includes('octet_length(raw)')) {
@@ -75,23 +78,35 @@ test('download and creation routes enforce authorization, CSRF, limits and scope
     if (sql.includes('INSERT INTO users(')) {
       assert.equal(await verifyUserPassword(password, args[1]), true);
       assert.notEqual(args[1], password);
-      if (userCreated) return { rows: [] };
-      userCreated = true;
+      if (users.has(args[0])) return { rows: [] };
+      pendingUser = args[0];
       return { rows: [{ id: accountId, email: args[0], role: 'user' }] };
     }
+    if (sql.includes('SELECT key, value FROM settings')) return { rows: [{ key: 'default_mailbox_can_send', value: false }] };
     if (sql.includes('FROM settings')) return { rows: [] };
-    if (sql.includes('FROM domains WHERE name=')) return { rows: [{ id: boxId }] };
+    if (sql.includes('FROM domains WHERE name=')) return { rows: args[0] === 'example.com' ? [{ id: boxId }] : [] };
     if (sql.includes('FROM users WHERE lower(email)')) return { rows: [{ id: accountId }] };
     if (sql.includes('INSERT INTO mailboxes(')) {
       assert.equal(args[3], accountId);
-      assert.equal(args[6], null);
       if (args[0] === 'alias@example.com') {
         throw Object.assign(new Error('address conflict'), { code: '23505', constraint: 'address_claims_pkey' });
       }
+      if (pendingUser) {
+        assert.equal(args[0], pendingUser);
+        assert.equal(args[1], pendingUser.split('@')[0]);
+        assert.match(sql, /VALUES\(\$1,\$2,\$3,\$4,\$5,'',NULL,\$6,\$7\)/);
+        assert.deepEqual(args.slice(5), [false, true]);
+        assert.equal(await verifyAddressPassword(password, args[4]), false);
+        if (args[0] === 'taken@example.com') return { rows: [] };
+        return { rows: [{ id: boxId, address: args[0], owner_user_id: args[3], expires_at: null, can_send: args[5], can_receive: args[6] }] };
+      }
+      assert.equal(args[6], null);
       if (boxCreated) return { rows: [] };
       boxCreated = true;
       return { rows: [{ id: boxId, address: args[0], owner_user_id: args[3] }] };
     }
+    if (sql.startsWith('DELETE FROM telegram_bind_codes')) return {};
+    if (sql.startsWith('INSERT INTO telegram_bind_codes')) return {};
     if (sql.includes('INSERT INTO audit_logs')) return {};
     throw new Error(`Unexpected query ${sql}`);
   }
@@ -100,11 +115,12 @@ test('download and creation routes enforce authorization, CSRF, limits and scope
   const app = express();
   app.use(express.json());
   app.use((req, res, next) => {
-    if (req.get('x-test-role')) req.session = { userId: accountId, role: req.get('x-test-role'), csrf_token: 'test-csrf' };
+    if (req.get('x-test-role')) req.session = { userId: req.get('x-test-role') === 'visitor' ? boxId : accountId, role: req.get('x-test-role'), csrf_token: 'test-csrf' };
     next();
   });
   app.use(csrfGuard);
   app.use('/admin', admin);
+  app.use('/telegram', telegram);
   app.use('/mail', messages);
   app.use((error, req, res, next) => { res.status(error.name === 'ZodError' ? 400 : error.status || 500).json({ error: error.message }); });
   const server = app.listen(0, '127.0.0.1');
@@ -121,8 +137,27 @@ test('download and creation routes enforce authorization, CSRF, limits and scope
   assert.equal((await request('/admin/users', { role: 'admin', body: userBody, csrf: false })).status, 403);
   const createUser = await request('/admin/users', { role: 'admin', body: userBody });
   assert.equal(createUser.status, 201);
-  assert.deepEqual((await createUser.json()).data, { id: accountId, email: 'sample@example.com', role: 'user' });
+  assert.deepEqual((await createUser.json()).data, { id: accountId, email: 'sample@example.com', role: 'user',
+    mailbox: { id: boxId, address: 'sample@example.com', owner_user_id: accountId, expires_at: null, can_send: false, can_receive: true } });
   assert.equal((await request('/admin/users', { role: 'admin', body: userBody })).status, 409);
+  assert.equal((await request('/admin/users', { role: 'admin', body: { ...userBody, email: 'sample@external.example' } })).status, 400);
+  assert.equal((await request('/admin/users', { role: 'admin', body: { ...userBody, email: 'sample+tag@example.com' } })).status, 400);
+  for (const email of ['taken@example.com', 'alias@example.com']) {
+    assert.equal((await request('/admin/users', { role: 'admin', body: { ...userBody, email } })).status, 409);
+    assert.equal(users.has(email), false);
+    assert.equal(calls.at(-1).sql, 'ROLLBACK');
+  }
+
+  const bindPath = `/telegram/${boxId}/bind-code`;
+  assert.equal((await request(bindPath, { role: 'visitor', body: {} })).status, 403);
+  assert.equal((await request(bindPath, { role: 'admin', body: {}, csrf: false })).status, 403);
+  const bindResponse = await request(bindPath, { role: 'admin', body: {} });
+  assert.equal(bindResponse.status, 200);
+  assert.equal(bindResponse.headers.get('cache-control'), 'no-store');
+  const { data: binding } = await bindResponse.json();
+  assert.equal(binding.expiresIn, 600);
+  assert.match(binding.code, /^[A-Z0-9]{1,8}$/);
+  assert.ok(calls.some(({ sql, args }) => sql.includes('INSERT INTO telegram_bind_codes') && args[0] === binding.code && args[1] === boxId));
   const body = { prefix: 'Demo', domain: 'example.com', permanent: true, ownerEmail: 'sample@example.com' };
   const createBox = await request('/admin/mailboxes', { role: 'admin', body });
   assert.equal(createBox.status, 201);

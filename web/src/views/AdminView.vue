@@ -65,7 +65,7 @@ const selectedBackups = reactive({ local: [], remote: [] });
 const createKind = ref('');
 const createdMailbox = ref(null);
 const createDomains = ref([]);
-const createDraft = reactive({ email: '', displayName: '', prefix: '', domain: '', label: '', ownerEmail: '', password: '', permanent: false, ttlHours: 24 });
+const createDraft = reactive({ displayName: '', prefix: '', domain: '', label: '', ownerEmail: '', password: '', permanent: false, ttlHours: 24 });
 const createBusy = computed(() => busy.value === 'create-admin-record');
 const migrationJobs = ref([]);
 const migrationFile = ref(null);
@@ -90,6 +90,15 @@ const aiProviderPresets = [
 ];
 const selectedMailbox = ref(null);
 const mailboxDetail = ref(null);
+const adminBindCode = ref(null);
+const adminBindBusy = ref(false);
+let adminBindRequest = 0;
+let adminBindTimer;
+const canGenerateAdminBindCode = computed(() => {
+  const mailbox = mailboxDetail.value;
+  return mailbox && !mailbox.disabled && mailbox.domain_status === 'active'
+    && (!mailbox.expires_at || new Date(mailbox.expires_at).getTime() > Date.now());
+});
 const mailboxMessages = ref([]);
 const mailboxSent = ref([]);
 const mailboxFolder = ref('inbox');
@@ -391,18 +400,18 @@ async function loadBackups() {
 
 async function openCreate(kind) {
   if (busy.value) return;
-  Object.assign(createDraft, { email: '', displayName: '', prefix: '', domain: '', label: '', ownerEmail: '', password: '', permanent: false, ttlHours: 24 });
+  Object.assign(createDraft, { displayName: '', prefix: '', domain: '', label: '', ownerEmail: '', password: '', permanent: false, ttlHours: 24 });
   createdMailbox.value = null;
-  if (kind === 'mailbox') {
-    busy.value = 'load-create-mailbox';
-    try {
-      const [names, data] = await Promise.all([api('/api/mailboxes/domains/public'), api('/api/admin/settings')]);
-      createDomains.value = names;
-      createDraft.domain = names[0] || '';
-      createDraft.ttlHours = data.settings?.temp_mailbox_ttl_hours ?? 24;
-    } catch (error) { toastError(error); return; }
-    finally { busy.value = ''; }
-  }
+  busy.value = 'load-create-domains';
+  try {
+    const [names, data] = await Promise.all([
+      api('/api/mailboxes/domains/public'), kind === 'mailbox' ? api('/api/admin/settings') : null
+    ]);
+    createDomains.value = names;
+    createDraft.domain = names[0] || '';
+    createDraft.ttlHours = data?.settings?.temp_mailbox_ttl_hours ?? 24;
+  } catch (error) { toastError(error); return; }
+  finally { busy.value = ''; }
   createKind.value = kind;
 }
 
@@ -413,19 +422,19 @@ function closeCreate() {
 }
 
 async function submitCreate() {
-  if (busy.value || createdMailbox.value) return;
+  if (busy.value || createdMailbox.value || !createDomains.value.includes(createDraft.domain)) return;
   const mailbox = createKind.value === 'mailbox';
-  const { email, displayName, password, prefix, domain, label, ownerEmail, permanent, ttlHours } = createDraft;
+  const { displayName, password, prefix, domain, label, ownerEmail, permanent, ttlHours } = createDraft;
   busy.value = 'create-admin-record';
   try {
     const body = mailbox ? { prefix, domain, label, permanent,
       ...(ownerEmail ? { ownerEmail } : {}), ...(password ? { password } : {}), ...(!permanent ? { ttlHours } : {})
-    } : { email, displayName, password };
+    } : { email: `${prefix}@${domain}`, displayName, password };
     const result = await api(mailbox ? '/api/admin/mailboxes' : '/api/admin/users', { method: 'POST', body });
     createDraft.password = '';
     if (mailbox && result.password) createdMailbox.value = result;
     else closeCreate();
-    toast(mailbox ? `已创建邮箱 ${result.address}` : `已创建用户 ${result.email}`);
+    toast(mailbox ? `已创建邮箱 ${result.address}` : `已创建用户和永久邮箱 ${result.mailbox.address}`);
     if (mailbox) { mailboxSearch.value = ''; if (mailboxPage.value === 1) await loadMailboxes(); else mailboxPage.value = 1; }
     else { userSearch.value = ''; if (userPage.value === 1) await loadUsers(); else userPage.value = 1; }
   } catch (error) { toastError(error); }
@@ -661,7 +670,28 @@ function toDateTimeLocal(value) {
 function recipientsLabel(value) {
   return formatRecipients(value) || '—';
 }
+function clearAdminBindCode() {
+  ++adminBindRequest;
+  clearTimeout(adminBindTimer);
+  adminBindCode.value = null;
+  adminBindBusy.value = false;
+}
+async function generateAdminBindCode() {
+  if (adminBindBusy.value || !canGenerateAdminBindCode.value) return;
+  clearAdminBindCode();
+  const request = adminBindRequest;
+  const mailboxId = mailboxDetail.value.id;
+  adminBindBusy.value = true;
+  try {
+    const code = await api(`/api/telegram/${mailboxId}/bind-code`, { method: 'POST', body: {} });
+    if (request !== adminBindRequest || mailboxId !== selectedMailbox.value?.id) return;
+    adminBindCode.value = code;
+    adminBindTimer = setTimeout(clearAdminBindCode, code.expiresIn * 1000);
+  } catch (error) { if (request === adminBindRequest) toastError(error); }
+  finally { if (request === adminBindRequest) adminBindBusy.value = false; }
+}
 async function openMailboxManage(mailbox) {
+  clearAdminBindCode();
   selectedMailbox.value = mailbox;
   adminMailboxBusy.value = 'open';
   try {
@@ -925,6 +955,7 @@ function migrationSummary(report) {
 watch(() => route.params.tab, loadCurrent);
 watch(activeTab, revealActiveTab);
 watch(userPage, loadUsers); watch(mailboxPage, loadMailboxes); watch(deletedMailboxPage, loadMailboxes); watch(queuePage, loadQueue); watch(auditPage, loadAudit);
+watch(() => selectedMailbox.value?.id, clearAdminBindCode);
 function stopAllMailRefresh() {
   clearInterval(allMailTimer);
   allMailTimer = undefined;
@@ -933,7 +964,7 @@ watch([activeTab, allMailAutoRefresh], ([tab, enabled]) => {
   stopAllMailRefresh();
   if (tab === 'messages' && enabled) allMailTimer = setInterval(() => loadAllMail({ background: true }), 15_000);
 }, { immediate: true });
-onBeforeUnmount(() => { ++allMailRequest; stopAllMailRefresh(); });
+onBeforeUnmount(() => { ++allMailRequest; stopAllMailRefresh(); clearAdminBindCode(); });
 onMounted(() => { loadCurrent(); revealActiveTab(); });
 </script>
 
@@ -1537,7 +1568,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 
         <section class="mailbox-admin-settings">
           <div class="section-title-row"><div><span class="eyebrow">ACCESS & POLICY</span><h3>访问、有效期与收发权限</h3></div><ShieldCheck :size="18" /></div>
-          <div class="form-grid">
+          <div class="form-grid mailbox-access-fields">
             <label class="field"><span>邮箱标签</span><input v-model.trim="mailboxDraft.label" class="input" maxlength="80" placeholder="例如：工作、注册验证"></label>
             <label class="field"><span>重新设置访问密码</span><input v-model="mailboxDraft.password" class="input" type="password" minlength="4" maxlength="128" autocomplete="new-password" placeholder="留空则不修改"><small>重置后该邮箱的现有登录会话会立即失效。</small></label>
           </div>
@@ -1548,6 +1579,22 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
             <label class="toggle-row compact"><span><strong>永久邮箱</strong><small>不设置自动到期时间，可由用户或管理员随时调整。</small></span><input v-model="mailboxDraft.permanent" type="checkbox" class="switch"></label>
           </div>
           <label v-if="!mailboxDraft.permanent" class="field mailbox-expiry"><span>到期时间</span><input v-model="mailboxDraft.expiresAt" class="input" type="datetime-local" required><small>到期后邮箱不再收信。修改有效期会注销该邮箱的现有登录会话。</small></label>
+        </section>
+
+        <section class="mailbox-admin-settings mailbox-bind-panel">
+          <div class="section-title-row"><div><span class="eyebrow">TELEGRAM</span><h3>Telegram 绑定</h3></div><Bot :size="18" /></div>
+          <p v-if="!canGenerateAdminBindCode" class="muted">邮箱停用、过期或域名未启用时，无法生成绑定码。</p>
+          <template v-else>
+            <p class="muted">绑定码 10 分钟内有效，限用一次。持有码的 Telegram 账户可接收此邮箱通知和访问邮件，请勿公开分享。</p>
+            <div v-if="adminBindCode" class="mailbox-bind-code" aria-live="polite">
+              <code>/bind {{ adminBindCode.code }}</code>
+              <div class="btn-row">
+                <button class="btn sm" type="button" @click="copy(adminBindCode.code, '绑定码')"><Copy :size="14" />复制绑定码</button>
+                <button class="btn sm" type="button" @click="copy(`/bind ${adminBindCode.code}`, '绑定命令')"><Copy :size="14" />复制命令</button>
+              </div>
+            </div>
+            <button v-else class="btn sm" type="button" :disabled="adminBindBusy || adminMailboxBusy === 'save'" @click="generateAdminBindCode"><LoaderCircle v-if="adminBindBusy" class="spin" :size="14" /><KeyRound v-else :size="14" />生成绑定码</button>
+          </template>
         </section>
 
         <div class="mailbox-browser">
@@ -1623,14 +1670,18 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
         <label class="field"><span>初始密码</span><input class="input mono" :value="createdMailbox.password" readonly autocomplete="off"></label>
       </div>
       <form v-else id="admin-create-record" class="form-stack" @submit.prevent="submitCreate">
+        <p v-if="!createDomains.length" class="alert warn">请先在「域名与 DNS」启用一个邮箱域名。</p>
         <template v-if="createKind === 'user'">
-          <p class="muted">将创建可登录的普通用户，不受开放注册开关影响。</p>
-          <label class="field"><span>登录邮箱</span><input v-model.trim="createDraft.email" class="input" type="email" maxlength="254" required></label>
+          <p class="muted">同时创建同地址的永久邮箱，继承默认收发权限。用户通过「账户登录」即可使用该邮箱，不受开放注册开关影响。</p>
+          <div class="form-grid">
+            <label class="field"><span>用户名</span><input v-model.trim="createDraft.prefix" class="input mono" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}" placeholder="例如 alice" required></label>
+            <label class="field"><span>邮箱域名</span><select v-model="createDraft.domain" class="select" required><option value="" disabled>选择启用的域名</option><option v-for="name in createDomains" :key="name" :value="name">{{ name }}</option></select></label>
+          </div>
+          <p v-if="createDraft.prefix && createDraft.domain" class="user-mailbox-preview muted">账户和邮箱地址：<code>{{ createDraft.prefix.toLowerCase() }}@{{ createDraft.domain }}</code></p>
           <label class="field"><span>显示名称（可选）</span><input v-model.trim="createDraft.displayName" class="input" maxlength="80"></label>
           <label class="field"><span>初始密码</span><input v-model="createDraft.password" class="input" type="password" autocomplete="new-password" minlength="10" maxlength="256" placeholder="至少 10 位" required></label>
         </template>
         <template v-else>
-          <p v-if="!createDomains.length" class="alert warn">请先在「域名与 DNS」启用一个邮箱域名。</p>
           <div class="form-grid">
             <label class="field"><span>邮箱前缀</span><input v-model.trim="createDraft.prefix" class="input mono" maxlength="64" placeholder="example" required><small>以字母或数字开头，允许点、下划线和短横线。</small></label>
             <label class="field"><span>邮箱域名</span><select v-model="createDraft.domain" class="select" required><option value="" disabled>选择启用的域名</option><option v-for="name in createDomains" :key="name" :value="name">{{ name }}</option></select></label>
@@ -1645,7 +1696,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
       <template #footer>
         <button class="btn ghost" type="button" :disabled="createBusy" @click="closeCreate">{{ createdMailbox ? '完成' : '取消' }}</button>
         <button v-if="createdMailbox" class="btn primary" type="button" @click="copy(createdMailbox.password, '初始密码')"><Copy :size="15" />复制密码</button>
-        <button v-else class="btn primary" type="submit" form="admin-create-record" :disabled="createBusy || (createKind === 'mailbox' && !createDomains.length)"><LoaderCircle v-if="createBusy" class="spin" :size="15" />{{ createBusy ? '创建中…' : '确认创建' }}</button>
+        <button v-else class="btn primary" type="submit" form="admin-create-record" :disabled="createBusy || !createDomains.length"><LoaderCircle v-if="createBusy" class="spin" :size="15" />{{ createBusy ? '创建中…' : '确认创建' }}</button>
       </template>
     </BaseModal>
 
@@ -1901,9 +1952,16 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .mailbox-admin-stats strong { margin: 2px 0; font-family: var(--serif); font-size: 24px; font-weight: 400; }
 .mailbox-admin-stats small { color: var(--faint); font-size: 9px; }
 .mailbox-admin-settings { padding: 15px; border: 1px solid var(--line); border-radius: 11px; background: var(--surface-2); }
+.mailbox-access-fields { align-items: start; }
+.mailbox-access-fields .field > :first-child { line-height: 1.5; }
 .mailbox-policy-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
-.toggle-row.compact { padding: 10px 11px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--surface); }
+.mailbox-policy-grid .toggle-row.compact { align-items: start; gap: 10px; padding: 11px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--surface); }
+.mailbox-policy-grid .switch { flex: 0 0 auto; margin: 0; }
 .mailbox-expiry { max-width: 360px; margin-top: 12px; }
+.mailbox-bind-panel p { margin: 0 0 10px; }
+.mailbox-bind-code { display: flex; align-items: center; flex-wrap: wrap; gap: 9px 15px; }
+.mailbox-bind-code > code { padding: 7px 10px; border-radius: 6px; background: var(--primary-soft); color: var(--primary); user-select: all; }
+.user-mailbox-preview { margin: 0; overflow-wrap: anywhere; }
 .mailbox-browser { display: grid; grid-template-columns: minmax(260px, .8fr) minmax(0, 1.2fr); gap: 12px; min-height: 430px; }
 .mailbox-browser-list, .mailbox-browser-detail { min-width: 0; border: 1px solid var(--line); border-radius: 11px; background: var(--surface); overflow: hidden; }
 .mailbox-browser-list { display: flex; flex-direction: column; }
@@ -1999,7 +2057,8 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
   .dns-row > .icon-button { grid-column: 3; grid-row: 1 / span 2; }
   .mailbox-admin-hero { flex-direction: column; }
   .mailbox-admin-badges { justify-content: flex-start; }
-  .mailbox-policy-grid, .mailbox-browser { grid-template-columns: 1fr; }
+  .mailbox-policy-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mailbox-browser { grid-template-columns: 1fr; }
   .mailbox-browser-detail, .browser-placeholder { min-height: 320px; }
 }
 @media (max-width: 560px) {
@@ -2019,6 +2078,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
   .stat-card { min-height: 125px; }
   .quick-grid, .form-grid, .report-summary, .migration-counts { grid-template-columns: 1fr; }
   .mailbox-admin-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mailbox-policy-grid { grid-template-columns: 1fr; }
   .mailbox-admin-identity { align-items: flex-start; }
   .mailbox-admin-identity h3 { font-size: 21px; }
   .admin-message-meta > div { grid-template-columns: 1fr; gap: 3px; }

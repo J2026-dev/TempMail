@@ -245,12 +245,35 @@ router.get('/users', asyncRoute(async (req, res) => {
 router.post('/users', asyncRoute(async (req, res) => {
   const input = z.object({ email: z.string().trim().max(254).email(), displayName: z.string().trim().max(80).default(''),
     password: z.string().min(10).max(256) }).strict().parse(req.body);
-  const { rows: [user] } = await query(`INSERT INTO users(email,password_hash,display_name) VALUES($1,$2,$3)
-    ON CONFLICT (lower(email)) DO NOTHING RETURNING id,email,display_name,role,status,created_at`,
-  [input.email.toLowerCase(), await hashUserPassword(input.password), input.displayName]);
-  if (!user) throw new ApiError(409, '该登录邮箱已用于其他账户', 'user_exists');
-  await audit(req, 'admin.user.create', { targetType: 'user', targetId: user.id });
-  sendData(res, user, 201);
+  const email = input.email.toLowerCase();
+  const [local, domain] = email.split('@');
+  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(local)) {
+    throw new ApiError(400, '用户名须以英文字母或数字开头，允许点、下划线与短横线，最长 64 位', 'invalid_mailbox_prefix');
+  }
+  const [userPasswordHash, mailboxPasswordHash, permissions] = await Promise.all([
+    hashUserPassword(input.password), hashAddressPassword(randomToken(24)), getDefaultMailboxPermissions()
+  ]);
+  const { user, mailbox } = await transaction(async (client) => {
+    const { rows: [domainRow] } = await client.query("SELECT id FROM domains WHERE name=$1 AND status='active' FOR SHARE", [domain]);
+    if (!domainRow) throw new ApiError(400, '请选择已启用的本地邮箱域名', 'domain_unavailable');
+    const { rows: [user] } = await client.query(`INSERT INTO users(email,password_hash,display_name) VALUES($1,$2,$3)
+      ON CONFLICT (lower(email)) DO NOTHING RETURNING id,email,display_name,role,status,created_at`,
+    [email, userPasswordHash, input.displayName]);
+    if (!user) throw new ApiError(409, '该登录邮箱已用于其他账户', 'user_exists');
+    const { rows: [mailbox] } = await client.query(`INSERT INTO mailboxes(address,local_part,domain_id,owner_user_id,password_hash,label,expires_at,can_send,can_receive)
+      VALUES($1,$2,$3,$4,$5,'',NULL,$6,$7) ON CONFLICT (lower(address)) WHERE deleted_at IS NULL DO NOTHING
+      RETURNING id,address,owner_user_id,expires_at,can_send,can_receive`,
+    [email, local, domainRow.id, user.id, mailboxPasswordHash, permissions.canSend, permissions.canReceive]);
+    if (!mailbox) throw new ApiError(409, '同地址邮箱已存在，未创建账户或改动已有邮箱', 'mailbox_exists');
+    return { user, mailbox };
+  }).catch((error) => {
+    if (error.code === '23505' && error.constraint === 'address_claims_pkey') {
+      throw new ApiError(409, '同地址已被邮箱别名占用，未创建账户', 'mailbox_exists');
+    }
+    throw error;
+  });
+  await audit(req, 'admin.user.create', { targetType: 'user', targetId: user.id, metadata: { mailboxId: mailbox.id } });
+  sendData(res, { ...user, mailbox }, 201);
 }));
 
 router.patch('/users/:id', asyncRoute(async (req, res) => {
@@ -515,7 +538,7 @@ router.post('/mailboxes/:id/restore', asyncRoute(async (req, res) => {
 router.get('/mailboxes/:id', asyncRoute(async (req, res) => {
   const { rows } = await query(
     `SELECT m.id,m.address,m.local_part,m.label,m.disabled,m.can_send,m.can_receive,m.expires_at,m.created_at,m.updated_at,
-            u.id AS owner_user_id,u.email AS owner_email,d.id AS domain_id,d.name AS domain,
+            u.id AS owner_user_id,u.email AS owner_email,d.id AS domain_id,d.name AS domain,d.status AS domain_status,
             (SELECT count(*)::int FROM messages x WHERE x.mailbox_id=m.id) AS message_count,
             (SELECT count(*)::int FROM messages x WHERE x.mailbox_id=m.id AND x.is_unread=true) AS unread_count,
             (SELECT count(*)::int FROM sent_messages x WHERE x.mailbox_id=m.id) AS sent_count,
