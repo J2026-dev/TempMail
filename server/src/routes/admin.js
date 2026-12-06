@@ -8,6 +8,7 @@ import { config } from '../config.js';
 import { asyncRoute, sendData, ApiError } from '../http.js';
 import { requireAdmin } from '../auth.js';
 import { getSetting, getSettings, setSetting, setSettings } from '../settings.js';
+import { applyPrivateSiteChange, preparePrivateSiteChange } from '../private-site.js';
 import { normalizeDomain, normalizeMailboxLocalPart, generateDkim, encryptedDkim, dnsRecords, isUsableCatchAllMailbox } from '../domains.js';
 import { encryptSecret, decryptSecret, hashUserPassword, hashAddressPassword, randomToken } from '../security.js';
 import { audit } from '../audit.js';
@@ -854,7 +855,7 @@ router.patch('/settings', asyncRoute(async (req, res) => {
   }).strict().parse(req.body || {});
 
   const values = {};
-  for (const key of settingKeys) if (input[key] !== undefined) values[key] = input[key];
+  for (const key of settingKeys) if (key !== 'private_site_enabled' && input[key] !== undefined) values[key] = input[key];
   if (input.telegram_privileged_user_ids !== undefined) {
     values.telegram_privileged_user_ids = normalizeTelegramUserIds(input.telegram_privileged_user_ids);
   }
@@ -884,15 +885,6 @@ router.patch('/settings', asyncRoute(async (req, res) => {
     const url = values.webdav_url ?? await getSetting('webdav_url', '');
     if (target === 'webdav' && !url) throw new ApiError(400, '使用 WebDAV 备份前请先配置 WebDAV 地址', 'webdav_required');
   }
-  if (input.private_site_password && input.private_site_password.length < 8) {
-    throw new ApiError(400, '站点访问密码至少需要 8 个字符', 'private_site_password_too_short');
-  }
-  if (values.private_site_enabled === true) {
-    const configured = input.private_site_password !== undefined
-      ? Boolean(input.private_site_password)
-      : Boolean(await getSetting('private_site_password_hash', ''));
-    if (!configured) throw new ApiError(400, '启用私密站点前请先设置访问密码', 'private_site_password_required');
-  }
   if (values.ai_enabled === true) {
     const baseUrl = values.ai_base_url ?? await getSetting('ai_base_url', '');
     const model = input.ai_model ?? await getSetting('ai_model', '');
@@ -904,36 +896,25 @@ router.patch('/settings', asyncRoute(async (req, res) => {
     }
   }
 
-  const privatePasswordChanged = input.private_site_password !== undefined;
-  const privatePasswordHash = privatePasswordChanged
-    ? (input.private_site_password ? await hashUserPassword(input.private_site_password) : '')
-    : null;
-  const revokeSiteSessions = privatePasswordChanged || values.private_site_enabled === false;
-  await transaction(async (client) => {
+  const privateSite = await preparePrivateSiteChange({ enabled: input.private_site_enabled, password: input.private_site_password });
+  const updated = Object.keys(values);
+  if (privateSite.enabled !== undefined) updated.push('private_site_enabled');
+  if (privateSite.passwordHash !== undefined) updated.push('private_site_password');
+  const revokeSiteSessions = await transaction(async (client) => {
+    const revoked = await applyPrivateSiteChange(client, privateSite);
     if (Object.keys(values).length) await setSettings(values, client);
-    if (privatePasswordChanged) {
-      if (privatePasswordHash) {
-        await client.query(
-          `INSERT INTO settings(key,value,updated_at) VALUES('private_site_password_hash',$1::jsonb,now())
-           ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()`,
-          [JSON.stringify(privatePasswordHash)]
-        );
-      } else {
-        await client.query("DELETE FROM settings WHERE key='private_site_password_hash'");
-      }
-    }
-    if (revokeSiteSessions) await client.query('DELETE FROM site_access_sessions');
+    return revoked;
   });
 
   await audit(req, 'admin.settings.update', {
     targetType: 'settings',
     metadata: {
-      keys: privatePasswordChanged ? [...Object.keys(values), 'private_site_password'] : Object.keys(values),
+      keys: updated,
       secretUpdated: Boolean(input.telegram_bot_token || input.webdav_password || input.backup_password || input.ai_api_key || input.private_site_password)
     }
   });
   sendData(res, {
-    updated: privatePasswordChanged ? [...Object.keys(values), 'private_site_password'] : Object.keys(values),
+    updated,
     siteSessionsRevoked: revokeSiteSessions
   });
 }));

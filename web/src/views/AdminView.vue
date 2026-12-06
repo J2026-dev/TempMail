@@ -1270,6 +1270,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
               <label class="toggle-row"><span><strong>启用私密站点</strong><small>访客会先进入独立密码页，通过后才能访问站点和登录页。不会使用浏览器原生弹窗。</small></span><input v-model="privateSite.enabled" type="checkbox" class="switch"></label>
               <label class="field"><span>站点访问密码 <span v-if="privateSite.configured" class="pill green">已配置</span></span><input v-model="privateSite.password" class="input" type="password" minlength="8" maxlength="256" autocomplete="new-password" placeholder="留空则保持现有密码"><small>至少 8 位。修改密码会立即注销所有已通过站点密码验证的访问者。</small></label>
               <div class="alert"><ShieldCheck :size="16" /><span>站点密码只保护页面入口，不替代账户登录。管理员和邮箱账户仍需使用各自密码。</span></div>
+              <small class="muted">无法进入后台时，可在 VPS 运维菜单中重设站点密码或关闭访问保护。</small>
               <div class="actions"><button class="btn primary" type="button" :disabled="busy === 'private-site'" @click="savePrivateSite"><LoaderCircle v-if="busy === 'private-site'" class="spin" :size="15" /><Save v-else :size="15" />保存访问保护</button></div>
             </div>
           </section>

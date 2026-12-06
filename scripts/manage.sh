@@ -446,6 +446,47 @@ menu_updates() {
   rollback_source "$target" --yes
 }
 
+run_private_site() {
+  local action="${1:-status}" password confirm
+  require_root
+  require_install
+  case "$action" in
+    status|enable|disable)
+      [[ $# -le 1 ]] || { warn "用法：tempmail private-site status|enable|disable|password"; return 1; }
+      "${COMPOSE[@]}" exec -T tempmail-app node server/src/cli/private-site.js "$action"
+      ;;
+    password)
+      [[ $# -eq 1 && -t 0 ]] || { warn "请在交互式终端执行 tempmail private-site password，不要在命令中传入密码。"; return 1; }
+      IFS= read -r -s -p "新站点访问密码（8–256 个字符）: " password || { printf '\n'; return 1; }
+      printf '\n'
+      IFS= read -r -s -p "再次输入新密码: " confirm || { printf '\n'; return 1; }
+      printf '\n'
+      [[ "$password" == "$confirm" ]] || { warn "两次输入的密码不一致"; return 1; }
+      # Feed the shell builtin directly to stdin; never put the password in process arguments or .env.
+      printf '%s' "$password" | "${COMPOSE[@]}" exec -T tempmail-app node server/src/cli/private-site.js password
+      ;;
+    *) warn "用法：tempmail private-site status|enable|disable|password"; return 1 ;;
+  esac
+}
+
+menu_private_site() {
+  local choice confirm
+  while true; do
+    echo
+    run_private_site status || true
+    echo "1. 启用保护   2. 关闭保护   3. 设置或更换密码   0. 返回"
+    read -r -p "请选择: " choice || return 0
+    case "$choice" in
+      1) run_private_site enable || true ;;
+      2) read -r -p "关闭后网站入口不再要求站点密码，确定？[y/N] " confirm || return 0
+         if [[ "$confirm" =~ ^[yY]$ ]]; then run_private_site disable || true; fi ;;
+      3) run_private_site password || true ;;
+      0) return 0 ;;
+      *) warn "无效选项" ;;
+    esac
+  done
+}
+
 menu() {
   local choice web_domain health
   require_root
@@ -469,6 +510,7 @@ menu() {
   9. 修改网页/邮箱域名       10. 备份与恢复
  11. 重置管理员密码         12. 数据库命令行
  13. 查看管理后台地址       14. 显示常用命令
+ 15. 更新回滚管理           16. 私密站点访问保护
   0. 退出
 ==================================================================
 EOF
@@ -489,6 +531,7 @@ EOF
       13) show_information; pause_menu ;;
       14) usage; pause_menu ;;
       15) menu_updates ;;
+      16) menu_private_site ;;
       0) log "已退出运维控制台"; return ;;
       *) warn "无效选项"; pause_menu ;;
     esac
@@ -513,6 +556,7 @@ usage() {
   backup status|list         查看备份
   backup create [local|webdav]
   backup restore <文件名> [--remote]
+  private-site status|enable|disable|password  管理私密站点（密码交互输入）
   menu                       打开交互式运维菜单（root 快捷命令 tempmail）
 EOF
 }
@@ -583,6 +627,9 @@ main() {
     backup)
       require_install
       run_backup "$@"
+      ;;
+    private-site)
+      run_private_site "$@"
       ;;
     menu)
       menu

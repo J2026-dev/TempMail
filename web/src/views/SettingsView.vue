@@ -88,11 +88,6 @@ function syncMailboxForm() {
   aliasForm.localPart = '';
 }
 function setMailboxExpiry(days) {
-  if (days === null) {
-    mailboxForm.permanent = true;
-    mailboxForm.expiresAt = '';
-    return;
-  }
   mailboxForm.permanent = false;
   mailboxForm.expiresAt = toLocalInput(new Date(Date.now() + Number(days) * 24 * 60 * 60 * 1000));
 }
@@ -329,25 +324,28 @@ onMounted(refreshAll);
             <div v-else class="empty-mini">还没有邮箱。<RouterLink to="/mail">去创建一个</RouterLink></div>
             <template v-if="activeMailbox">
               <div class="mailbox-identity"><span class="mailbox-monogram">{{ (activeMailbox.label || activeMailbox.address).slice(0, 1).toUpperCase() }}</span><div><strong class="mono">{{ activeMailbox.address }}</strong><small>创建于 {{ formatDate(activeMailbox.created_at) }} · {{ permissionLabel(activeMailbox.permission) }}</small></div></div>
-              <form v-if="canManageMailbox" class="stack" @submit.prevent="saveMailbox">
-                <div class="form-grid">
+              <form v-if="canManageMailbox" class="mailbox-profile-form" @submit.prevent="saveMailbox">
+                <div class="mailbox-profile-fields">
                   <label class="field"><span>显示标签</span><input v-model="mailboxForm.label" class="input" maxlength="80" placeholder="例如：产品注册"></label>
-                  <div class="field expiry-control">
-                    <span>有效期</span>
-                    <div class="expiry-presets" role="group" aria-label="快捷设置邮箱有效期">
-                      <button class="btn sm" type="button" @click="setMailboxExpiry(1)">1 天</button>
-                      <button class="btn sm" type="button" @click="setMailboxExpiry(7)">7 天</button>
-                      <button class="btn sm" type="button" @click="setMailboxExpiry(30)">30 天</button>
-                      <button class="btn sm" type="button" @click="setMailboxExpiry(90)">90 天</button>
-                      <button class="btn sm" :class="{ primary: mailboxForm.permanent }" type="button" @click="setMailboxExpiry(null)">永久</button>
-                    </div>
-                    <input v-model="mailboxForm.expiresAt" class="input" type="datetime-local" :disabled="mailboxForm.permanent">
-                    <label class="check-line"><input v-model="mailboxForm.permanent" type="checkbox"><span>永久邮箱，不自动到期</span></label>
-                  </div>
+                  <label class="field"><span>更换访问密码（可选）</span><input v-model="mailboxForm.password" class="input" type="password" autocomplete="new-password" minlength="4" maxlength="128" placeholder="留空则不修改"><small>修改密码后，该邮箱的专用登录会话会立即失效。</small></label>
                 </div>
-                <label class="field"><span>更换访问密码（可选）</span><input v-model="mailboxForm.password" class="input" type="password" minlength="4" maxlength="128" placeholder="留空则不修改"><small>修改密码后，该邮箱的专用登录会话会立即失效。</small></label>
-                <label class="check-line"><input v-model="mailboxForm.disabled" type="checkbox"><span>停用这个邮箱（停止收信与登录）</span></label>
-                <div class="btn-row"><button class="btn primary" type="submit" :disabled="saving === 'mailbox'"><Save :size="15" />{{ saving === 'mailbox' ? '正在保存…' : '保存设置' }}</button><button class="btn danger" type="button" @click="confirmDelete = true"><Trash2 :size="15" />删除邮箱</button></div>
+                <fieldset class="expiry-control">
+                  <legend>邮箱有效期</legend>
+                  <div class="expiry-options">
+                    <label><input v-model="mailboxForm.permanent" name="mailbox-expiry" type="radio" :value="true">永久有效</label>
+                    <label><input v-model="mailboxForm.permanent" name="mailbox-expiry" type="radio" :value="false">指定到期时间</label>
+                  </div>
+                  <div v-if="!mailboxForm.permanent" class="expiry-date">
+                    <label class="field"><span>到期时间（本地时间）</span><input v-model="mailboxForm.expiresAt" class="input" type="datetime-local" required></label>
+                    <div class="expiry-presets" role="group" aria-label="快捷设置邮箱有效期">
+                      <button v-for="days in [1, 7, 30, 90]" :key="days" class="btn sm" type="button" @click="setMailboxExpiry(days)">{{ days }} 天</button>
+                    </div>
+                  </div>
+                </fieldset>
+                <div class="mailbox-profile-actions">
+                  <label class="check-line"><input v-model="mailboxForm.disabled" type="checkbox"><span>停用邮箱（停止收信与登录）</span></label>
+                  <div class="btn-row"><button class="btn primary" type="submit" :disabled="saving === 'mailbox'"><Save :size="15" />{{ saving === 'mailbox' ? '正在保存…' : '保存设置' }}</button><button class="btn danger" type="button" @click="confirmDelete = true"><Trash2 :size="15" />删除邮箱</button></div>
+                </div>
               </form>
               <div v-else class="alert"><strong>当前为{{ permissionLabel(activeMailbox.permission) }}访问。</strong>你可以阅读、下载附件和查看绑定状态；修改邮箱属性、别名和 Telegram 联动需要 manage 权限。</div>
             </template>
@@ -394,9 +392,9 @@ onMounted(refreshAll);
         <section v-if="activeTab === 'telegram'" class="settings-section stack">
           <div class="card settings-card telegram-hero">
             <div class="section-heading"><div><span class="eyebrow">REAL-TIME DELIVERY</span><h2>Telegram 邮件助手</h2><p>一个 Telegram 账户可绑定多个邮箱，在聊天中切换当前邮箱后收信、查验证码、创建邮箱和发信。</p></div><Bot :size="25" /></div>
-            <div class="bot-command-grid">
-              <span><b>/bind</b> 追加绑定邮箱</span><span><b>/address</b> 查看全部绑定</span><span><b>/use #2</b> 切换当前邮箱</span><span><b>/code</b> 查看验证码</span><span><b>/inbox</b> 最近邮件</span><span><b>/ai</b> AI 总结</span><span><b>/send</b> 发送邮件</span><span><b>/unbind</b> 解除指定绑定</span>
-            </div>
+            <ul class="bot-command-grid" aria-label="常用 Bot 命令">
+              <li><code>/bind</code><span>追加绑定邮箱</span></li><li><code>/address</code><span>查看全部绑定</span></li><li><code>/use #2</code><span>切换当前邮箱</span></li><li><code>/code</code><span>查看验证码</span></li><li><code>/inbox</code><span>最近邮件</span></li><li><code>/ai</code><span>AI 总结</span></li><li><code>/send</code><span>发送邮件</span></li><li><code>/unbind</code><span>解除指定绑定</span></li>
+            </ul>
             <div class="btn-row"><button v-if="canManageMailbox" class="btn primary" type="button" :disabled="!activeMailbox || saving === 'bind'" @click="createBindCode"><Link2 :size="15" />{{ saving === 'bind' ? '正在生成…' : '生成绑定码' }}</button><a v-if="bindCode?.botUsername" class="btn" :href="`https://t.me/${bindCode.botUsername}`" target="_blank" rel="noopener noreferrer"><ExternalLink :size="15" />打开 @{{ bindCode.botUsername }}</a></div>
             <div v-if="bindCode" class="bind-code-box"><span>10 分钟内有效</span><strong class="mono">{{ bindCode.code }}</strong><p>在 Telegram Bot 中发送 <code>/bind {{ bindCode.code }}</code></p><button class="btn sm" type="button" @click="copy(`/bind ${bindCode.code}`, '绑定命令')"><Copy :size="13" />复制命令</button></div>
           </div>
@@ -501,17 +499,29 @@ onMounted(refreshAll);
 .security-list span { display: grid; gap: 3px; }
 .security-list strong { font-size: 12px; }
 .security-list small { color: var(--muted); font-size: 10px; }
-.mailbox-select { max-width: 620px; margin-bottom: 18px; }
+.mailbox-select { min-width: 0; margin-bottom: 12px; }
 .mailbox-identity { margin-bottom: 20px; padding: 15px; display: flex; align-items: center; gap: 13px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }
 .mailbox-monogram { width: 44px; height: 44px; display: grid; place-items: center; flex: 0 0 auto; border-radius: 50%; color: #fff; background: var(--primary); font-family: var(--serif); font-size: 21px; }
 .mailbox-identity > div { min-width: 0; display: grid; gap: 4px; }
 .mailbox-identity strong { overflow-wrap: anywhere; }
 .mailbox-identity small { color: var(--muted); font-size: 10px; }
-.check-line { display: flex; align-items: center; gap: 8px; color: var(--ink-soft); font-size: 11px; }
-.expiry-control { min-width: 0; }
-.expiry-presets { display: flex; flex-wrap: wrap; gap: 5px; }
-.expiry-presets .btn { min-height: 30px; padding: 0 9px; font-size: 9px; }
-.expiry-control input:disabled { opacity: .55; cursor: not-allowed; }
+.mailbox-profile-form, .mailbox-profile-fields { display: grid; gap: 16px; }
+.mailbox-profile-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+.mailbox-profile-form .field { min-width: 0; }
+.mailbox-profile-form .field > span, .mailbox-select > span, .expiry-control legend { font-size: 14px; font-weight: 650; }
+.check-line { display: flex; align-items: center; gap: 8px; color: var(--ink-soft); font-size: 13px; }
+.check-line input, .expiry-options input { flex: 0 0 auto; margin: 0; accent-color: var(--primary); }
+.expiry-control { min-width: 0; margin: 0; padding: 8px 14px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-2); }
+.expiry-control legend { padding: 0 5px; }
+.expiry-options, .expiry-presets { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; }
+.expiry-options label { display: inline-flex; align-items: center; gap: 7px; min-height: 32px; font-size: 13px; cursor: pointer; }
+.expiry-date { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 9px 14px; margin-top: 9px; }
+.expiry-date .field { flex: 1 1 210px; max-width: 320px; }
+.expiry-date .input { min-width: 0; }
+.expiry-date .field > span { font-size: 12px; }
+.expiry-presets { gap: 6px; }
+.expiry-presets .btn { min-height: 36px; }
+.mailbox-profile-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
 .alias-form { display: grid; grid-template-columns: minmax(140px, 1fr) auto minmax(170px, .8fr) auto; gap: 8px; align-items: center; }
 .at-separator { color: var(--muted); font-family: var(--mono); }
 .alias-form + .code-block { margin-top: 10px; }
@@ -533,18 +543,22 @@ onMounted(refreshAll);
 .member-row:last-child { border-bottom: 0; }
 .member-copy strong { font-size: 11px; }
 .permission-select { width: 158px; flex: 0 0 auto; }
-.telegram-hero { padding: 20px; display: flex; gap: 16px; align-items: center; border: 1px solid var(--line); border-radius: 11px; color: #fff; background: linear-gradient(135deg, #166a72, #0f6b66 55%, #174d52); }
-.telegram-hero > svg { flex: 0 0 auto; }
-.telegram-hero h3 { margin: 0; font-family: var(--serif); font-size: 24px; font-weight: 400; }
-.telegram-hero p { margin: 4px 0 0; color: rgba(255,255,255,.75); font-size: 11px; line-height: 1.6; }
-.bot-command-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-.bot-command-grid code { padding: 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-2); font-size: 10px; }
+.telegram-hero { display: grid; gap: 14px; }
+.telegram-hero .section-heading { margin-bottom: 0; }
+.telegram-hero .section-heading > svg { flex: 0 0 auto; }
+.telegram-hero .section-heading p { font-size: 13px; }
+.bot-command-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 0; padding: 0; list-style: none; }
+.bot-command-grid li { display: grid; gap: 2px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); color: var(--ink-soft); font-size: 12px; }
+.bot-command-grid code { color: var(--primary); font-weight: 700; overflow-wrap: anywhere; }
 .bind-code-box { padding: 22px; display: grid; justify-items: center; gap: 8px; border: 1px dashed var(--primary); border-radius: 12px; background: var(--primary-soft); text-align: center; }
 .bind-code-box strong { font-family: "Cascadia Code", Consolas, monospace; font-size: clamp(28px, 5vw, 46px); letter-spacing: .12em; }
 .bind-code-box small { color: var(--muted); font-size: 10px; }
 .binding-list { display: grid; gap: 7px; }
 .binding-list > div { padding: 10px 12px; display: flex; align-items: center; gap: 10px; border: 1px solid var(--line); border-radius: 8px; }
-.binding-list span { flex: 1; }
+.binding-dot { flex: 0 0 8px; height: 8px; border-radius: 50%; background: var(--primary); }
+.binding-row > div { min-width: 0; flex: 1; display: grid; gap: 2px; overflow-wrap: anywhere; }
+.binding-row small { color: var(--muted); }
+.binding-row .btn { flex: 0 0 auto; }
 .api-card .section-heading p { font-size: 13px; }
 .api-card .section-heading > svg { flex: 0 0 auto; }
 .api-key-form { display: grid; gap: 20px; }
@@ -595,8 +609,7 @@ onMounted(refreshAll);
   .member-row { align-items: flex-start; flex-wrap: wrap; }
   .member-copy { flex-basis: calc(100% - 46px); }
   .permission-select { width: calc(100% - 42px); margin-left: 44px; }
-  .telegram-hero { align-items: flex-start; }
-  .bot-command-grid { grid-template-columns: 1fr; }
+  .mailbox-profile-fields { grid-template-columns: 1fr; }
   .api-key-fields, .api-scope-grid { grid-template-columns: 1fr; }
   .api-key-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .api-form-footer .btn { width: 100%; }

@@ -78,6 +78,8 @@ tempmail diagnose</code></pre>
     <p>这是管理员快捷入口。普通用户不会看到。后台与前台共享登录会话，但管理接口仍会单独校验管理员角色。</p>
     <h3>私密站点密码和邮箱密码是同一个吗？</h3>
     <p>不是。私密站点密码保护整个网站入口，成功后获得 7 天站点访问 Cookie；邮箱密码用于登录或访问某邮箱。修改站点密码会使站点访问会话失效。</p>
+    <h3>忘记私密站点密码，进不了后台怎么办？</h3>
+    <p>用 root 登录 VPS，运行 <code>tempmail private-site password</code> 并按提示输入两次新密码，或者用 <code>tempmail private-site disable</code> 关闭入口保护。查看状态用 <code>tempmail private-site status</code>，重新启用用 <code>tempmail private-site enable</code>。同样可在 <code>tempmail</code> 运维菜单里操作，无需重启。</p>
 
     <h2>Telegram 与 AI</h2>
     <h3>匿名创建关闭后，管理员还能用 Bot 建邮箱吗？</h3>

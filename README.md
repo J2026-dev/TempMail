@@ -87,6 +87,17 @@ cd /opt/tempmail
 ./scripts/manage.sh status
 ```
 
+私密站点也可以在 `tempmail` 菜单的「私密站点访问保护」中管理，或直接运行：
+
+```bash
+tempmail private-site status    # 查看开关和密码配置状态
+tempmail private-site password  # 隐藏输入并确认新密码
+tempmail private-site enable    # 启用，须先设置访问密码
+tempmail private-site disable   # 关闭，保留密码供下次启用
+```
+
+与网页后台共用设置，无需重启。更换密码或关闭保护会清除站点访问会话，不会修改管理员或邮箱的登录密码。
+
 ## 必要端口
 
 - 入站：`25/TCP`、`80/TCP`、`443/TCP`、`443/UDP`
