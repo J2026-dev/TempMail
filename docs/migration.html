@@ -84,6 +84,7 @@ INSERT INTO ...</code></pre>
       <li>在「邮件管控」或对应邮箱的收件箱和已发邮件中抽样核对。</li>
     </ol>
     <div class="note"><div><strong>之前只导入了邮箱？</strong>可以用原文件重新预检和导入，不必删除已有邮箱。如果预检仍显示 0 封邮件，请确认选择的是旧站实际使用的 D1 数据库，并导出了 <code>raw_mails</code> 和 <code>sendbox</code> 的数据。</div></div>
+    <div class="warning"><div><strong>发件 JSON 的附件不会迁移。</strong>预检和导入报告会提示含非空 <code>attachments</code> 字段的发件数量，正文仍可导入。MIME 发件记录支持解析附件。请保留源导出文件。</div></div>
     <div class="warning"><div><strong>不要忽略表结构警告。</strong>字段映射错误可能导致邮件归属、时间或附件信息不完整。出现未知表或大量跳过项时，先保留导出文件并检查版本差异。</div></div>
 
     <h2>7. 安全边界</h2>

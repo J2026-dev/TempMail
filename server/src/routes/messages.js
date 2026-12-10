@@ -12,7 +12,8 @@ import { config } from '../config.js';
 import { assertMailboxCanSend } from '../mailbox-permissions.js';
 import { renderMailHtml, sanitizeOutboundHtml, sendInlineImage } from '../mail/html.js';
 import { remoteImagePath } from '../mail/remote-images.js';
-import { extractStoredVerificationCode, recoverMailHtml } from '../mail/parser.js';
+import { extractStoredVerificationCode, previewOriginal, recoverMailHtml } from '../mail/parser.js';
+import { receivedDetailFields } from '../mail/original.js';
 import { emlFilename, loadEml, sendMailDownload, withMailExport } from '../mail/export.js';
 
 const router = express.Router();
@@ -123,16 +124,18 @@ for (const [collection, sent] of [['messages', false], ['sent', true]]) {
 
 router.get('/:mailboxId/messages/:messageId', asyncRoute(async (req, res) => {
   const mailbox = await mailboxForRequest(req);
-  const { rows } = await query("SELECT m.*, (SELECT json_agg(json_build_object('id',a.id,'filename',a.filename,'content_type',a.content_type,'size_bytes',a.size_bytes,'content_id',a.content_id)) FROM attachments a WHERE a.message_id=m.id) AS attachments FROM messages m WHERE m.id=$1 AND m.mailbox_id=$2", [req.params.messageId, mailbox.id]);
+  const { rows } = await query(`SELECT ${receivedDetailFields}, m.headers, ${previewOriginal},
+    (SELECT json_agg(json_build_object('id',a.id,'filename',a.filename,'content_type',a.content_type,'size_bytes',a.size_bytes,'content_id',a.content_id)) FROM attachments a WHERE a.message_id=m.id) AS attachments
+    FROM messages m WHERE m.id=$1 AND m.mailbox_id=$2`, [req.params.messageId, mailbox.id]);
   if (!rows[0]) throw new ApiError(404, '邮件不存在', 'not_found');
   const tags = await query('SELECT mt.tag FROM message_tags mt JOIN messages m ON m.id=mt.message_id WHERE mt.message_id=$1 AND m.mailbox_id=$2', [req.params.messageId, mailbox.id]);
-  const { raw, ...mail } = rows[0];
+  const { preview_original: original, ...mail } = rows[0];
   const parsedCode = extractStoredVerificationCode(mail.subject, mail.text_body, mail.html_body);
   if ((mail.verification_code || null) !== (parsedCode || null)) {
     mail.verification_code = parsedCode;
     await query('UPDATE messages SET verification_code=$1 WHERE id=$2', [parsedCode, mail.id]);
   }
-  const html = await recoverMailHtml(mail.html_body, raw, mail.headers);
+  const html = await recoverMailHtml(mail.html_body, original, mail.headers);
   sendData(res, { ...mail, html_body: renderMailHtml(html, mail.attachments, (id) => `/api/${mailbox.id}/attachments/${id}?inline=1`, (url) => remoteImagePath(url, req.session?.id)), tags: tags.rows.map((x) => x.tag) });
 }));
 
@@ -297,7 +300,7 @@ router.post('/:mailboxId/drafts', requireAttachmentUpload(), upload.array('attac
 
 router.post('/:mailboxId/reply/:messageId', requireAttachmentUpload({ sending: true }), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute(async (req, res) => {
   const mailbox = await mailboxForRequest(req);
-  const { rows } = await query('SELECT * FROM messages WHERE id=$1 AND mailbox_id=$2', [req.params.messageId, mailbox.id]);
+  const { rows } = await query('SELECT id,from_address,subject,text_body FROM messages WHERE id=$1 AND mailbox_id=$2', [req.params.messageId, mailbox.id]);
   if (!rows[0]) throw new ApiError(404, '原邮件不存在', 'not_found');
   const original = rows[0];
   req.body.to = original.from_address;
@@ -308,7 +311,7 @@ router.post('/:mailboxId/reply/:messageId', requireAttachmentUpload({ sending: t
 
 router.post('/:mailboxId/forward/:messageId', requireAttachmentUpload({ sending: true }), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute(async (req, res) => {
   const mailbox = await mailboxForRequest(req);
-  const { rows } = await query('SELECT * FROM messages WHERE id=$1 AND mailbox_id=$2', [req.params.messageId, mailbox.id]);
+  const { rows } = await query('SELECT from_address,subject,text_body FROM messages WHERE id=$1 AND mailbox_id=$2', [req.params.messageId, mailbox.id]);
   if (!rows[0]) throw new ApiError(404, '原邮件不存在', 'not_found');
   const original = rows[0];
   req.body.subject = req.body.subject || `Fwd: ${original.subject}`;
@@ -320,7 +323,7 @@ router.post('/:mailboxId/forward/:messageId', requireAttachmentUpload({ sending:
 
 router.post('/:mailboxId/reply/:messageId/drafts', requireAttachmentUpload(), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute(async (req, res) => {
   const mailbox = await mailboxForRequest(req, 'write');
-  const { rows } = await query('SELECT * FROM messages WHERE id=$1 AND mailbox_id=$2', [req.params.messageId, mailbox.id]);
+  const { rows } = await query('SELECT id,from_address,subject FROM messages WHERE id=$1 AND mailbox_id=$2', [req.params.messageId, mailbox.id]);
   if (!rows[0]) throw new ApiError(404, '原邮件不存在', 'not_found');
   const original = rows[0];
   req.body.to = original.from_address;
@@ -330,7 +333,7 @@ router.post('/:mailboxId/reply/:messageId/drafts', requireAttachmentUpload(), up
 
 router.post('/:mailboxId/forward/:messageId/drafts', requireAttachmentUpload(), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute(async (req, res) => {
   const mailbox = await mailboxForRequest(req, 'write');
-  const { rows } = await query('SELECT * FROM messages WHERE id=$1 AND mailbox_id=$2', [req.params.messageId, mailbox.id]);
+  const { rows } = await query('SELECT from_address,subject,text_body FROM messages WHERE id=$1 AND mailbox_id=$2', [req.params.messageId, mailbox.id]);
   if (!rows[0]) throw new ApiError(404, '原邮件不存在', 'not_found');
   const original = rows[0];
   req.body.subject = req.body.subject || `Fwd: ${original.subject}`;

@@ -34,7 +34,9 @@ export async function bootstrap() {
       const existingEmail = await query('SELECT id FROM users WHERE lower(email)=lower($1) LIMIT 1', [config.adminEmail]);
       if (existingEmail.rows[0]) {
         await query(
-          `UPDATE users SET role='admin', status='active', password_hash=$2, updated_at=now() WHERE id=$1`,
+          `WITH changed AS (
+             UPDATE users SET role='admin', status='active', password_hash=$2, updated_at=now() WHERE id=$1 RETURNING id
+           ) DELETE FROM sessions WHERE user_id IN (SELECT id FROM changed)`,
           [existingEmail.rows[0].id, hash]
         );
       } else {
@@ -49,8 +51,10 @@ export async function bootstrap() {
   } else if (config.adminPassword) {
     // 仅在显式提供 ADMIN_FORCE_RESET=1 时重置，避免每次重启覆盖用户修改。
     if (process.env.ADMIN_FORCE_RESET === '1') {
-      await query('UPDATE users SET password_hash = $1, updated_at = now() WHERE role = $2', [await hashUserPassword(config.adminPassword), 'admin']);
-      console.log('[bootstrap] 管理员密码已按 ADMIN_FORCE_RESET 重置');
+      await query(`WITH changed AS (
+        UPDATE users SET password_hash=$1, updated_at=now() WHERE role='admin' RETURNING id
+      ) DELETE FROM sessions WHERE user_id IN (SELECT id FROM changed)`, [await hashUserPassword(config.adminPassword)]);
+      console.log('[bootstrap] 管理员密码已按 ADMIN_FORCE_RESET 重置，旧会话已撤销');
     }
   }
 

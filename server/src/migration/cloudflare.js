@@ -318,6 +318,12 @@ const strings = (values) => [...new Set(values.flatMap((value) => typeof value =
   ? value.split(/[,;]/).map((item) => item.trim().toLowerCase()).filter(Boolean) : []))];
 const safeText = (value) => typeof value === 'string' ? value.replaceAll('\0', '') : '';
 
+function hasAttachmentPayload(value) {
+  if (typeof value === 'string') return !['', '[]', '{}', 'null'].includes(value.trim());
+  if (Array.isArray(value) || ArrayBuffer.isView(value)) return value.length > 0;
+  return value != null && typeof value === 'object' && Object.keys(value).length > 0;
+}
+
 async function prepareMail(row, sent) {
   const raw = await decodeMail(row);
   if (sent && raw.subarray(0, 128).toString('utf8').trimStart().startsWith('{')) {
@@ -332,7 +338,8 @@ async function prepareMail(row, sent) {
       : content.find((item) => item?.type === 'text/plain')?.value) || htmlToText(html);
     const to = typeof data.to_mail === 'string' ? strings([data.to_mail]) : recipients('to');
     if (!to.length || (!text && !html)) throw new InvalidMigrationRow('发件记录缺少收件人或正文');
-    return { raw, sentData: { to, cc: recipients('cc'), bcc: recipients('bcc'), subject: safeText(data.subject), text, html, attachments: [] } };
+    const unimportedJsonAttachments = [data.attachments, row.attachments].some(hasAttachmentPayload);
+    return { raw, unimportedJsonAttachments, sentData: { to, cc: recipients('cc'), bcc: recipients('bcc'), subject: safeText(data.subject), text, html, attachments: [] } };
   }
   if (!hasMailHeaders(raw)) throw new InvalidMigrationRow('原始内容没有可识别的邮件头');
   let parsed;
@@ -386,7 +393,7 @@ export async function migrateCloudflareBackup(input, { fileName = 'cloudflare-ex
     ready: { addresses: 0, rawMails: 0, sentMessages: 0 },
     imported: { addresses: 0, autoMailboxes: 0, rawMails: 0, sentMessages: 0 },
     skipped: { addresses: 0, rawMails: 0, sentMessages: 0, duplicateMessages: 0, duplicateSent: 0 },
-    existingMailboxes: 0, missingMailboxes: 0, oversizedAttachments: 0, hasFailures: false,
+    existingMailboxes: 0, missingMailboxes: 0, oversizedAttachments: 0, sentJsonWithUnimportedAttachments: 0, hasFailures: false,
     warnings: [], errors: [], domains: []
   };
   const knownAddresses = new Set();
@@ -433,6 +440,7 @@ export async function migrateCloudflareBackup(input, { fileName = 'cloudflare-ex
           const parts = splitAddress(row?.address);
           if (!parts) throw new InvalidMigrationRow('邮件对应的邮箱地址无效');
           const mail = await prepareMail(row, sent);
+          if (mail.unimportedJsonAttachments) report.sentJsonWithUnimportedAttachments++;
           report.oversizedAttachments += (mail.parsed?.attachments || []).filter((item) => item.content?.length > 20 * 1024 * 1024).length;
           if (register(parts)) missingAddresses.add(parts.address);
           report.ready[key]++;
@@ -452,6 +460,7 @@ export async function migrateCloudflareBackup(input, { fileName = 'cloudflare-ex
     report.missingMailboxes = missingAddresses.size;
     if (report.missingMailboxes) report.warnings.push(`${report.missingMailboxes} 个地址只在历史邮件中出现，目标没有对应邮箱时会自动创建。`);
     if (report.oversizedAttachments) report.warnings.push(`${report.oversizedAttachments} 个附件超过 20 MiB，无法单独下载；收件的原始 .eml 仍会保留。`);
+    if (report.sentJsonWithUnimportedAttachments) report.warnings.push(`${report.sentJsonWithUnimportedAttachments} 封 JSON 发件记录含有非空的 attachments 字段。支持导入正文，但不支持导入这些附件；请保留源文件。`);
     if (!report.counts.rawMails && !report.counts.sentMessages) report.warnings.push('导出文件没有任何邮件记录。若旧站有邮件，请检查是否选对 D1 数据库，并且导出了表数据。');
     report.domains = [...domainCounts].map(([key, count]) => ({ key, count })).sort((a, b) => a.key.localeCompare(b.key));
     report.counts.domains = report.domains.length;

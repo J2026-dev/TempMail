@@ -59,7 +59,7 @@ test('mail ZIP has valid file names, offsets, lengths and CRCs across multiple e
 
 test('download and creation routes enforce authorization, CSRF, limits and scoped queries', async (t) => {
   const calls = [];
-  const raw = 'Subject: Example\r\n\r\nStored MIME';
+  const raw = Buffer.concat([Buffer.from('Subject: Example\r\nContent-Transfer-Encoding: 8bit\r\n\r\nStored MIME'), Buffer.from([0, 0xe9, 0xff, 13, 10])]);
   const password = 'test-only-password';
   let pendingUser = '';
   const users = new Set();
@@ -71,9 +71,10 @@ test('download and creation routes enforce authorization, CSRF, limits and scope
     if (sql === 'COMMIT') { if (pendingUser) users.add(pendingUser); pendingUser = ''; return {}; }
     if (sql.includes('LEFT JOIN mailbox_members')) return { rows: [{ id: boxId, domain_status: 'active', owner_user_id: accountId }] };
     if (sql.startsWith('SELECT m.*,d.name AS domain')) return { rows: [{ id: boxId }] };
-    if (sql.includes('octet_length(raw)')) {
+    if (sql.includes('octet_length(m.raw_bytes)')) {
       if (args[0] !== mailId || (args.length === 3 && args[1] !== boxId)) return { rows: [] };
-      return { rows: [oversize ? { raw_size: args.at(-1) + 1 } : { raw_size: Buffer.byteLength(raw), raw }] };
+      assert.match(sql, /CASE WHEN coalesce\(octet_length\(m\.raw_bytes\), octet_length\(m\.raw\)\) <= \$\d/);
+      return { rows: [oversize ? { raw_size: args.at(-1) + 1 } : { raw_size: raw.length, original: raw }] };
     }
     if (sql.includes('INSERT INTO users(')) {
       assert.equal(await verifyUserPassword(password, args[1]), true);
@@ -177,7 +178,7 @@ test('download and creation routes enforce authorization, CSRF, limits and scope
   assert.equal(single.status, 200);
   assert.equal(single.headers.get('content-disposition'), `attachment; filename="${emlFilename(mailId)}"`);
   assert.equal(single.headers.get('cache-control'), 'private, no-store');
-  assert.equal(await single.text(), raw);
+  assert.deepEqual(Buffer.from(await single.arrayBuffer()), raw);
   assert.ok(calls.some(({ sql, args }) => sql.includes('WHERE id=$1 AND mailbox_id=$2') && args[1] === boxId));
   assert.equal((await request(`/admin/messages/${mailId}/download`, { role: 'user' })).status, 403);
   assert.equal((await request('/admin/messages/download', { role: 'admin', body: { ids: Array(MAX_MAIL_EXPORT_COUNT + 1).fill(mailId) } })).status, 400);
@@ -185,6 +186,8 @@ test('download and creation routes enforce authorization, CSRF, limits and scope
   assert.equal(zip.status, 200);
   const bytes = Buffer.from(await zip.arrayBuffer());
   assert.equal(bytes.readUInt16LE(bytes.length - 12), 1);
+  const contentStart = 30 + bytes.readUInt16LE(26) + bytes.readUInt16LE(28);
+  assert.deepEqual(bytes.subarray(contentStart, contentStart + raw.length), raw);
   oversize = true;
   assert.equal((await request(download, { role: 'user' })).status, 413);
 

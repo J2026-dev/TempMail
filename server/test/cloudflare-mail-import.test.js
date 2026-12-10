@@ -81,8 +81,8 @@ test('D1 export imports only addresses and history; gzip MIME and both sendbox J
     }
   }));
 
-  const sentV2 = { version: 'v2', to_mail: 'reader@example.org', subject: 'Sent v2', content: '<p>Sent HTML</p>', is_html: true };
-  const legacy = { personalizations: [{ to: [{ email: 'reader@example.org' }], cc: [{ email: 'copy@example.org' }] }], subject: 'Legacy sent', content: [{ type: 'text/plain', value: 'Legacy text' }] };
+  const sentV2 = { version: 'v2', to_mail: 'reader@example.org', subject: 'Sent v2', content: '<p>Sent HTML</p>', is_html: true, attachments: [] };
+  const legacy = { personalizations: [{ to: [{ email: 'reader@example.org' }], cc: [{ email: 'copy@example.org' }] }], subject: 'Legacy sent', content: [{ type: 'text/plain', value: 'Legacy text' }], attachments: [{ filename: 'unimported-attachment.bin', content: 'unimported-attachment-bytes' }] };
   const source = Buffer.from([
     'PRAGMA defer_foreign_keys=TRUE;',
     'CREATE TABLE address(id INTEGER, name TEXT, password TEXT, expires_at DATETIME);',
@@ -95,6 +95,7 @@ test('D1 export imports only addresses and history; gzip MIME and both sendbox J
     'CREATE TABLE sendbox(id INTEGER,address TEXT,raw TEXT,created_at DATETIME);',
     `INSERT INTO sendbox VALUES(1,'test@example.com',${sqlString(JSON.stringify(sentV2))},'2024-03-01 00:01:02');`,
     `INSERT INTO sendbox VALUES(2,'test@example.com',${sqlString(JSON.stringify(legacy))},'2024-04-01 00:00:00');`,
+    `INSERT INTO sendbox VALUES(3,'test@example.com',${sqlString(mime)},'2024-05-01 00:00:00');`,
     'CREATE TABLE users(id INTEGER, user_email TEXT, password TEXT);',
     "INSERT INTO users VALUES(1,'owner@example.com','old-login-password');",
     'CREATE TABLE user_roles(user_id INTEGER,role_text TEXT);',
@@ -105,25 +106,31 @@ test('D1 export imports only addresses and history; gzip MIME and both sendbox J
 
   const preflight = await migrateCloudflareBackup(source, { dryRun: true });
   assert.equal(operations.length, 0);
-  assert.deepEqual(preflight.counts, { addresses: 2, rawMails: 3, sentMessages: 2, domains: 2 });
-  assert.deepEqual(preflight.ready, { addresses: 2, rawMails: 2, sentMessages: 2 });
+  assert.deepEqual(preflight.counts, { addresses: 2, rawMails: 3, sentMessages: 3, domains: 2 });
+  assert.deepEqual(preflight.ready, { addresses: 2, rawMails: 2, sentMessages: 3 });
+  assert.equal(preflight.sentJsonWithUnimportedAttachments, 1);
+  assert.ok(preflight.warnings.some((warning) => /^1 封 JSON 发件记录.*attachments/.test(warning)));
   assert.equal(preflight.missingMailboxes, 1);
   assert.equal(preflight.hasFailures, true);
   assert.match(preflight.errors[0], /收件 #3：压缩邮件损坏/);
 
   const imported = await migrateCloudflareBackup(source);
-  assert.deepEqual(imported.imported, { addresses: 1, autoMailboxes: 1, rawMails: 2, sentMessages: 2 });
+  assert.deepEqual(imported.imported, { addresses: 1, autoMailboxes: 1, rawMails: 2, sentMessages: 3 });
+  assert.equal(imported.sentJsonWithUnimportedAttachments, 1);
+  assert.deepEqual(imported.warnings, preflight.warnings);
+  assert.doesNotMatch(JSON.stringify(imported), /unimported-attachment/);
   assert.equal(imported.existingMailboxes, 1);
   assert.equal(imported.hasFailures, true);
   const [inbound] = inbox.values();
   assert.equal(inbound[1], existing.id);
   assert.equal(inbound[8], 'Archived email');
   assert.match(inbound[11], /Historical body/);
-  assert.equal(inbound[12], mime);
+  assert.deepEqual(inbound[12], Buffer.from(mime));
   assert.equal(JSON.parse(inbound[13]).sourceId, '1');
   assert.equal(inbound[17], false);
   assert.equal(inbound[19].toISOString(), '2024-02-03T04:05:06.000Z');
-  assert.equal(attachments.length, 2);
+  assert.equal(attachments.length, 3);
+  assert.equal(attachments.at(-1)[0], 'sent-3');
   assert.ok(attachments.every((item) => item[1] === 'test.txt' && item[5].toString() === 'abc'));
   const [v2, old] = sent.values();
   assert.equal(v2[5], 'Sent v2');
@@ -138,8 +145,8 @@ test('D1 export imports only addresses and history; gzip MIME and both sendbox J
   const retry = await migrateCloudflareBackup(source);
   assert.deepEqual(retry.imported, { addresses: 0, autoMailboxes: 0, rawMails: 0, sentMessages: 0 });
   assert.equal(retry.skipped.duplicateMessages, 2);
-  assert.equal(retry.skipped.duplicateSent, 2);
-  assert.equal(attachments.length, 2);
+  assert.equal(retry.skipped.duplicateSent, 3);
+  assert.equal(attachments.length, 3);
 });
 
 test('preflight accepts JSON D1 byte arrays, rejects empty or unrecognized source layouts clearly', async () => {

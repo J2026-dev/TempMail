@@ -9,6 +9,7 @@ import { parseAddressList } from '../mail/mailer.js';
 import { audit } from '../audit.js';
 import { assertMailboxCanSend, agentScopeMailboxPermission, mailboxPermissionAllows } from '../mailbox-permissions.js';
 import { sanitizeMailHtml, sanitizeOutboundHtml } from '../mail/html.js';
+import { receivedDetailFields } from '../mail/original.js';
 
 const router = express.Router();
 router.use(agentAuth);
@@ -119,12 +120,12 @@ router.get('/messages/:id', requireScope('read'), asyncRoute(async (req, res) =>
   const mailbox = await pickMailbox(req);
   const id = z.string().uuid().parse(req.params.id);
   const { rows } = await query(
-    `SELECT m.*, (SELECT json_agg(json_build_object('id',a.id,'filename',a.filename,'content_type',a.content_type,'size_bytes',a.size_bytes)) FROM attachments a WHERE a.message_id=m.id) AS attachments
+    `SELECT ${receivedDetailFields}, (SELECT json_agg(json_build_object('id',a.id,'filename',a.filename,'content_type',a.content_type,'size_bytes',a.size_bytes)) FROM attachments a WHERE a.message_id=m.id) AS attachments
        FROM messages m WHERE m.id=$1 AND m.mailbox_id=$2`,
     [id, mailbox.id]
   );
   if (!rows[0]) throw new ApiError(404, '邮件不存在', 'not_found');
-  const { raw, headers, ...message } = rows[0];
+  const message = rows[0];
   sendData(res, { mailbox: mailbox.address, message: { ...message, html_body: sanitizeMailHtml(message.html_body) } });
 }));
 

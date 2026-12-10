@@ -12,7 +12,7 @@ import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
 import { createGunzip } from 'node:zlib';
 import { config } from '../config.js';
-import { query } from '../db.js';
+import { migrate, query } from '../db.js';
 import { getSetting, setSetting } from '../settings.js';
 import { decryptSecret, backupManifestSignature, verifyBackupManifestSignature } from '../security.js';
 import { assertPublicIp } from '../net-utils.js';
@@ -1335,6 +1335,9 @@ async function finishRestore(createdBy, sourceBytes, safetyBackup) {
   // Restored sessions are untrusted historical credentials. Force every
   // account to authenticate again after a database restore.
   await query('DELETE FROM sessions');
+  // A dump recreates the schema as it existed at backup time. Upgrade it
+  // before returning success so older backups can be used without a restart.
+  await migrate();
   await query(
     `INSERT INTO audit_logs(actor_type,actor_id,action,target_type,metadata)
      VALUES($1,$2,$3,$4,$5::jsonb)`,

@@ -24,7 +24,8 @@ import {
 import { CloudflareSourceError, migrateCloudflareBackup } from '../migration/cloudflare.js';
 import { renderMailHtml, sendInlineImage } from '../mail/html.js';
 import { remoteImagePath } from '../mail/remote-images.js';
-import { extractStoredVerificationCode, recoverMailHtml } from '../mail/parser.js';
+import { extractStoredVerificationCode, previewOriginal, recoverMailHtml } from '../mail/parser.js';
+import { receivedDetailFields } from '../mail/original.js';
 import { MAX_MAIL_EXPORT_COUNT, MAX_MAIL_EXPORT_BYTES, emlFilename, loadEml, mailZip, sendMailDownload, withMailExport } from '../mail/export.js';
 
 const router = express.Router();
@@ -676,7 +677,7 @@ router.get('/mailboxes/:id/messages', asyncRoute(async (req, res) => {
 
 router.get('/mailboxes/:id/messages/:messageId', asyncRoute(async (req, res) => {
   const { rows } = await query(
-    `SELECT m.*,
+    `SELECT ${receivedDetailFields}, m.headers, ${previewOriginal},
       (SELECT json_agg(json_build_object('id',a.id,'filename',a.filename,'content_type',a.content_type,'size_bytes',a.size_bytes,'content_id',a.content_id))
          FROM attachments a WHERE a.message_id=m.id) AS attachments
        FROM messages m WHERE m.id=$1 AND m.mailbox_id=$2`,
@@ -684,13 +685,13 @@ router.get('/mailboxes/:id/messages/:messageId', asyncRoute(async (req, res) => 
   );
   if (!rows[0]) throw new ApiError(404, '邮件不存在', 'not_found');
   const tags = await query('SELECT mt.tag FROM message_tags mt JOIN messages m ON m.id=mt.message_id WHERE mt.message_id=$1 AND m.mailbox_id=$2', [req.params.messageId, req.params.id]);
-  const { raw, html_body, ...mail } = rows[0];
+  const { preview_original: original, html_body, ...mail } = rows[0];
   const parsedCode = extractStoredVerificationCode(mail.subject, mail.text_body, html_body);
   if ((mail.verification_code || null) !== (parsedCode || null)) {
     mail.verification_code = parsedCode;
     await query('UPDATE messages SET verification_code=$1 WHERE id=$2', [parsedCode, mail.id]);
   }
-  const html = await recoverMailHtml(html_body, raw, mail.headers);
+  const html = await recoverMailHtml(html_body, original, mail.headers);
   const safeHtmlBody = renderMailHtml(html, mail.attachments, (id) => `/api/admin/mailboxes/${mail.mailbox_id}/messages/${mail.id}/attachments/${id}?inline=1`, (url) => remoteImagePath(url, req.session?.id));
   sendData(res, { ...mail, html_body: safeHtmlBody, tags: tags.rows.map((x) => x.tag) });
 }));

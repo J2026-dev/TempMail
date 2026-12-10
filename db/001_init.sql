@@ -390,6 +390,8 @@ CREATE INDEX IF NOT EXISTS telegram_bind_codes_expiry_idx ON telegram_bind_codes
 
 -- Runtime upgrades are kept idempotent for existing installations.
 ALTER TABLE migration_jobs ADD COLUMN IF NOT EXISTS error TEXT;
+-- Older rows retain their legacy text source; new deliveries write only the binary original.
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS raw_bytes BYTEA;
 CREATE INDEX IF NOT EXISTS api_keys_user_idx ON api_keys(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS telegram_links_mailbox_idx ON telegram_links(mailbox_id) WHERE notify_enabled = true;
 CREATE INDEX IF NOT EXISTS messages_cleanup_idx ON messages(received_at) WHERE folder = 'trash';

@@ -59,6 +59,8 @@ npx wrangler d1 export <数据库名> --remote --output cloudflare-export.sql
 
 JSON 导出需包含以表名命名的数组：`address`、`raw_mails`、`sendbox`。这些数组可以位于顶层或 `data` 下。收件支持旧版 `raw` 和新版 gzip 压缩的 `raw_blob`；发件支持 Cloudflare 的新版和旧版 JSON 及 MIME 历史记录。整份导出文件仍应是未压缩的 SQL、SQLite 或 JSON。
 
+发件的 MIME 历史记录支持解析附件。发件 JSON 只导入邮件正文等字段；当记录的 JSON 内容或 `sendbox` 行有非空的 `attachments` 字段时，预检和导入报告都会提示受影响的邮件数。请保留源导出，不要把这类发件当作完整迁移。
+
 ## 导入流程
 
 1. 以管理员登录 Temp Mail。

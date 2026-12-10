@@ -4,6 +4,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { ApiError } from '../http.js';
 import { query } from '../db.js';
+import { originalSize, originalData } from './original.js';
 
 export const MAX_MAIL_EXPORT_COUNT = 100;
 export const MAX_MAIL_EXPORT_BYTES = 64 * 1024 * 1024;
@@ -47,12 +48,12 @@ export async function loadEml(id, { mailboxId = null, sent = false, limit = MAX_
   const params = mailboxId ? [id, mailboxId] : [id];
   // Read size before fetching payloads. Never load an oversized raw message or attachment into Node.
   if (!sent) {
-    const { rows: [mail] } = await query(`SELECT octet_length(raw) AS raw_size,
-        CASE WHEN octet_length(raw) <= $${params.length + 1} THEN raw END AS raw
-      FROM messages WHERE ${find}`, [...params, limit]);
+    const { rows: [mail] } = await query(`SELECT ${originalSize} AS raw_size,
+        CASE WHEN ${originalSize} <= $${params.length + 1} THEN ${originalData} END AS original
+      FROM messages m WHERE ${find}`, [...params, limit]);
     if (!mail) throw new ApiError(404, '邮件不存在，请刷新列表后重试', 'not_found');
     assertExportSize(mail.raw_size, limit);
-    if (mail.raw) return Buffer.from(mail.raw, 'utf8');
+    if (mail.original?.length) return mail.original;
   }
 
   const sizeExpr = `octet_length(text_body) + coalesce(octet_length(html_body),0)
