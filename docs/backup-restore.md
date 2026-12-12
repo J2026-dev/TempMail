@@ -1,5 +1,7 @@
 # 备份与恢复
 
+WebDAV 默认要求 HTTPS。旧版明文 HTTP 配置在升级后需要迁移到 HTTPS；若仅在隔离测试环境临时兼容，须同时设置 `.env` 的 `WEBDAV_ALLOW_INSECURE_HTTP=1` 并开启后台的明文 HTTP 开关。
+
 ## 备份内容
 
 备份使用 PostgreSQL 自定义格式导出（`pg_dump --format=custom --compress=9`），并包含：

@@ -73,8 +73,12 @@ app.set('trust proxy', config.trustProxy
   ? (config.trustedProxyIps.length ? config.trustedProxyIps : 1)
   : false);
 app.use(securityHeaders);
-app.use(express.json({ limit: '2mb' }));
-app.use(express.urlencoded({ extended: false, limit: '2mb' }));
+const jsonBody = express.json({ limit: '2mb' });
+const formBody = express.urlencoded({ extended: false, limit: '2mb' });
+app.use((req, res, next) => {
+  if (req.method === 'POST' && /^\/api\/agent\/send\/?$/i.test(req.path)) return next();
+  jsonBody(req, res, (error) => error ? next(error) : formBody(req, res, next));
+});
 app.use((req, res, next) => { req.cookies = parseCookies(req.get('cookie')); next(); });
 app.use(originGuard);
 

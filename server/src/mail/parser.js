@@ -44,17 +44,17 @@ function parsedHeaderObject(headers) {
   return output;
 }
 
-const VERIFICATION_MARKER = /(?:验证码|校验码|动态码|安全码|确认码|登录码|verification\s*code|security\s*code|access\s*code|login\s*code|authentication\s*code|one[-\s]*time\s*(?:code|password)|otp|passcode)/gi;
+const VERIFICATION_MARKER = /(?:验证码|校验码|动态码|安全码|确认码|登录码|兑换码|verification\s*code|security\s*code|access\s*code|login\s*code|authentication\s*code|one[-\s]*time\s*(?:code|password)|redeem(?:ption)?\s*code|wallet\s*code|\botp\b|\bpasscode\b)/gi;
 const FORWARDED_HEADER = /^(?:from|to|cc|bcc|date|subject|reply-to|sender|发件人|收件人|抄送|密送|日期|时间|主题)\s*[:：]/i;
 
 function verificationSource(subject, text) {
-  const body = String(text || '')
+  const body = String(text || '').slice(0, 55_000)
     .replace(/\r\n?/g, '\n')
     .split('\n')
     .map((line) => FORWARDED_HEADER.test(line.trim()) ? '' : line)
     .join('\n')
     .replace(/https?:\/\/\S+/gi, ' ')
-    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, ' ');
+    .replace(/(?<![A-Z0-9._%+-])[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]{1,253}\.[A-Z]{2,63}/gi, ' ');
   return `${String(subject || '')}\n${body}`.slice(0, 50000);
 }
 
@@ -68,30 +68,37 @@ function isPlausibleVerificationToken(token) {
   return /^[A-Za-z0-9]{4,10}$/.test(token);
 }
 
-export function extractVerificationCode(subject, text) {
+function verificationCandidate(subject, text) {
   const source = verificationSource(subject, text);
+  const markers = [...source.matchAll(VERIFICATION_MARKER)];
   const candidates = new Map();
-  let marker;
-  VERIFICATION_MARKER.lastIndex = 0;
-  while ((marker = VERIFICATION_MARKER.exec(source))) {
-    const windowStart = Math.max(0, marker.index - 80);
-    const windowEnd = Math.min(source.length, marker.index + marker[0].length + 220);
-    const nearby = source.slice(windowStart, windowEnd);
-    const tokenPattern = /(?<![A-Za-z0-9])([A-Za-z0-9]{4,10})(?![A-Za-z0-9])/g;
-    let tokenMatch;
-    while ((tokenMatch = tokenPattern.exec(nearby))) {
-      const token = tokenMatch[1];
-      if (!isPlausibleVerificationToken(token)) continue;
-      const absoluteIndex = windowStart + tokenMatch.index;
+  const tokens = [...source.matchAll(/(?<![A-Za-z0-9_-])(?:[A-Z0-9]{4,6}(?:-[A-Z0-9]{4,6}){2}|[a-fA-F0-9]{16,32}|[A-Za-z0-9]{4,10})(?![A-Za-z0-9_-])/g)];
+  let firstMarker = 0;
+  for (const match of tokens) {
+    const [token] = match;
+    const absoluteIndex = match.index;
+    const grouped = token.includes('-') && /[A-Z]/.test(token) && /\d/.test(token);
+    const longHex = /^[a-f0-9]{16,32}$/i.test(token) && /[a-f]/i.test(token) && /\d/.test(token);
+    if (!grouped && !longHex && !isPlausibleVerificationToken(token)) continue;
+    const lineStart = source.lastIndexOf('\n', absoluteIndex - 1) + 1;
+    const nextBreak = source.indexOf('\n', absoluteIndex + token.length);
+    const line = source.slice(lineStart, nextBreak < 0 ? source.length : nextBreak).trim();
+    while (firstMarker < markers.length && markers[firstMarker].index + markers[firstMarker][0].length < absoluteIndex - 220) firstMarker++;
+    for (let i = firstMarker; i < markers.length && markers[i].index <= absoluteIndex + token.length + 80; i++) {
+      const marker = markers[i];
       const markerEnd = marker.index + marker[0].length;
+      if (absoluteIndex < markerEnd && absoluteIndex + token.length > marker.index) continue;
+      const follows = absoluteIndex >= markerEnd;
       const distance = absoluteIndex >= markerEnd
         ? absoluteIndex - markerEnd
         : Math.max(0, marker.index - (absoluteIndex + token.length));
-      const lineStart = source.lastIndexOf('\n', absoluteIndex - 1) + 1;
-      const nextBreak = source.indexOf('\n', absoluteIndex + token.length);
-      const line = source.slice(lineStart, nextBreak < 0 ? source.length : nextBreak).trim();
+      const connector = follows && /^(?:[\s:：=，。！!是为您的·*“”"'<>]|\b(?:is|equals)\b)*$/iu.test(source.slice(markerEnd, absoluteIndex));
+      if (longHex && (!connector || distance > 24)) continue;
+      if (grouped && !connector && (line !== token || distance > 150)) continue;
       let score = 0;
       if (line === token) score += 100;
+      if (connector && distance <= 32) score += 115;
+      if (grouped || longHex) score += 45;
       if (distance <= 12) score += 90;
       else if (distance <= 32) score += 60;
       else if (distance <= 80) score += 30;
@@ -104,15 +111,21 @@ export function extractVerificationCode(subject, text) {
     }
   }
   const best = [...candidates.values()].sort((a, b) => b.score - a.score)[0];
-  if (best) return best.token;
+  if (best) return best;
   const standalone = [...source.matchAll(/^\s*([0-9]{4,8})\s*$/gm)]
     .map((match) => match[1])
     .find(isPlausibleVerificationToken);
-  return standalone || null;
+  return standalone ? { token: standalone, score: 0 } : null;
+}
+
+export function extractVerificationCode(subject, text) {
+  return verificationCandidate(subject, text)?.token ?? null;
 }
 
 export function extractStoredVerificationCode(subject, text, html) {
-  return extractVerificationCode(subject, text || htmlToText(html || ''));
+  const plain = verificationCandidate(subject, text);
+  const formatted = html ? verificationCandidate(subject, htmlToText(html.slice(0, 250_000), { includeLinks: false, includeImages: false })) : null;
+  return (formatted && (!plain || formatted.score > plain.score) ? formatted : plain)?.token ?? null;
 }
 
 function extractMagicLink(html, text) {
@@ -187,7 +200,7 @@ function prepareReceivedMail(parsed, envelope, fallbackMessageId = '') {
   const messageId = pgText(parsed.messageId || fallbackMessageId).slice(0, 998) || null;
   const references = Array.isArray(parsed.references) ? parsed.references : [parsed.references].filter(Boolean);
   const threadId = pgText(references[0] || messageId).slice(0, 998) || null;
-  const code = extractVerificationCode(subject, text || htmlToText(html));
+  const code = extractStoredVerificationCode(subject, text, html);
   const magicLink = extractMagicLink(html, text);
   const preview = String(text || htmlToText(html)).replace(/\s+/g, ' ').trim().slice(0, 240);
   const headerObj = parsedHeaderObject(parsed.headers);
@@ -228,16 +241,27 @@ export async function storeReceivedArchive(rawBuffer, parsed, mailbox, archive) 
 }
 
 export async function parseAndStoreMail(rawBuffer, recipients, envelope = {}) {
+  return (await deliverReceivedMail(rawBuffer, recipients, envelope)).stored;
+}
+
+export async function deliverReceivedMail(rawBuffer, recipients, envelope = {}, onAccepted = null) {
   const mail = prepareReceivedMail(await parseMailMime(rawBuffer), envelope);
   const stored = [];
   const seen = new Set();
-  for (const recipient of recipients) {
+  const missing = [];
+  for (const recipient of new Set(recipients)) {
     const resolved = await resolveMailbox(recipient);
-    if (!resolved || seen.has(resolved.mailbox.id)) continue;
-    seen.add(resolved.mailbox.id);
-    const item = await insertReceivedMail(rawBuffer, mail, resolved.mailbox, resolved.originalAddress);
-    if (item) stored.push(item);
+    if (!resolved) { missing.push(recipient); continue; }
+    if (!seen.has(resolved.mailbox.id)) {
+      const item = await insertReceivedMail(rawBuffer, mail, resolved.mailbox, resolved.originalAddress);
+      seen.add(resolved.mailbox.id);
+      if (item) {
+        stored.push(item);
+        eventBus.emit('message:new', item);
+      }
+    }
+    // A conflict on mailbox/message-id means this message was already stored.
+    await onAccepted?.([recipient]);
   }
-  for (const item of stored) eventBus.emit('message:new', item);
-  return stored;
+  return { stored, missing };
 }

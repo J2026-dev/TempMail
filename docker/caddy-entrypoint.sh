@@ -5,6 +5,7 @@ set -eu
 : "${SMTP_HOSTNAME:?SMTP_HOSTNAME is required}"
 : "${ACME_EMAIL:?ACME_EMAIL is required}"
 MAX_UPLOAD_MB="${MAX_UPLOAD_MB:-30}"
+MAX_MIGRATION_MB="${MAX_MIGRATION_MB:-256}"
 MAX_RESTORE_MB="${MAX_RESTORE_MB:-2048}"
 
 valid_domain() {
@@ -24,6 +25,15 @@ if [ "$MAX_UPLOAD_MB" -lt 1 ] || [ "$MAX_UPLOAD_MB" -gt 1024 ]; then
   exit 1
 fi
 MAX_REQUEST_BODY_BYTES=$(((MAX_UPLOAD_MB + 2) * 1024 * 1024))
+AGENT_UPLOAD_MB=$MAX_UPLOAD_MB
+if [ "$AGENT_UPLOAD_MB" -gt 30 ]; then AGENT_UPLOAD_MB=30; fi
+MAX_AGENT_BODY_BYTES=$(((AGENT_UPLOAD_MB * 1024 * 1024 * 4 + 2) / 3 + 2 * 1024 * 1024))
+printf '%s' "$MAX_MIGRATION_MB" | grep -Eq '^[1-9][0-9]{0,3}$' || { echo "[tempmail-caddy] MAX_MIGRATION_MB 格式无效" >&2; exit 1; }
+if [ "$MAX_MIGRATION_MB" -gt 1024 ]; then
+  echo "[tempmail-caddy] MAX_MIGRATION_MB 必须在 1 到 1024 之间" >&2
+  exit 1
+fi
+MAX_MIGRATION_BODY_BYTES=$(((MAX_MIGRATION_MB + 2) * 1024 * 1024))
 printf '%s' "$MAX_RESTORE_MB" | grep -Eq '^[1-9][0-9]{0,4}$' || { echo "[tempmail-caddy] MAX_RESTORE_MB 格式无效" >&2; exit 1; }
 if [ "$MAX_RESTORE_MB" -gt 16384 ]; then
   echo "[tempmail-caddy] MAX_RESTORE_MB 必须在 1 到 16384 之间" >&2
@@ -61,6 +71,26 @@ $site_addresses {
 	handle @backup_upload {
 		request_body {
 			max_size $MAX_RESTORE_BODY_BYTES
+		}
+		reverse_proxy tempmail-app:3000
+	}
+	@migration_upload {
+		method POST
+		path /api/admin/migration/analyze /api/admin/migration/import
+	}
+	handle @migration_upload {
+		request_body {
+			max_size $MAX_MIGRATION_BODY_BYTES
+		}
+		reverse_proxy tempmail-app:3000
+	}
+	@agent_send {
+		method POST
+		path /api/agent/send /api/agent/send/
+	}
+	handle @agent_send {
+		request_body {
+			max_size $MAX_AGENT_BODY_BYTES
 		}
 		reverse_proxy tempmail-app:3000
 	}

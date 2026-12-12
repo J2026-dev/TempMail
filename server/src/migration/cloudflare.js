@@ -12,7 +12,7 @@ import { getDefaultMailboxPermissions } from '../mailbox-permissions.js';
 import { parseMailMime, storeReceivedArchive, cleanHtml } from '../mail/parser.js';
 import { htmlToText } from '../mail/html.js';
 
-const MAX_SOURCE_BYTES = Math.max(1, Number(process.env.MAX_MIGRATION_MB || 256)) * 1024 * 1024;
+export const MAX_SOURCE_BYTES = Math.max(1, Math.min(1024, Number.parseInt(process.env.MAX_MIGRATION_MB, 10) || 256)) * 1024 * 1024;
 const MAX_SQL_CHARS = MAX_SOURCE_BYTES;
 const SOURCE_TABLES = ['address', 'raw_mails', 'sendbox'];
 const MAX_MAIL_BYTES = 32 * 1024 * 1024;

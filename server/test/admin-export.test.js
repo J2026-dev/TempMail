@@ -157,7 +157,7 @@ test('download and creation routes enforce authorization, CSRF, limits and scope
   assert.equal(bindResponse.headers.get('cache-control'), 'no-store');
   const { data: binding } = await bindResponse.json();
   assert.equal(binding.expiresIn, 600);
-  assert.match(binding.code, /^[A-Z0-9]{1,8}$/);
+  assert.match(binding.code, /^[A-F0-9]{32}$/);
   assert.ok(calls.some(({ sql, args }) => sql.includes('INSERT INTO telegram_bind_codes') && args[0] === binding.code && args[1] === boxId));
   const body = { prefix: 'Demo', domain: 'example.com', permanent: true, ownerEmail: 'sample@example.com' };
   const createBox = await request('/admin/mailboxes', { role: 'admin', body });

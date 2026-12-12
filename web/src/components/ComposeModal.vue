@@ -18,7 +18,8 @@ const busy = ref('');
 const files = ref([]);
 const existing = ref([...(props.draft?.attachments || [])]);
 const removeIds = ref([]);
-const showHtml = ref(Boolean(props.draft?.html_body));
+const forwarding = computed(() => props.mode === 'forward' || props.draft?.is_forward_draft);
+const showHtml = ref(Boolean(props.draft?.html_body) && !forwarding.value);
 const maxUploadMb = computed(() => Number(appState.meta.maxUploadMb) || 30);
 const maxUploadBytes = computed(() => maxUploadMb.value * 1024 * 1024);
 
@@ -26,10 +27,7 @@ function defaultText() {
   if (props.mode === 'reply' && props.source) {
     return `\n\n--- 原邮件 ---\n发件人: ${props.source.from_address}\n主题: ${props.source.subject}\n\n${props.source.text_body || ''}`;
   }
-  if (props.mode === 'forward' && props.source) {
-    return `\n\n---------- 转发邮件 ----------\n发件人: ${props.source.from_address}\n主题: ${props.source.subject}\n\n${props.source.text_body || ''}`;
-  }
-  return props.draft?.text_body || '';
+  return (forwarding.value ? props.draft?.forward_note : props.draft?.text_body) || '';
 }
 
 const form = reactive({
@@ -45,11 +43,12 @@ const title = computed(() => ({ reply: '回复邮件', forward: '转发邮件', 
 const canSend = computed(() => form.to.trim().length > 0 && !busy.value);
 
 function pickFiles(event) {
-  const picked = [...(event.target.files || [])];
-  const total = picked.reduce((sum, item) => sum + item.size, 0) + existing.value.reduce((sum, item) => sum + Number(item.size_bytes || 0), 0);
-  if (picked.length + existing.value.length > 10 || total > maxUploadBytes.value) {
+  const picked = [...files.value, ...(event.target.files || [])];
+  const kept = props.mode === 'forward' ? props.source?.attachments || [] : existing.value;
+  const total = picked.reduce((sum, item) => sum + item.size, 0) + kept.reduce((sum, item) => sum + Number(item.size_bytes || 0), 0);
+  event.target.value = '';
+  if (picked.length + kept.length > 10 || total > maxUploadBytes.value) {
     toast(`附件最多 10 个，总计不能超过 ${maxUploadMb.value}MB`, 'error');
-    event.target.value = '';
     return;
   }
   files.value = picked;
@@ -65,7 +64,7 @@ function payload() {
   data.append('cc', form.cc);
   data.append('bcc', form.bcc);
   data.append('subject', form.subject);
-  data.append('text', form.text);
+  data.append(props.mode === 'forward' ? 'forwardNote' : 'text', form.text);
   data.append('html', showHtml.value ? form.html : '');
   if (props.mode === 'reply' && props.source) data.append('replyToMessageId', props.source.id);
   if (removeIds.value.length) data.append('removeAttachmentIds', JSON.stringify(removeIds.value));
@@ -145,10 +144,11 @@ async function send() {
         </label>
       </div>
       <label class="field">
-        <span>正文</span>
+        <span>{{ forwarding ? '转发附言（可选）' : '正文' }}</span>
         <textarea v-model="form.text" class="textarea compose-body" maxlength="200000" placeholder="写下邮件内容…"></textarea>
+        <small v-if="forwarding">原邮件正文和可用附件会随邮件附上，保留可安全转发的排版与图片。</small>
       </label>
-      <button type="button" class="text-toggle" @click="showHtml = !showHtml">{{ showHtml ? '收起 HTML 正文' : '添加 HTML 正文（可选）' }}</button>
+      <button v-if="!forwarding" type="button" class="text-toggle" @click="showHtml = !showHtml">{{ showHtml ? '收起 HTML 正文' : '添加 HTML 正文（可选）' }}</button>
       <label v-if="showHtml" class="field">
         <span>HTML 正文</span>
         <textarea v-model="form.html" class="textarea mono" rows="7" maxlength="500000" placeholder="<p>你好，……</p>"></textarea>
@@ -165,8 +165,9 @@ async function send() {
             <span>{{ item.filename }}</span><small>{{ bytes(item.size_bytes) }}</small>
             <button type="button" aria-label="移除附件" @click="removeExisting(item)"><Trash2 :size="13" /></button>
           </div>
-          <div v-for="file in files" :key="`${file.name}-${file.lastModified}`" class="attachment-chip">
+          <div v-for="(file, index) in files" :key="index" class="attachment-chip">
             <span>{{ file.name }}</span><small>{{ bytes(file.size) }}</small>
+            <button type="button" aria-label="移除新附件" @click="files.splice(index, 1)"><Trash2 :size="13" /></button>
           </div>
         </div>
         <p v-else class="muted small">还没有添加附件。</p>

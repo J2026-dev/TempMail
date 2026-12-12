@@ -10,8 +10,21 @@ import { audit } from '../audit.js';
 import { assertMailboxCanSend, agentScopeMailboxPermission, mailboxPermissionAllows } from '../mailbox-permissions.js';
 import { sanitizeMailHtml, sanitizeOutboundHtml } from '../mail/html.js';
 import { receivedDetailFields } from '../mail/original.js';
+import { config } from '../config.js';
 
 const router = express.Router();
+const maxAttachmentBytes = Math.min(30, config.maxUploadMb) * 1024 * 1024;
+const sendJson = express.json({ limit: Math.ceil(maxAttachmentBytes * 4 / 3) + 2 * 1024 * 1024, inflate: false });
+let activeAgentSends = 0;
+function limitAgentSends(req, res, next) {
+  if (activeAgentSends >= 4) return next(new ApiError(429, 'Agent 发信请求过多，请稍后重试', 'upload_busy'));
+  activeAgentSends++;
+  let released = false;
+  const release = () => { if (!released) { released = true; activeAgentSends--; } };
+  res.once('finish', release);
+  res.once('close', release);
+  next();
+}
 router.use(agentAuth);
 
 async function accessibleMailboxes(apiKey, scope = 'read') {
@@ -145,7 +158,7 @@ router.get('/messages/:id/attachments/:attachmentId', requireScope('read'), asyn
   res.send(rows[0].data);
 }));
 
-router.post('/send', requireScope('send'), asyncRoute(async (req, res) => {
+router.post('/send', requireScope('send'), limitAgentSends, sendJson, asyncRoute(async (req, res) => {
   const mailbox = await pickMailbox(req, 'send');
   if (!(await getSetting('outbound_enabled', true))) throw new ApiError(403, '发信功能已关闭', 'outbound_disabled');
   await assertMailboxCanSend(mailbox.id);
@@ -176,13 +189,13 @@ router.post('/send', requireScope('send'), asyncRoute(async (req, res) => {
     const data = Buffer.from(item.contentBase64, 'base64');
     if (!data.length || data.length > 15 * 1024 * 1024) throw new ApiError(413, '单个附件大小无效', 'invalid_attachment');
     total += data.length;
-    if (total > 30 * 1024 * 1024) throw new ApiError(413, '附件总大小超过 30MB', 'attachments_too_large');
+    if (total > maxAttachmentBytes) throw new ApiError(413, `附件总大小超过 ${maxAttachmentBytes / 1024 / 1024}MB`, 'attachments_too_large');
     files.push({ filename: item.filename.replace(/[\r\n"\\/]/g, '_'), contentType: item.contentType || 'application/octet-stream', data });
   }
   const messageId = `<${crypto.randomUUID()}@${mailbox.domain}>`;
   const html = sanitizeOutboundHtml(input.html);
+  const dailyLimit = Number(await getSetting('outbound_daily_limit', 100));
   const result = await transaction(async (client) => {
-    const dailyLimit = Number(await getSetting('outbound_daily_limit', 100));
     const usage = await client.query(
       `INSERT INTO outbound_usage(mailbox_id,day,sent_count) VALUES($1,CURRENT_DATE,1)
        ON CONFLICT(mailbox_id,day) DO UPDATE SET sent_count=outbound_usage.sent_count+1

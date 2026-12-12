@@ -1374,7 +1374,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
               <label class="toggle-row"><span><strong>超长邮件自动用 AI 总结</strong><small>每封邮件最多推送一条。启用后，超长邮件正文会发送至「系统设置 → AI 邮件助手」配置的服务；AI 未启用或失败时显示正文开头。</small></span><input v-model="telegram.autoSummarizeLongMail" type="checkbox" class="switch"></label>
               <label class="toggle-row"><span><strong>转发邮件外链图片到 Telegram</strong><small>图片附件无需此开关。要把正文中引用的外链图片（含背景图）也作为文件发送，请开启并保存。此设置独立于网页图片设置，只影响新邮件，可能触发发件方的追踪。</small></span><input v-model="telegram.forwardRemoteImages" type="checkbox" class="switch"></label>
               <label class="field"><span>全局通知 Chat ID</span><input v-model.trim="telegram.chatId" class="input mono" placeholder="例如 123456789 或 -100..."></label>
-              <label class="field"><span>特权用户 Telegram User ID</span><textarea v-model="telegram.privilegedUserIds" class="input textarea mono" rows="4" maxlength="2000" placeholder="每行一个数字 ID，例如：&#10;123456789&#10;987654321"></textarea><small>支持换行、逗号或分号分隔，仅接受数字 Telegram User ID。关闭匿名邮箱创建后，这些用户仍可通过 /new 创建；全局 Chat 自动拥有相同权限。</small></label>
+              <label class="field"><span>允许创建邮箱的 Telegram User ID</span><textarea v-model="telegram.privilegedUserIds" class="input textarea mono" rows="4" maxlength="2000" placeholder="每行一个数字 User ID"></textarea><small>支持换行、逗号或分号分隔。关闭匿名邮箱创建后，仅此名单内的用户还能通过 /new 创建。</small></label>
               <div class="form-grid paired-fields">
                 <label class="field"><span>Bot 默认创建类型</span><select v-model="telegram.defaultMailboxMode" class="input"><option value="temporary">临时邮箱</option><option value="permanent">永久邮箱</option></select><small>/new 未指定类型时采用此策略。</small></label>
                 <label class="field"><span>Bot 临时邮箱默认有效期（小时）</span><input v-model.number="telegram.defaultTtlHours" class="input" type="number" min="1" max="720" :disabled="telegram.defaultMailboxMode === 'permanent'" required><small>临时邮箱创建时使用；用户可在命令中写 30m、12h 或 7d 覆盖。</small></label>
@@ -1408,7 +1408,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
               <div><code>/restore 地址或编号</code><span>在 30 天内一键恢复邮箱或绑定</span></div>
               <div><code>/unbind [邮箱或序号]</code><span>解除当前或指定绑定；使用 /unbind all 解除全部</span></div>
             </div>
-            <div class="admin-note"><Cloud :size="16" /><p>服务器必须能出站访问 api.telegram.org。本项目使用长轮询，不依赖入站 Webhook。配置全局 Chat ID 后，Bot 管理员默认接收全部邮件；若该 Chat 同时绑定了对应邮箱，系统会去重，不会重复推送。</p></div>
+            <div class="admin-note"><Cloud :size="16" /><p>服务器必须能出站访问 api.telegram.org。本项目使用长轮询。全局 Chat ID 只决定全部邮件发到哪里，不授予群成员权限。允许绕过匿名创建限制的用户请单独加入 User ID 白名单；重复通知会去重。</p></div>
           </section>
         </div>
       </section>
@@ -1440,7 +1440,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
             <div class="form-stack">
               <label class="field"><span>WebDAV 目录 URL</span><input v-model.trim="backupForm.webdavUrl" class="input mono" type="url" placeholder="https://dav.example.com/tempmail/"><small>仅允许公网地址；默认要求 HTTPS，且不允许重定向。</small></label>
               <div class="form-grid"><label class="field"><span>用户名</span><input v-model.trim="backupForm.webdavUsername" class="input" autocomplete="username"></label><label class="field"><span>密码 <span v-if="backupForm.webdavPasswordConfigured" class="pill green">已配置</span></span><input v-model="backupForm.webdavPassword" class="input" type="password" autocomplete="new-password" placeholder="留空则保持现有密码"></label></div>
-              <label class="toggle-row"><span><strong>允许 HTTP</strong><small>仅建议在可信内网或测试环境开启。</small></span><input v-model="backupForm.webdavAllowHttp" type="checkbox" class="switch"></label>
+              <label class="toggle-row"><span><strong>兼容明文 HTTP（不推荐）</strong><small>需要部署环境同时开启 WEBDAV_ALLOW_INSECURE_HTTP=1。HTTP 不保护账号密码或备份传输，请优先使用 HTTPS。</small></span><input v-model="backupForm.webdavAllowHttp" type="checkbox" class="switch"></label>
               <label class="field"><span>WebDAV 保留天数</span><input v-model.number="backupForm.retentionDays" class="input" type="number" min="1" max="365" required><small>定时备份目标设为 WebDAV 时，在成功备份后清理过期远端副本。</small></label>
               <div class="actions"><button class="btn primary" type="submit" :disabled="busy === 'backup-settings'"><LoaderCircle v-if="busy === 'backup-settings'" class="spin" :size="15" /><ShieldCheck v-else :size="15" />保存备份设置</button><button class="btn" type="button" :disabled="busy === 'webdav-test'" @click="testWebdav"><LoaderCircle v-if="busy === 'webdav-test'" class="spin" :size="15" /><Cloud v-else :size="15" />测试 WebDAV</button></div>
             </div>

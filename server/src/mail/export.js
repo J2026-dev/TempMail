@@ -5,6 +5,7 @@ import { pipeline } from 'node:stream/promises';
 import { ApiError } from '../http.js';
 import { query } from '../db.js';
 import { originalSize, originalData } from './original.js';
+import { composeForward } from './forward.js';
 
 export const MAX_MAIL_EXPORT_COUNT = 100;
 export const MAX_MAIL_EXPORT_BYTES = 64 * 1024 * 1024;
@@ -57,9 +58,10 @@ export async function loadEml(id, { mailboxId = null, sent = false, limit = MAX_
   }
 
   const sizeExpr = `octet_length(text_body) + coalesce(octet_length(html_body),0)
+    ${sent ? "+ coalesce(octet_length(forward_draft->>'quoteText'),0)" : ''}
     + octet_length(to_addresses::text) + octet_length(cc_addresses::text) + octet_length(subject)
     + octet_length(from_address) + ${sent ? 'octet_length(bcc_addresses::text)' : 'octet_length(from_name)'}`;
-  const sendFields = sent ? 'bcc_addresses,sent_at' : 'from_name,received_at';
+  const sendFields = sent ? "bcc_addresses,sent_at,forward_draft->>'quoteText' AS forward_quote_text" : 'from_name,received_at';
   const { rows: [mail] } = await query(`SELECT from_address,to_addresses,cc_addresses,subject,text_body,html_body,message_id,created_at,
       ${sendFields}, (${sizeExpr}) AS content_size
     FROM ${table} WHERE ${find} AND (${sizeExpr}) <= $${params.length + 1}`, [...params, limit]);
@@ -75,6 +77,7 @@ export async function loadEml(id, { mailboxId = null, sent = false, limit = MAX_
       sum(octet_length(data) + octet_length(filename) + octet_length(content_type) + coalesce(octet_length(content_id),0)) OVER () AS total_bytes
       FROM attachments WHERE ${attachmentKey}=$1) AS candidates ORDER BY created_at`, [id, mail.content_size, limit]);
   assertExportSize((mail.content_size + Number(attachments[0]?.total_bytes || 0)) * 2, limit);
+  if (mail.forward_quote_text) mail.text_body = composeForward({ quoteText: mail.forward_quote_text }, mail.text_body).text;
   const message = await buildEml(mail, attachments);
   assertExportSize(message.length, limit);
   return message;

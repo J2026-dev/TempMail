@@ -13,11 +13,61 @@ const startUpdate = (text = '/start') => ({
   message: { text, chat: { id: 12345 }, from: { id: 12345 } }
 });
 
+test('a new polling instance skips an update already claimed by the same bot', async (t) => {
+  const claims = new Set();
+  t.mock.method(pool, 'query', async (sql, values) => {
+    if (sql.startsWith('DELETE FROM telegram_processed_updates')) return {};
+    assert.match(sql, /ON CONFLICT DO NOTHING/);
+    const key = values.join(':');
+    const rowCount = claims.has(key) ? 0 : 1;
+    claims.add(key);
+    return { rowCount };
+  });
+  let executed = 0;
+  for (const token of ['123:test-only', '123:rotated-test-only', '456:second-bot']) {
+    const bot = new TelegramService();
+    bot.token = token;
+    bot.commandsSynced = true;
+    bot.tokenFromDb = async () => token;
+    bot.api = async () => [startUpdate()];
+    bot.handleUpdate = async () => { executed++; };
+    await bot.poll();
+    assert.equal(bot.offset, 101);
+  }
+  assert.equal(executed, 2);
+});
+
+test('bind and start consume private one-time codes by their actual primary key', async (t) => {
+  const code = '10AB'.repeat(8);
+  let available = true;
+  t.mock.method(pool, 'connect', async () => ({ release() {}, query: async (sql, values) => {
+    if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql)) return {};
+    if (sql.includes('FROM telegram_bind_codes')) {
+      assert.doesNotMatch(sql, /c\.id/);
+      assert.deepEqual(values, [code]);
+      return { rows: available ? [{ code, mailbox_id: 'sample', address: 'inbox@example.net' }] : [] };
+    }
+    if (sql.startsWith('INSERT INTO telegram_links')) return {};
+    assert.match(sql, /WHERE code=\$1/);
+    assert.deepEqual(values, [code]);
+    available = false;
+    return {};
+  } }));
+  const bot = new TelegramService();
+  const replies = [];
+  bot.send = async (id, text) => replies.push(text);
+  await bot.handleUpdate(startUpdate(`/start ${code}`));
+  await bot.handleUpdate(startUpdate(`/bind ${code}`));
+  assert.match(replies[0], /绑定成功/);
+  assert.match(replies[1], /绑定码无效/);
+});
+
 test('Telegram executes commands even when menu sync is pending or fails', async () => {
   const bot = new TelegramService();
   bot.token = '123:test-only';
   bot.tokenFromDb = async () => bot.token;
   bot.botName = 'TempMailTestBot';
+  bot.claimUpdate = async () => true;
   let finishMenu;
   const menu = new Promise((resolve) => { finishMenu = resolve; });
   const replies = [];

@@ -42,9 +42,9 @@ test('Telegram user ID parsing deduplicates and rejects invalid values', () => {
   assert.deepEqual(normalizeTelegramUserIds(undefined), []);
 });
 
-test('global chat ID grants privilege to matching chat or user ID', () => {
-  assert.equal(isTelegramPrivileged({ chatId: '100', userId: '5', globalChatId: '100' }), true);
-  assert.equal(isTelegramPrivileged({ chatId: '100', userId: '5', globalChatId: '5' }), true);
+test('global chat ID never grants privilege to every group member', () => {
+  assert.equal(isTelegramPrivileged({ chatId: '100', userId: '5', globalChatId: '100' }), false);
+  assert.equal(isTelegramPrivileged({ chatId: '100', userId: '5', globalChatId: '5' }), false);
   assert.equal(isTelegramPrivileged({ chatId: '100', userId: '5', globalChatId: '999' }), false);
 });
 

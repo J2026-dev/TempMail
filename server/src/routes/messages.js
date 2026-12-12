@@ -1,6 +1,7 @@
 import express from 'express';
 import multer from 'multer';
 import crypto from 'node:crypto';
+import { Transform } from 'node:stream';
 import { z } from 'zod';
 import { query, transaction } from '../db.js';
 import { asyncRoute, sendData, ApiError } from '../http.js';
@@ -15,6 +16,7 @@ import { remoteImagePath } from '../mail/remote-images.js';
 import { extractStoredVerificationCode, previewOriginal, recoverMailHtml } from '../mail/parser.js';
 import { receivedDetailFields } from '../mail/original.js';
 import { emlFilename, loadEml, sendMailDownload, withMailExport } from '../mail/export.js';
+import { composeForward, legacyForwardNote, snapshotForward } from '../mail/forward.js';
 
 const router = express.Router();
 const MAX_ATTACHMENTS = 10;
@@ -24,8 +26,19 @@ const MAX_UPLOAD_FIELDS = 30;
 const MAX_UPLOAD_PARTS = MAX_ATTACHMENTS + MAX_UPLOAD_FIELDS + 2;
 const MAX_CONCURRENT_UPLOADS = Math.max(1, Math.min(Number(process.env.MAX_CONCURRENT_UPLOADS) || 4, 32));
 let activeUploads = 0;
+export function limitUploadStream(req, parser, maxBytes = MAX_UPLOAD_REQUEST_BYTES) {
+  let bytes = 0;
+  const limiter = new Transform({ transform(chunk, encoding, callback) {
+    bytes += chunk.length;
+    callback(bytes > maxBytes ? new ApiError(413, '上传请求超过总大小限制', 'request_too_large') : null, chunk);
+  } });
+  limiter.once('error', (error) => parser.destroy(error));
+  parser.once('close', () => { req.unpipe(limiter); limiter.destroy(); });
+  req.pipe(limiter).pipe(parser);
+}
 const upload = multer({
   storage: multer.memoryStorage(),
+  streamHandler: limitUploadStream,
   limits: {
     fileSize: MAX_ATTACHMENT_BYTES,
     files: MAX_ATTACHMENTS,
@@ -74,6 +87,7 @@ function acquireUploadSlot() {
 const requireAttachmentUpload = ({ sending = false } = {}) => asyncRoute(async (req, res, next) => {
   assertUploadRequestSize(req.get('content-length'));
   const mailbox = await mailboxForRequest(req, 'write');
+  req.mailbox = mailbox;
   if (sending) {
     if (!(await getSetting('outbound_enabled', true))) throw new ApiError(403, '发信功能已关闭', 'outbound_disabled');
     await assertMailboxCanSend(mailbox.id);
@@ -130,12 +144,12 @@ router.get('/:mailboxId/messages/:messageId', asyncRoute(async (req, res) => {
   if (!rows[0]) throw new ApiError(404, '邮件不存在', 'not_found');
   const tags = await query('SELECT mt.tag FROM message_tags mt JOIN messages m ON m.id=mt.message_id WHERE mt.message_id=$1 AND m.mailbox_id=$2', [req.params.messageId, mailbox.id]);
   const { preview_original: original, ...mail } = rows[0];
-  const parsedCode = extractStoredVerificationCode(mail.subject, mail.text_body, mail.html_body);
+  const html = await recoverMailHtml(mail.html_body, original, mail.headers);
+  const parsedCode = extractStoredVerificationCode(mail.subject, mail.text_body, html);
   if ((mail.verification_code || null) !== (parsedCode || null)) {
     mail.verification_code = parsedCode;
     await query('UPDATE messages SET verification_code=$1 WHERE id=$2', [parsedCode, mail.id]);
   }
-  const html = await recoverMailHtml(mail.html_body, original, mail.headers);
   sendData(res, { ...mail, html_body: renderMailHtml(html, mail.attachments, (id) => `/api/${mailbox.id}/attachments/${id}?inline=1`, (url) => remoteImagePath(url, req.session?.id)), tags: tags.rows.map((x) => x.tag) });
 }));
 
@@ -242,7 +256,7 @@ router.get('/:mailboxId/sent', asyncRoute(async (req, res) => {
   sendData(res, { items: rows, total, page: input.page, limit: input.limit });
 }));
 
-async function createOutbound(req, res, { draft = false, replyTo = null } = {}) {
+async function createOutbound(req, res, { draft = false, replyTo = null, forward = null } = {}) {
   const mailbox = await mailboxForRequest(req);
   if (!(await canAccessMailbox(req.session, mailbox.id, 'write'))) throw new ApiError(403, '该邮箱仅可查看', 'read_only');
   if (!draft && !(await getSetting('outbound_enabled', true))) throw new ApiError(403, '发信功能已关闭', 'outbound_disabled');
@@ -259,19 +273,27 @@ async function createOutbound(req, res, { draft = false, replyTo = null } = {}) 
     if (!alias.rows[0]) throw new ApiError(403, '发件地址不属于当前邮箱', 'invalid_sender');
   }
   const subject = String(body.subject || '').slice(0, 500);
-  const text = String(body.text || '').slice(0, 200000);
-  const html = sanitizeOutboundHtml(body.html);
+  const note = String(forward ? (body.forwardNote ?? legacyForwardNote(body.text)) : (body.text || '')).slice(0, 200000);
+  const content = forward ? composeForward(forward.snapshot, note) : { text: note, html: sanitizeOutboundHtml(body.html) };
+  const { html } = content;
+  const text = draft && forward ? note : content.text;
   if (!draft && !subject && !text && !html) throw new ApiError(400, '邮件内容不能为空', 'empty_message');
   const files = req.files || [];
-  let totalAttachments = 0;
+  const originals = forward?.attachments || [];
+  if (files.length + originals.length > MAX_ATTACHMENTS) throw new ApiError(400, `附件最多 ${MAX_ATTACHMENTS} 个（含原邮件附件）`, 'too_many_attachments');
+  let totalAttachments = originals.reduce((sum, file) => sum + Number(file.size_bytes), 0);
+  if (totalAttachments > MAX_ATTACHMENT_BYTES) throw new ApiError(413, `原邮件附件总大小超过 ${config.maxUploadMb}MB`, 'attachments_too_large');
   for (const file of files) {
     totalAttachments += file.size;
     if (totalAttachments > MAX_ATTACHMENT_BYTES) throw new ApiError(413, `附件总大小超过 ${config.maxUploadMb}MB`, 'attachments_too_large');
   }
   const messageId = `<${crypto.randomUUID()}@${mailbox.domain}>`;
+  const dailyLimit = draft ? null : Number(await getSetting('outbound_daily_limit', 100));
   const result = await transaction(async (client) => {
+    if (forward && !(await client.query('SELECT id FROM messages WHERE id=$1 AND mailbox_id=$2 FOR SHARE', [forward.id, mailbox.id])).rows.length) {
+      throw new ApiError(404, '原邮件不存在', 'not_found');
+    }
     if (!draft) {
-      const dailyLimit = Number(await getSetting('outbound_daily_limit', 100));
       const usage = await client.query(
         `INSERT INTO outbound_usage(mailbox_id,day,sent_count) VALUES($1,CURRENT_DATE,1)
          ON CONFLICT(mailbox_id,day) DO UPDATE SET sent_count=outbound_usage.sent_count+1
@@ -281,10 +303,16 @@ async function createOutbound(req, res, { draft = false, replyTo = null } = {}) 
       if (!usage.rows[0]) throw new ApiError(429, '今日发信额度已用完', 'outbound_quota');
     }
     const { rows } = await client.query(
-      `INSERT INTO sent_messages(mailbox_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,text_body,html_body,status,message_id,reply_to_message_id)
-       VALUES($1,$2,$3::jsonb,$4::jsonb,$5::jsonb,$6,$7,$8,$9,$10,$11) RETURNING *`,
-      [mailbox.id, fromAddress, JSON.stringify(to), JSON.stringify(cc), JSON.stringify(bcc), subject, text, html, draft ? 'draft' : 'queued', messageId, replyTo || body.replyToMessageId || null]
+      `INSERT INTO sent_messages(mailbox_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,text_body,html_body,status,message_id,reply_to_message_id,forward_draft)
+       VALUES($1,$2,$3::jsonb,$4::jsonb,$5::jsonb,$6,$7,$8,$9,$10,$11,$12) RETURNING id,status`,
+      [mailbox.id, fromAddress, JSON.stringify(to), JSON.stringify(cc), JSON.stringify(bcc), subject, text, html, draft ? 'draft' : 'queued', messageId, replyTo || body.replyToMessageId || null, draft ? forward?.snapshot ?? null : null]
     );
+    if (originals.length) {
+      const copy = await client.query(`INSERT INTO attachments(sent_message_id,filename,content_type,content_id,size_bytes,data)
+        SELECT $1,filename,content_type,content_id,size_bytes,data FROM attachments WHERE message_id=$2 AND id=ANY($3::uuid[])`,
+      [rows[0].id, forward.id, originals.map((item) => item.id)]);
+      if (copy.rowCount !== originals.length) throw new ApiError(409, '原邮件附件已变化，请重新打开后转发', 'forward_attachment_changed');
+    }
     for (const file of files) {
       await client.query('INSERT INTO attachments(sent_message_id,filename,content_type,size_bytes,data) VALUES($1,$2,$3,$4,$5)', [rows[0].id, String(file.originalname || 'attachment.bin').replace(/[\r\n"\\/]/g, '_').slice(0,255), file.mimetype || 'application/octet-stream', file.size, file.buffer]);
     }
@@ -309,17 +337,19 @@ router.post('/:mailboxId/reply/:messageId', requireAttachmentUpload({ sending: t
   return createOutbound(req, res, { replyTo: original.id });
 }));
 
-router.post('/:mailboxId/forward/:messageId', requireAttachmentUpload({ sending: true }), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute(async (req, res) => {
-  const mailbox = await mailboxForRequest(req);
-  const { rows } = await query('SELECT from_address,subject,text_body FROM messages WHERE id=$1 AND mailbox_id=$2', [req.params.messageId, mailbox.id]);
-  if (!rows[0]) throw new ApiError(404, '原邮件不存在', 'not_found');
-  const original = rows[0];
-  req.body.subject = req.body.subject || `Fwd: ${original.subject}`;
-  if (!String(req.body.text || '').includes('---------- 转发邮件 ----------')) {
-      req.body.text = `${req.body.text || ''}\n\n---------- 转发邮件 ----------\n发件人: ${original.from_address}\n主题: ${original.subject}\n\n${original.text_body}`;
-  }
-  return createOutbound(req, res);
-}));
+async function forwardOutbound(req, res, draft) {
+  const mailbox = await mailboxForRequest(req, 'write');
+  const { rows: [original] } = await query(`SELECT m.id,m.from_address,m.subject,m.text_body,m.html_body,m.headers,${previewOriginal},
+    (SELECT json_agg(json_build_object('id',a.id,'size_bytes',a.size_bytes)) FROM attachments a WHERE a.message_id=m.id) AS attachments
+    FROM messages m WHERE m.id=$1 AND m.mailbox_id=$2`, [z.uuid().parse(req.params.messageId), mailbox.id]);
+  if (!original) throw new ApiError(404, '原邮件不存在', 'not_found');
+  req.body ??= {};
+  req.body.subject ||= `Fwd: ${original.subject}`;
+  const html = await recoverMailHtml(original.html_body, original.preview_original, original.headers);
+  return createOutbound(req, res, { draft, forward: { id: original.id, snapshot: snapshotForward(original, html), attachments: original.attachments || [] } });
+}
+
+router.post('/:mailboxId/forward/:messageId', requireAttachmentUpload({ sending: true }), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute((req, res) => forwardOutbound(req, res, false)));
 
 router.post('/:mailboxId/reply/:messageId/drafts', requireAttachmentUpload(), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute(async (req, res) => {
   const mailbox = await mailboxForRequest(req, 'write');
@@ -331,17 +361,7 @@ router.post('/:mailboxId/reply/:messageId/drafts', requireAttachmentUpload(), up
   return createOutbound(req, res, { draft: true, replyTo: original.id });
 }));
 
-router.post('/:mailboxId/forward/:messageId/drafts', requireAttachmentUpload(), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute(async (req, res) => {
-  const mailbox = await mailboxForRequest(req, 'write');
-  const { rows } = await query('SELECT from_address,subject,text_body FROM messages WHERE id=$1 AND mailbox_id=$2', [req.params.messageId, mailbox.id]);
-  if (!rows[0]) throw new ApiError(404, '原邮件不存在', 'not_found');
-  const original = rows[0];
-  req.body.subject = req.body.subject || `Fwd: ${original.subject}`;
-  if (!String(req.body.text || '').includes('---------- 转发邮件 ----------')) {
-    req.body.text = `${req.body.text || ''}\n\n---------- 转发邮件 ----------\n发件人: ${original.from_address}\n主题: ${original.subject}\n\n${original.text_body}`;
-  }
-  return createOutbound(req, res, { draft: true });
-}));
+router.post('/:mailboxId/forward/:messageId/drafts', requireAttachmentUpload(), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute((req, res) => forwardOutbound(req, res, true)));
 
 router.get('/:mailboxId/sent/:sentId', asyncRoute(async (req, res) => {
   const mailbox = await mailboxForRequest(req);
@@ -349,13 +369,16 @@ router.get('/:mailboxId/sent/:sentId', asyncRoute(async (req, res) => {
       (SELECT json_agg(json_build_object('id',a.id,'filename',a.filename,'content_type',a.content_type,'size_bytes',a.size_bytes,'content_id',a.content_id)) FROM attachments a WHERE a.sent_message_id=sm.id) AS attachments
       FROM sent_messages sm LEFT JOIN outbound_queue q ON q.sent_message_id=sm.id WHERE sm.id=$1 AND sm.mailbox_id=$2`, [req.params.sentId, mailbox.id]);
   if (!rows[0]) throw new ApiError(404, '发件记录不存在', 'not_found');
-  const mail = rows[0];
-  sendData(res, { ...mail, html_body: renderMailHtml(mail.html_body, mail.attachments, (id) => `/api/${mailbox.id}/sent-attachments/${id}?inline=1`, (url) => remoteImagePath(url, req.session?.id)) });
+  const { forward_draft: forwardDraft, ...mail } = rows[0];
+  const note = forwardDraft ? mail.text_body : undefined;
+  sendData(res, { ...mail, is_forward_draft: Boolean(forwardDraft), forward_note: note,
+    text_body: forwardDraft ? composeForward(forwardDraft, note).text : mail.text_body,
+    html_body: renderMailHtml(mail.html_body, mail.attachments, (id) => `/api/${mailbox.id}/sent-attachments/${id}?inline=1`, (url) => remoteImagePath(url, req.session?.id)) });
 }));
 
 
-async function loadDraft(mailboxId, sentId) {
-  const { rows } = await query("SELECT * FROM sent_messages WHERE id=$1 AND mailbox_id=$2 AND status='draft'", [sentId, mailboxId]);
+async function loadDraft(mailboxId, sentId, client) {
+  const { rows } = await client.query("SELECT * FROM sent_messages WHERE id=$1 AND mailbox_id=$2 AND status='draft' FOR UPDATE", [sentId, mailboxId]);
   if (!rows[0]) throw new ApiError(404, '草稿不存在', 'draft_not_found');
   return rows[0];
 }
@@ -372,44 +395,52 @@ function composeHtml(value) {
   return sanitizeOutboundHtml(value);
 }
 
-router.patch('/:mailboxId/drafts/:sentId', requireAttachmentUpload(), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute(async (req, res) => {
-  const mailbox = await mailboxForRequest(req);
-  if (!(await canAccessMailbox(req.session, mailbox.id, 'write'))) throw new ApiError(403, '该邮箱仅可查看', 'read_only');
-  const draft = await loadDraft(mailbox.id, req.params.sentId);
+async function updateDraft(client, draft, body, files, fromAddress) {
   const fields = [];
   const values = [];
   let i = 1;
-  const body = req.body || {};
   if (body.to !== undefined) { fields.push(`to_addresses=$${i++}::jsonb`); values.push(JSON.stringify(parseAddressList(body.to))); }
   if (body.cc !== undefined) { fields.push(`cc_addresses=$${i++}::jsonb`); values.push(JSON.stringify(parseAddressList(body.cc))); }
   if (body.bcc !== undefined) { fields.push(`bcc_addresses=$${i++}::jsonb`); values.push(JSON.stringify(parseAddressList(body.bcc))); }
-  if (body.from !== undefined) { fields.push(`from_address=$${i++}`); values.push(await validateSender(mailbox, body.from)); }
+  if (fromAddress !== undefined) { fields.push(`from_address=$${i++}`); values.push(fromAddress); }
   if (body.subject !== undefined) { fields.push(`subject=$${i++}`); values.push(String(body.subject).slice(0, 500)); }
   if (body.text !== undefined) { fields.push(`text_body=$${i++}`); values.push(String(body.text).slice(0, 200000)); }
-  if (body.html !== undefined) { fields.push(`html_body=$${i++}`); values.push(composeHtml(body.html)); }
+  if (draft.forward_draft && body.text !== undefined) {
+    fields.push(`html_body=$${i++}`); values.push(composeForward(draft.forward_draft, String(body.text).slice(0, 200000)).html);
+  } else if (!draft.forward_draft && body.html !== undefined) { fields.push(`html_body=$${i++}`); values.push(composeHtml(body.html)); }
   let removeIds = [];
   if (body.removeAttachmentIds) {
     try { removeIds = JSON.parse(body.removeAttachmentIds); } catch { removeIds = []; }
     if (!Array.isArray(removeIds) || removeIds.some((id) => !z.string().uuid().safeParse(id).success)) throw new ApiError(400, '待删除附件编号无效', 'invalid_attachment_id');
   }
-  const existing = await query(
+  const existing = await client.query(
     `SELECT count(*)::int AS count, coalesce(sum(size_bytes),0)::bigint AS total
        FROM attachments WHERE sent_message_id=$1 AND NOT (id = ANY($2::uuid[]))`,
     [draft.id, removeIds]
   );
-  const files = req.files || [];
   if (existing.rows[0].count + files.length > MAX_ATTACHMENTS) throw new ApiError(400, `附件最多 ${MAX_ATTACHMENTS} 个`, 'too_many_attachments');
   if (Number(existing.rows[0].total) + files.reduce((sum, file) => sum + file.size, 0) > MAX_ATTACHMENT_BYTES) {
     throw new ApiError(413, `附件总大小超过 ${config.maxUploadMb}MB`, 'attachments_too_large');
   }
   if (fields.length) {
-    values.push(draft.id, mailbox.id);
-    await query(`UPDATE sent_messages SET ${fields.join(',')},updated_at=now() WHERE id=$${i++} AND mailbox_id=$${i} AND status='draft'`, values);
+    values.push(draft.id);
+    await client.query(`UPDATE sent_messages SET ${fields.join(',')},updated_at=now() WHERE id=$${i}`, values);
   }
-  if (removeIds.length) await query('DELETE FROM attachments WHERE sent_message_id=$1 AND id=ANY($2::uuid[])', [draft.id, removeIds]);
+  if (removeIds.length) await client.query('DELETE FROM attachments WHERE sent_message_id=$1 AND id=ANY($2::uuid[])', [draft.id, removeIds]);
   for (const file of files) {
-    await query('INSERT INTO attachments(sent_message_id,filename,content_type,size_bytes,data) VALUES($1,$2,$3,$4,$5)', [draft.id, String(file.originalname || 'attachment.bin').replace(/[\r\n"\\/]/g, '_').slice(0, 255), file.mimetype || 'application/octet-stream', file.size, file.buffer]);
+    await client.query('INSERT INTO attachments(sent_message_id,filename,content_type,size_bytes,data) VALUES($1,$2,$3,$4,$5)', [draft.id, String(file.originalname || 'attachment.bin').replace(/[\r\n"\\/]/g, '_').slice(0, 255), file.mimetype || 'application/octet-stream', file.size, file.buffer]);
   }
+}
+
+router.patch('/:mailboxId/drafts/:sentId', requireAttachmentUpload(), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute(async (req, res) => {
+  const mailbox = await mailboxForRequest(req, 'write');
+  const body = req.body || {};
+  const from = body.from === undefined ? undefined : await validateSender(mailbox, body.from);
+  const draft = await transaction(async (client) => {
+    const current = await loadDraft(mailbox.id, req.params.sentId, client);
+    await updateDraft(client, current, body, req.files || [], from);
+    return current;
+  });
   await audit(req, 'mail.draft.update', { targetType: 'sent_message', targetId: draft.id });
   sendData(res, { updated: true });
 }));
@@ -428,14 +459,16 @@ router.post('/:mailboxId/drafts/:sentId/send', asyncRoute(async (req, res) => {
   if (!(await canAccessMailbox(req.session, mailbox.id, 'write'))) throw new ApiError(403, '该邮箱仅可查看', 'read_only');
   if (!(await getSetting('outbound_enabled', true))) throw new ApiError(403, '发信功能已关闭', 'outbound_disabled');
   await assertMailboxCanSend(mailbox.id);
-  const draft = await loadDraft(mailbox.id, req.params.sentId);
-  const recipients = [...(draft.to_addresses || []), ...(draft.cc_addresses || []), ...(draft.bcc_addresses || [])];
-  if (!(draft.to_addresses || []).length) throw new ApiError(400, '至少需要一个有效收件人', 'invalid_recipient');
-  if (recipients.length > 20) throw new ApiError(400, '单封邮件收件人过多', 'too_many_recipients');
-  if (!draft.subject && !draft.text_body && !draft.html_body) throw new ApiError(400, '邮件内容不能为空', 'empty_message');
-  const messageId = draft.message_id || `<${crypto.randomUUID()}@${mailbox.domain}>`;
-  await transaction(async (client) => {
-    const dailyLimit = Number(await getSetting('outbound_daily_limit', 100));
+  const dailyLimit = Number(await getSetting('outbound_daily_limit', 100));
+  const { draft, recipients, messageId } = await transaction(async (client) => {
+    const draft = await loadDraft(mailbox.id, req.params.sentId, client);
+    const recipients = [...(draft.to_addresses || []), ...(draft.cc_addresses || []), ...(draft.bcc_addresses || [])];
+    if (!(draft.to_addresses || []).length) throw new ApiError(400, '至少需要一个有效收件人', 'invalid_recipient');
+    if (recipients.length > 20) throw new ApiError(400, '单封邮件收件人过多', 'too_many_recipients');
+    if (!draft.subject && !draft.text_body && !draft.html_body && !draft.forward_draft) throw new ApiError(400, '邮件内容不能为空', 'empty_message');
+    const messageId = draft.message_id || `<${crypto.randomUUID()}@${mailbox.domain}>`;
+    const content = draft.forward_draft ? composeForward(draft.forward_draft, draft.text_body) : { text: draft.text_body, html: draft.html_body };
+    await client.query("UPDATE sent_messages SET status='queued',message_id=$2,text_body=$3,html_body=$4,forward_draft=NULL,updated_at=now(),error=NULL WHERE id=$1", [draft.id, messageId, content.text, content.html]);
     const usage = await client.query(
       `INSERT INTO outbound_usage(mailbox_id,day,sent_count) VALUES($1,CURRENT_DATE,1)
        ON CONFLICT(mailbox_id,day) DO UPDATE SET sent_count=outbound_usage.sent_count+1
@@ -443,8 +476,8 @@ router.post('/:mailboxId/drafts/:sentId/send', asyncRoute(async (req, res) => {
       [mailbox.id, dailyLimit]
     );
     if (!usage.rows[0]) throw new ApiError(429, '今日发信额度已用完', 'outbound_quota');
-    await client.query("UPDATE sent_messages SET status='queued',message_id=$2,updated_at=now(),error=NULL WHERE id=$1 AND status='draft'", [draft.id, messageId]);
     await client.query("INSERT INTO outbound_queue(sent_message_id,status,next_attempt_at) VALUES($1,'queued',now()) ON CONFLICT(sent_message_id) DO UPDATE SET status='queued',next_attempt_at=now(),updated_at=now()", [draft.id]);
+    return { draft, recipients, messageId };
   });
   await audit(req, 'mail.send_draft', { targetType: 'sent_message', targetId: draft.id, metadata: { recipients: recipients.length } });
   sendData(res, { id: draft.id, status: 'queued', messageId }, 202);
@@ -455,7 +488,7 @@ router.post('/:mailboxId/sent/:sentId/resend', asyncRoute(async (req, res) => {
   if (!(await canAccessMailbox(req.session, mailbox.id, 'write'))) throw new ApiError(403, '该邮箱仅可查看', 'read_only');
   if (!(await getSetting('outbound_enabled', true))) throw new ApiError(403, '发信功能已关闭', 'outbound_disabled');
   await assertMailboxCanSend(mailbox.id);
-  const source = (await query('SELECT * FROM sent_messages WHERE id=$1 AND mailbox_id=$2', [req.params.sentId, mailbox.id])).rows[0];
+  const source = (await query("SELECT * FROM sent_messages WHERE id=$1 AND mailbox_id=$2 AND status<>'draft'", [req.params.sentId, mailbox.id])).rows[0];
   if (!source) throw new ApiError(404, '发件记录不存在', 'not_found');
   const recipients = [...(source.to_addresses || []), ...(source.cc_addresses || []), ...(source.bcc_addresses || [])];
   if (!recipients.length) throw new ApiError(400, '原邮件没有有效收件人', 'invalid_recipient');

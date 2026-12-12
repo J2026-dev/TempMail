@@ -1,6 +1,6 @@
 import express from 'express';
 import { z } from 'zod';
-import { query } from '../db.js';
+import { query, transaction } from '../db.js';
 import { config } from '../config.js';
 import { authenticateUser } from '../bootstrap.js';
 import { canCreateMailboxFromSession } from '../auth.js';
@@ -10,7 +10,7 @@ import {
 } from '../http.js';
 import { hashAddressPassword, verifyAddressPassword, randomToken, hashUserPassword } from '../security.js';
 import { getSetting } from '../settings.js';
-import { getDefaultMailboxPermissions } from '../mailbox-permissions.js';
+import { assertOwnerQuota, getDefaultMailboxPermissions } from '../mailbox-permissions.js';
 import { audit } from '../audit.js';
 import { normalizeDomain, normalizeMailboxLocalPart } from '../domains.js';
 
@@ -101,20 +101,21 @@ router.post('/temp', rateLimit({ windowMs: 60 * 60_000, limit: 15 }), asyncRoute
   const address = `${prefix}@${domainName}`;
   const exists = await query('SELECT 1 FROM mailboxes WHERE lower(address)=$1 AND deleted_at IS NULL', [address]);
   if (exists.rows[0]) throw new ApiError(409, '该邮箱已存在', 'mailbox_exists');
-  if (req.session?.userId) {
-    const { rows: count } = await query('SELECT count(*)::int AS n FROM mailboxes WHERE owner_user_id=$1 AND deleted_at IS NULL', [req.session.userId]);
-    const max = Number(await getSetting('max_mailbox_per_user', 10));
-    if (count[0].n >= max) throw new ApiError(429, '邮箱数量已达到账户上限', 'mailbox_quota');
-  }
   const ttlHours = input.ttlHours || Number(await getSetting('temp_mailbox_ttl_hours', 24));
   const plainPassword = input.password || randomToken(9);
   const expiresAt = input.permanent ? null : new Date(Date.now() + Number(ttlHours) * 3600 * 1000);
   const permissions = await getDefaultMailboxPermissions();
-  const { rows } = await query(
-    `INSERT INTO mailboxes (address, local_part, domain_id, owner_user_id, password_hash, label, expires_at, can_send, can_receive)
-     VALUES ($1,$2,$3,$4,$5,$6,$7::timestamptz,$8,$9) RETURNING *`,
-    [address, prefix, domain.id, req.session?.userId || null, await hashAddressPassword(plainPassword), '', expiresAt, permissions.canSend, permissions.canReceive]
-  );
+  const hash = await hashAddressPassword(plainPassword);
+  const userId = req.session?.userId || null;
+  const max = userId ? Number(await getSetting('max_mailbox_per_user', 10)) : null;
+  const { rows } = await transaction(async (client) => {
+    if (userId) await assertOwnerQuota(client, userId, max);
+    const { rowCount } = await client.query("SELECT id FROM domains WHERE id=$1 AND status='active' AND name=$2 FOR SHARE", [domain.id, domainName]);
+    if (!rowCount) throw new ApiError(400, '邮箱域名不可用', 'domain_unavailable');
+    return client.query(`INSERT INTO mailboxes (address, local_part, domain_id, owner_user_id, password_hash, label, expires_at, can_send, can_receive)
+       VALUES ($1,$2,$3,$4,$5,$6,$7::timestamptz,$8,$9) RETURNING id,expires_at,can_send,can_receive`,
+    [address, prefix, domain.id, userId, hash, '', expiresAt, permissions.canSend, permissions.canReceive]);
+  });
   let csrf = req.session?.csrf_token;
   if (!req.session) csrf = await createSession(res, { mailboxId: rows[0].id, req });
   await audit(req, 'mailbox.create_temp', { targetType: 'mailbox', targetId: rows[0].id, metadata: { address, permanent: Boolean(input.permanent) } });

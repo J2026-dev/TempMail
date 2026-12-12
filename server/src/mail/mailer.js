@@ -4,7 +4,7 @@ import nodemailer from 'nodemailer';
 import { config } from '../config.js';
 import { query } from '../db.js';
 import { decryptSecret } from '../security.js';
-import { parseAndStoreMail } from './parser.js';
+import { deliverReceivedMail } from './parser.js';
 import { isBlockedIp } from '../net-utils.js';
 
 const EMAIL_RE = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
@@ -71,10 +71,16 @@ function messagePayload(sent, attachments) {
   };
 }
 
-async function deliverLocal(sent, recipients, attachments) {
-  const transport = nodemailer.createTransport({ streamTransport: true, buffer: true, newline: 'unix' });
+async function deliverLocal(sent, recipients, attachments, onAccepted) {
+  const transport = nodemailer.createTransport({ streamTransport: true, buffer: true, newline: 'unix', disableFileAccess: true, disableUrlAccess: true });
   const result = await transport.sendMail({ ...messagePayload(sent, attachments), envelope: { from: sent.from_address, to: recipients } });
-  await parseAndStoreMail(result.message, recipients, { mailFrom: sent.from_address });
+  const { missing } = await deliverReceivedMail(result.message, recipients, { mailFrom: sent.from_address }, onAccepted);
+  if (missing.length) throw new Error(`本地收件地址不存在：${missing.join(', ')}`);
+}
+
+export function splitAcceptedRecipients(pending, accepted) {
+  const addresses = new Set((accepted || []).map(normalizeEmail));
+  return { accepted: pending.filter((email) => addresses.has(email)), remaining: pending.filter((email) => !addresses.has(email)) };
 }
 
 async function notifyDomain(callback, domain, value) {
@@ -87,7 +93,7 @@ async function notifyDomain(callback, domain, value) {
 }
 
 export async function deliverMessage({
-  sent, domain, attachments = [], skipDomains = new Set(),
+  sent, domain, attachments = [], skipDomains = new Set(), skipRecipients = new Set(), onRecipientsDelivered = null,
   onDomainDelivered = null, onDomainFailed = null
 }) {
   const recipients = [...(sent.to_addresses || []), ...(sent.cc_addresses || []), ...(sent.bcc_addresses || [])]
@@ -97,7 +103,8 @@ export async function deliverMessage({
   const local = new Set(localDomains.map((row) => row.name));
   const groups = new Map();
   const localRecipients = [];
-  for (const recipient of recipients) {
+  for (const recipient of new Set(recipients)) {
+    if (skipRecipients.has(recipient)) continue;
     const recipientDomain = recipient.split('@').pop();
     if (local.has(recipientDomain)) localRecipients.push(recipient);
     else {
@@ -105,13 +112,14 @@ export async function deliverMessage({
       groups.get(recipientDomain).push(recipient);
     }
   }
+  const failures = [];
   if (localRecipients.length && !skipDomains.has('__local__')) {
     try {
-      await deliverLocal(sent, localRecipients, attachments);
+      await deliverLocal(sent, localRecipients, attachments, onRecipientsDelivered);
       await notifyDomain(onDomainDelivered, '__local__', { local: true, recipients: localRecipients });
     } catch (error) {
       await notifyDomain(onDomainFailed, '__local__', error);
-      throw new Error(`本地投递: ${error.message}`);
+      failures.push(`本地投递: ${error.message}`);
     }
   }
   const dkim = domain?.dkim_private_key_enc ? {
@@ -125,8 +133,9 @@ export async function deliverMessage({
     try {
       const mxHosts = await resolveMailExchangers(recipientDomain);
       let lastError;
-      let completed = false;
+      let pending = envelopeRecipients;
       for (const target of mxHosts) {
+        let info;
         try {
           const transporter = nodemailer.createTransport({
             host: target.address,
@@ -136,37 +145,39 @@ export async function deliverMessage({
             connectionTimeout: 15000,
             greetingTimeout: 15000,
             socketTimeout: 30000,
+            disableFileAccess: true,
+            disableUrlAccess: true,
             dkim,
             tls: { servername: target.host, rejectUnauthorized: config.smtpTlsRejectUnauthorized }
           });
-          const info = await transporter.sendMail({
+          info = await transporter.sendMail({
             ...messagePayload(sent, attachments),
-            envelope: { from: sent.from_address, to: envelopeRecipients }
+            envelope: { from: sent.from_address, to: pending }
           });
-          delivered.push({
-            host: target.host,
-            address: target.address,
-            recipients: envelopeRecipients,
-            response: info.response,
-            messageId: info.messageId
-          });
-          await notifyDomain(onDomainDelivered, recipientDomain, {
-            host: target.host,
-            address: target.address,
-            recipients: envelopeRecipients
-          });
-          completed = true;
-          break;
         } catch (error) {
           lastError = error;
           console.warn(`[outbound] ${target.host} (${target.address}) 投递失败: ${error.message}`);
+          continue;
         }
+        const { accepted, remaining } = splitAcceptedRecipients(pending, info.accepted);
+        pending = remaining;
+        if (accepted.length) {
+          // Do not fall through to another MX if saving the checkpoint fails.
+          await onRecipientsDelivered?.(accepted);
+          delivered.push({ host: target.host, address: target.address, recipients: accepted, response: info.response, messageId: info.messageId });
+        }
+        if (!pending.length) {
+          await notifyDomain(onDomainDelivered, recipientDomain, { host: target.host, address: target.address, recipients: envelopeRecipients });
+          break;
+        }
+        lastError = new Error(`未被目标服务器接受：${pending.join(', ')}`);
       }
-      if (!completed) throw new Error(`${recipientDomain}: ${lastError?.message || '没有可用的 MX'}`);
+      if (pending.length) throw new Error(`${recipientDomain}: ${lastError?.message || '没有可用的 MX'}`);
     } catch (error) {
       await notifyDomain(onDomainFailed, recipientDomain, error);
-      throw error;
+      failures.push(error.message);
     }
   }
+  if (failures.length) throw new Error(failures.join('；'));
   return { localRecipients, delivered };
 }

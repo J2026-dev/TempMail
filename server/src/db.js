@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { config } from './config.js';
@@ -25,11 +26,28 @@ export async function transaction(fn) {
 }
 
 export async function migrate() {
-  const sqlPath = fileURLToPath(new URL('../../db/001_init.sql', import.meta.url));
-  let sql;
-  try { sql = await fs.readFile(sqlPath, 'utf8'); }
-  catch (error) { throw new Error(`数据库迁移文件不可读: ${sqlPath}: ${error.message}`); }
-  await query(sql);
+  const dbDir = fileURLToPath(new URL('../../db/', import.meta.url));
+  const files = (await fs.readdir(dbDir)).filter((name) => /^\d+_[^/]+\.sql$/i.test(name)).sort();
+  await transaction(async (client) => {
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('tempmail.schema.migrations'))");
+    await client.query('CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, checksum TEXT, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())');
+    await client.query('ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT');
+    for (const file of files) {
+      const sqlPath = `${dbDir}/${file}`;
+      const sql = (await fs.readFile(sqlPath, 'utf8')).replace(/\r\n/g, '\n');
+      const version = file.replace(/\.sql$/i, '');
+      const checksum = crypto.createHash('sha256').update(sql).digest('hex');
+      const { rows } = await client.query('SELECT checksum FROM schema_migrations WHERE version=$1', [version]);
+      if (rows[0]?.checksum) {
+        if (rows[0].checksum !== checksum) throw new Error(`数据库迁移文件已被修改: ${file}`);
+        continue;
+      }
+      // Pre-versioned installations and backups recorded 001_init even if
+      // newer ADD COLUMN/CREATE statements in it had not run yet.
+      await client.query(sql);
+      await client.query('INSERT INTO schema_migrations(version,checksum) VALUES($1,$2) ON CONFLICT(version) DO UPDATE SET checksum=EXCLUDED.checksum', [version, checksum]);
+    }
+  });
 }
 
 export async function closeDb() { await pool.end(); }

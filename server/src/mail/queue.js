@@ -42,6 +42,16 @@ async function deliveredDomains(queueId) {
   return new Set(rows.map((row) => row.recipient_domain));
 }
 
+async function deliveredRecipients(queueId) {
+  const { rows } = await query('SELECT address FROM outbound_delivered_recipients WHERE queue_id=$1', [queueId]);
+  return new Set(rows.map((row) => row.address));
+}
+
+async function markRecipients(queueId, recipients) {
+  await query(`INSERT INTO outbound_delivered_recipients(queue_id,address)
+    SELECT $1,unnest($2::text[]) ON CONFLICT DO NOTHING`, [queueId, recipients]);
+}
+
 async function markDelivered(queueId, recipientDomain) {
   await query(
     `INSERT INTO outbound_delivery_targets(queue_id,recipient_domain,status,attempts,last_error,delivered_at)
@@ -96,6 +106,8 @@ async function processOne() {
         : null,
       attachments,
       skipDomains: await deliveredDomains(job.id),
+      skipRecipients: await deliveredRecipients(job.id),
+      onRecipientsDelivered: (recipients) => markRecipients(job.id, recipients),
       onDomainDelivered: (domain) => markDelivered(job.id, domain),
       onDomainFailed: (domain, error) => markFailed(job.id, domain, error)
     });
@@ -108,9 +120,9 @@ async function processOne() {
         "UPDATE sent_messages SET status='sent',sent_at=now(),updated_at=now(),error=NULL WHERE id=$1",
         [sent.id]
       );
-      eventBus.emit('outbound:sent', {
-        mailboxId: sent.mailbox_id, to: sent.to_addresses, subject: sent.subject, messageId: sent.message_id
-      });
+    });
+    eventBus.emit('outbound:sent', {
+      mailboxId: sent.mailbox_id, to: sent.to_addresses, subject: sent.subject, messageId: sent.message_id
     });
   } catch (error) {
     const final = job.attempts >= job.max_attempts;

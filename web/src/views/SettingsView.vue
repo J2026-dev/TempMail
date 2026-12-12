@@ -22,6 +22,8 @@ const tabs = [
 ];
 const activeTab = computed(() => tabs.some((tab) => tab.id === route.params.tab) ? route.params.tab : 'account');
 const mailboxes = computed(() => appState.mailboxes || []);
+const claimPassword = ref('');
+const claimTarget = ref('');
 const activeMailboxId = ref('');
 const activeMailbox = computed(() => mailboxes.value.find((box) => box.id === activeMailboxId.value) || mailboxes.value[0] || null);
 const isUserAccount = computed(() => Boolean(appState.session?.userId));
@@ -133,6 +135,18 @@ async function refreshAll() {
   syncMailboxForm();
   if (activeTab.value === 'mailbox' || activeTab.value === 'telegram') await loadMailboxData();
   if (activeTab.value === 'developer') await loadKeys();
+}
+async function claimMailbox() {
+  if (!claimTarget.value || !claimPassword.value) return toast('请输入邮箱地址和邮箱密码', 'error');
+  saving.value = 'claim';
+  try {
+    await api('/api/mailboxes/claim', { method: 'POST', body: { address: claimTarget.value, password: claimPassword.value } });
+    claimPassword.value = '';
+    claimTarget.value = '';
+    await loadAppState(true);
+    toast('邮箱已绑定到当前账户');
+  } catch (error) { toastError(error); }
+  finally { saving.value = ''; }
 }
 async function saveMailbox() {
   if (!activeMailbox.value) return;
@@ -276,7 +290,10 @@ function toggleScope(scope) {
   keyForm.scopes = keyForm.scopes.includes(scope) ? keyForm.scopes.filter((item) => item !== scope) : [...keyForm.scopes, scope];
 }
 watch(activeMailboxId, async () => { memberToRemove.value = null; syncMailboxForm(); if (activeTab.value === 'mailbox' || activeTab.value === 'telegram') await loadMailboxData(); });
-watch(activeTab, async (tab) => { if (tab === 'mailbox' || tab === 'telegram') await loadMailboxData(); if (tab === 'developer') await loadKeys(); });
+watch(activeTab, async (tab) => {
+  if (tab === 'mailbox' || tab === 'telegram') await loadMailboxData();
+  if (tab === 'developer') await loadKeys();
+});
 onMounted(refreshAll);
 </script>
 <template>
@@ -314,6 +331,14 @@ onMounted(refreshAll);
               <div><Check :size="15" /><span><strong>CSRF Token</strong><small>所有写操作必须携带一次性请求令牌。</small></span></div>
               <div><Check :size="15" /><span><strong>登录限流与审计</strong><small>异常频率会受限，身份操作保留审计记录。</small></span></div>
             </div>
+          </div>
+          <div v-if="isUserAccount" class="card settings-card">
+            <div class="section-heading"><div><span class="eyebrow">CLAIM A MAILBOX</span><h2>绑定已有邮箱</h2><p>输入尚未绑定账户的邮箱地址及密码。绑定不会改变邮箱有效期或已有邮件。</p></div><Mail :size="22" /></div>
+            <form class="claim-mailbox-form" @submit.prevent="claimMailbox">
+              <label class="field"><span>邮箱地址</span><input v-model.trim="claimTarget" class="input mono" type="email" maxlength="320" placeholder="inbox@example.com" required></label>
+              <label class="field"><span>邮箱密码</span><input v-model="claimPassword" class="input" type="password" autocomplete="current-password" placeholder="创建邮箱时显示的密码" required></label>
+              <button class="btn primary" type="submit" :disabled="saving === 'claim'"><LoaderCircle v-if="saving === 'claim'" class="spin" :size="15" /><Link2 v-else :size="15" />{{ saving === 'claim' ? '正在绑定…' : '绑定到我的账户' }}</button>
+            </form>
           </div>
         </section>
 
@@ -559,6 +584,9 @@ onMounted(refreshAll);
 .binding-row > div { min-width: 0; flex: 1; display: grid; gap: 2px; overflow-wrap: anywhere; }
 .binding-row small { color: var(--muted); }
 .binding-row .btn { flex: 0 0 auto; }
+.claim-mailbox-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, .75fr) auto; align-items: end; gap: 12px; }
+.claim-mailbox-form .btn { min-height: 42px; white-space: nowrap; }
+@media (max-width: 760px) { .claim-mailbox-form { grid-template-columns: 1fr; } .claim-mailbox-form .btn { width: 100%; } }
 .api-card .section-heading p { font-size: 13px; }
 .api-card .section-heading > svg { flex: 0 0 auto; }
 .api-key-form { display: grid; gap: 20px; }

@@ -1,11 +1,11 @@
 import express from 'express';
 import { z } from 'zod';
 import { query, transaction } from '../db.js';
-import { asyncRoute, sendData, ApiError } from '../http.js';
+import { asyncRoute, sendData, ApiError, rateLimit } from '../http.js';
 import { requireUser, canAccessMailbox } from '../auth.js';
-import { hashAddressPassword, randomToken } from '../security.js';
+import { hashAddressPassword, randomToken, verifyAddressPassword } from '../security.js';
 import { getSetting } from '../settings.js';
-import { getDefaultMailboxPermissions } from '../mailbox-permissions.js';
+import { assertOwnerQuota, getDefaultMailboxPermissions } from '../mailbox-permissions.js';
 import { audit } from '../audit.js';
 import { normalizeDomain, normalizeMailboxLocalPart } from '../domains.js';
 
@@ -44,8 +44,6 @@ router.post('/', requireUser, asyncRoute(async (req, res) => {
   }
   const { rows: domainRows } = await query("SELECT * FROM domains WHERE lower(name)=$1 AND status='active'", [domainName]);
   if (!domainRows[0]) throw new ApiError(400, '域名不可用', 'domain_unavailable');
-  const { rows: count } = await query('SELECT count(*)::int AS n FROM mailboxes WHERE owner_user_id=$1 AND deleted_at IS NULL', [req.session.userId]);
-  if (count[0].n >= Number(await getSetting('max_mailbox_per_user', 10))) throw new ApiError(429, '邮箱数量已达到上限', 'mailbox_quota');
   const address = `${prefix}@${domainRows[0].name}`;
   const exists = await query('SELECT 1 FROM mailboxes WHERE lower(address)=lower($1) AND deleted_at IS NULL', [address]);
   if (exists.rows[0]) throw new ApiError(409, '邮箱已存在', 'mailbox_exists');
@@ -53,13 +51,48 @@ router.post('/', requireUser, asyncRoute(async (req, res) => {
   const ttl = input.ttlHours || Number(await getSetting('temp_mailbox_ttl_hours', 24));
   const expiresAt = input.permanent ? null : new Date(Date.now() + Number(ttl) * 3600 * 1000);
   const permissions = await getDefaultMailboxPermissions();
-  const { rows } = await query(
-    `INSERT INTO mailboxes (address,local_part,domain_id,owner_user_id,password_hash,label,expires_at,can_send,can_receive)
-     VALUES ($1,$2,$3,$4,$5,$6,$7::timestamptz,$8,$9) RETURNING id,address,label,expires_at,can_send,can_receive,created_at`,
-    [address, prefix, domainRows[0].id, req.session.userId, await hashAddressPassword(plainPassword), input.label || '', expiresAt, permissions.canSend, permissions.canReceive]
-  );
+  const hash = await hashAddressPassword(plainPassword);
+  const max = Number(await getSetting('max_mailbox_per_user', 10));
+  const { rows } = await transaction(async (client) => {
+    await assertOwnerQuota(client, req.session.userId, max);
+    const { rowCount } = await client.query("SELECT id FROM domains WHERE id=$1 AND status='active' AND name=$2 FOR SHARE", [domainRows[0].id, domainName]);
+    if (!rowCount) throw new ApiError(400, '域名不可用', 'domain_unavailable');
+    return client.query(
+      `INSERT INTO mailboxes (address,local_part,domain_id,owner_user_id,password_hash,label,expires_at,can_send,can_receive)
+       VALUES ($1,$2,$3,$4,$5,$6,$7::timestamptz,$8,$9) RETURNING id,address,label,expires_at,can_send,can_receive,created_at`,
+    [address, prefix, domainRows[0].id, req.session.userId, hash, input.label || '', expiresAt, permissions.canSend, permissions.canReceive]);
+  });
   await audit(req, 'mailbox.create', { targetType: 'mailbox', targetId: rows[0].id, metadata: { address, permanent: Boolean(input.permanent) } });
   sendData(res, { ...rows[0], password: plainPassword }, 201);
+}));
+
+const claimable = `m.owner_user_id IS NULL AND m.deleted_at IS NULL AND m.disabled=false
+  AND (m.expires_at IS NULL OR m.expires_at>now())`;
+const dummyClaimHash = hashAddressPassword('unavailable mailbox');
+router.post('/claim', requireUser,
+  rateLimit({ limit: 15, windowMs: 15 * 60_000 }),
+  rateLimit({ limit: 8, windowMs: 15 * 60_000, key: (req) => `user:${req.session.userId}` }), asyncRoute(async (req, res) => {
+  const { address, password } = z.object({ address: z.string().trim().email().max(320), password: z.string().min(1).max(128) }).parse(req.body || {});
+  const failure = () => new ApiError(403, '邮箱地址或密码不正确，或该邮箱当前不可绑定', 'mailbox_claim_denied');
+  const { rows: [mailbox] } = await query(`SELECT m.id,m.password_hash FROM mailboxes m JOIN domains d ON d.id=m.domain_id
+    WHERE lower(m.address)=$1 AND ${claimable} AND d.status='active'`, [address.toLowerCase()]);
+  const valid = await verifyAddressPassword(password, mailbox?.password_hash || await dummyClaimHash);
+  if (!mailbox?.password_hash || !valid) throw failure();
+  const max = Number(await getSetting('max_mailbox_per_user', 10));
+  const claimed = await transaction(async (client) => {
+    await assertOwnerQuota(client, req.session.userId, max);
+    const { rows: [updated] } = await client.query(
+      `UPDATE mailboxes m SET owner_user_id=$2,updated_at=now()
+        WHERE m.id=$1 AND m.password_hash=$3 AND ${claimable}
+          AND EXISTS (SELECT 1 FROM domains d WHERE d.id=m.domain_id AND d.status='active' FOR SHARE)
+        RETURNING m.id,m.address,m.label,m.expires_at,m.disabled,m.can_send,m.can_receive,m.created_at`,
+      [mailbox.id, req.session.userId, mailbox.password_hash]
+    );
+    if (!updated) throw failure();
+    return updated;
+  });
+  await audit(req, 'mailbox.claim', { targetType: 'mailbox', targetId: claimed.id, metadata: { address: claimed.address } });
+  sendData(res, claimed);
 }));
 
 router.patch('/:id', asyncRoute(async (req, res) => {

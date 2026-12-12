@@ -45,11 +45,10 @@ export function normalizeTelegramUserIds(value) {
   return result;
 }
 
-export function isTelegramPrivileged({ chatId, userId, globalChatId, privilegedUserIds = [] } = {}) {
-  const chat = String(chatId ?? '').trim();
+export function isTelegramPrivileged({ userId, privilegedUserIds = [] } = {}) {
   const user = String(userId ?? '').trim();
-  const global = String(globalChatId ?? '').trim();
-  if (global && (global === chat || global === user)) return true;
+  // A global chat ID is a notification destination, not an administrator
+  // identity. Group membership is not proof that every member is trusted.
   if (!user) return false;
   return normalizeTelegramUserIds(privilegedUserIds).includes(user);
 }

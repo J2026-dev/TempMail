@@ -21,7 +21,7 @@ import {
   readLocalBackup, restoreBackupPath, restoreLocalBackup, restoreRemoteBackup,
   testWebdavConnection, isPublicUrl, deleteBackups, safeBackupName, MAX_RESTORE_BYTES, LOCAL_BACKUP_RETENTION_DAYS
 } from '../backup/service.js';
-import { CloudflareSourceError, migrateCloudflareBackup } from '../migration/cloudflare.js';
+import { CloudflareSourceError, MAX_SOURCE_BYTES, migrateCloudflareBackup } from '../migration/cloudflare.js';
 import { renderMailHtml, sendInlineImage } from '../mail/html.js';
 import { remoteImagePath } from '../mail/remote-images.js';
 import { extractStoredVerificationCode, previewOriginal, recoverMailHtml } from '../mail/parser.js';
@@ -44,7 +44,7 @@ const uploadStorage = multer.diskStorage({
 });
 const upload = multer({
   storage: uploadStorage,
-  limits: { fileSize: Math.max(32, Number(process.env.MAX_MIGRATION_MB || 256)) * 1024 * 1024, files: 1 }
+  limits: { fileSize: MAX_SOURCE_BYTES, files: 1, fields: 6, fieldSize: 8192, parts: 8 }
 });
 const backupName = z.string().max(80).refine((name) => {
   try { return safeBackupName(name) === name; } catch { return false; }
@@ -441,9 +441,13 @@ router.patch('/domains/:id', asyncRoute(async (req, res) => {
 }));
 
 router.delete('/domains/:id', asyncRoute(async (req, res) => {
-  const { rows } = await query('SELECT count(*)::int AS n FROM mailboxes WHERE domain_id=$1', [req.params.id]);
-  if (rows[0].n > 0) throw new ApiError(409, '该域名仍有邮箱，不能删除；请先停用或迁移邮箱', 'domain_in_use');
-  await query('DELETE FROM domains WHERE id=$1', [req.params.id]);
+  await transaction(async (client) => {
+    const { rowCount } = await client.query('SELECT id FROM domains WHERE id=$1 FOR UPDATE', [req.params.id]);
+    if (!rowCount) throw new ApiError(404, '域名不存在', 'not_found');
+    const { rowCount: inUse } = await client.query('SELECT 1 FROM mailboxes WHERE domain_id=$1 LIMIT 1', [req.params.id]);
+    if (inUse) throw new ApiError(409, '该域名仍有邮箱，不能删除；请先迁移或清理邮箱', 'domain_in_use');
+    await client.query('DELETE FROM domains WHERE id=$1', [req.params.id]);
+  });
   await audit(req, 'admin.domain.delete', { targetType: 'domain', targetId: req.params.id });
   sendData(res, { deleted: true });
 }));
@@ -686,12 +690,12 @@ router.get('/mailboxes/:id/messages/:messageId', asyncRoute(async (req, res) => 
   if (!rows[0]) throw new ApiError(404, '邮件不存在', 'not_found');
   const tags = await query('SELECT mt.tag FROM message_tags mt JOIN messages m ON m.id=mt.message_id WHERE mt.message_id=$1 AND m.mailbox_id=$2', [req.params.messageId, req.params.id]);
   const { preview_original: original, html_body, ...mail } = rows[0];
-  const parsedCode = extractStoredVerificationCode(mail.subject, mail.text_body, html_body);
+  const html = await recoverMailHtml(html_body, original, mail.headers);
+  const parsedCode = extractStoredVerificationCode(mail.subject, mail.text_body, html);
   if ((mail.verification_code || null) !== (parsedCode || null)) {
     mail.verification_code = parsedCode;
     await query('UPDATE messages SET verification_code=$1 WHERE id=$2', [parsedCode, mail.id]);
   }
-  const html = await recoverMailHtml(html_body, original, mail.headers);
   const safeHtmlBody = renderMailHtml(html, mail.attachments, (id) => `/api/admin/mailboxes/${mail.mailbox_id}/messages/${mail.id}/attachments/${id}?inline=1`, (url) => remoteImagePath(url, req.session?.id));
   sendData(res, { ...mail, html_body: safeHtmlBody, tags: tags.rows.map((x) => x.tag) });
 }));

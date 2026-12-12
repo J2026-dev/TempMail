@@ -2,6 +2,13 @@ import { query } from './db.js';
 import { ApiError } from './http.js';
 import { getSettings } from './settings.js';
 
+export async function assertOwnerQuota(client, userId, max) {
+  const owner = await client.query("SELECT id FROM users WHERE id=$1 AND status='active' FOR NO KEY UPDATE", [userId]);
+  if (!owner.rows[0]) throw new ApiError(403, '账户不可用', 'account_unavailable');
+  const { rows: [{ n }] } = await client.query('SELECT count(*)::int AS n FROM mailboxes WHERE owner_user_id=$1 AND deleted_at IS NULL', [userId]);
+  if (n >= max) throw new ApiError(429, '邮箱数量已达到上限', 'mailbox_quota');
+}
+
 export function resolveMailboxCreatePermissions(values = {}) {
   return {
     canReceive: values.default_mailbox_can_receive !== false,

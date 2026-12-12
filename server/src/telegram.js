@@ -1,5 +1,5 @@
 import { query, transaction } from './db.js';
-import { decryptSecret, escapeHtml, randomToken, hashAddressPassword } from './security.js';
+import { decryptSecret, escapeHtml, randomToken, hashAddressPassword, sha256 } from './security.js';
 import { getSetting, getSettings, setSetting } from './settings.js';
 import { getDefaultMailboxPermissions } from './mailbox-permissions.js';
 import { eventBus } from './events.js';
@@ -404,8 +404,8 @@ export class TelegramService {
       [item.id, item.mailboxId]
     );
     const message = messageRows[0] || item;
-    const code = message.verification_code
-      || extractStoredVerificationCode(message.subject, message.text_body, message.html_body)
+    const code = extractStoredVerificationCode(message.subject, message.text_body, message.html_body)
+      || message.verification_code
       || item.code
       || '';
     const mail = {
@@ -515,9 +515,6 @@ export class TelegramService {
     if (!this.allowCommand(`all:${userId}`, 40, 60_000)) {
       return this.send(chatId, '命令过于频繁，请稍后再试。');
     }
-    if (command === 'bind' && !this.allowCommand(`bind:${userId}`, 8, 10 * 60_000)) {
-      return this.send(chatId, '绑定尝试过于频繁，请稍后再试。');
-    }
     if (command === 'send' && !this.allowCommand(`send:${userId}`, 10, 60_000)) {
       return this.send(chatId, '发信命令过于频繁，请稍后再试。');
     }
@@ -555,7 +552,7 @@ export class TelegramService {
     if (command === 'code') return this.handleCode(chatId, userId, args);
     if (command === 'ai') return this.handleAi(chatId, userId, args, replyText);
     if (command === 'send') return this.handleSend(chatId, userId, args);
-    if (command === 'admin') return this.handleAdmin(chatId);
+    if (command === 'admin') return this.handleAdmin(chatId, userId);
     if (command === 'delete') return this.handleDelete(chatId, userId, args).catch((error) => this.send(chatId, `删除失败：${escapeHtml(error.message)}`));
     if (command === 'cleaninvalidaddress') return this.handleCleanInvalidAddress(chatId, userId).catch((error) => this.send(chatId, `清理失败：${escapeHtml(error.message)}`));
     if (command === 'trash') return this.handleTrash(chatId, userId).catch((error) => this.send(chatId, `读取回收站失败：${escapeHtml(error.message)}`));
@@ -567,9 +564,11 @@ export class TelegramService {
 
   async handleBind(chatId, userId, username, code) {
     if (!code) return this.send(chatId, '用法：/bind 绑定码');
+    if (String(chatId) !== String(userId)) return this.send(chatId, '为保护绑定码，请在 Bot 私聊中绑定。');
+    if (!this.allowCommand(`bind:${userId}`, 8, 10 * 60_000)) return this.send(chatId, '绑定尝试过于频繁，请稍后再试。');
     const mailbox = await transaction(async (client) => {
       const { rows } = await client.query(
-        `SELECT c.id,c.code,c.mailbox_id,m.address
+        `SELECT c.code,c.mailbox_id,m.address
            FROM telegram_bind_codes c
            JOIN mailboxes m ON m.id=c.mailbox_id
            JOIN domains d ON d.id=m.domain_id
@@ -581,7 +580,7 @@ export class TelegramService {
       );
       if (!rows[0]) return null;
       await this.linkMailbox(userId, username, rows[0].mailbox_id, client);
-      await client.query('UPDATE telegram_bind_codes SET used_at=now() WHERE id=$1', [rows[0].id]);
+      await client.query('UPDATE telegram_bind_codes SET used_at=now() WHERE code=$1', [rows[0].code]);
       return rows[0];
     });
     if (!mailbox) return this.send(chatId, '绑定码无效、已过期，或对应邮箱当前不可用。');
@@ -656,15 +655,14 @@ export class TelegramService {
   }
 
   async handleNew(chatId, userId, username, args) {
-    const [anonymousEnabled, globalChatId, privilegedUserIds, defaultMode, configuredTtl, globalTtl] = await Promise.all([
+    const [anonymousEnabled, privilegedUserIds, defaultMode, configuredTtl, globalTtl] = await Promise.all([
       getSetting('anonymous_mailbox_enabled', true),
-      getSetting('telegram_global_chat_id', ''),
       getSetting('telegram_privileged_user_ids', []),
       getSetting('telegram_default_mailbox_mode', 'temporary'),
       getSetting('telegram_default_ttl_hours', null),
       getSetting('temp_mailbox_ttl_hours', 24)
     ]);
-    const privileged = isTelegramPrivileged({ chatId, userId, globalChatId, privilegedUserIds });
+    const privileged = isTelegramPrivileged({ userId, privilegedUserIds });
     if (!anonymousEnabled && !privileged) {
       return this.send(chatId, '管理员已关闭匿名邮箱创建。请先在网页注册账户并创建邮箱，再使用 /bind 绑定；如需开放 Bot 创建权限，请联系站点管理员。');
     }
@@ -786,11 +784,9 @@ export class TelegramService {
     if (!rows.length) return { error: '没有找到这条通知对应的邮件，可能已被删除或邮箱已失效。' };
     if (rows.length > 1) return { error: '邮件编号不完整，请直接回复新邮件通知后再发送 /ai。' };
     const message = rows[0];
-    const [globalChatId, privilegedUserIds] = await Promise.all([
-      getSetting('telegram_global_chat_id', ''),
-      getSetting('telegram_privileged_user_ids', [])
-    ]);
-    const privileged = isTelegramPrivileged({ chatId, userId, globalChatId, privilegedUserIds });
+    // The creation allowlist does not grant access to other inboxes.
+    const globalChatId = String(await getSetting('telegram_global_chat_id', ''));
+    const privileged = globalChatId && String(userId) === globalChatId && String(chatId) === globalChatId;
     if (!privileged) {
       const link = await query(
         'SELECT 1 FROM telegram_links WHERE telegram_user_id=$1 AND mailbox_id=$2 LIMIT 1',
@@ -981,15 +977,10 @@ export class TelegramService {
     );
   }
 
-  async handleAdmin(chatId) {
+  async handleAdmin(chatId, userId) {
     const global = String(await getSetting('telegram_global_chat_id', ''));
-    if (!global || global !== String(chatId)) {
-      return this.send(chatId, '当前会话不是 Bot 管理员。请联系站点管理员在后台配置全局通知 Chat ID。');
-    }
-    return this.send(
-      chatId,
-      '<b>Bot 管理员</b>\n全局邮件转发已启用；同一 Chat 同时绑定邮箱时不会重复通知。\n即使关闭匿名邮箱创建，本 Chat 和后台白名单中的 Telegram 用户仍可使用 /new。'
-    );
+    const canCreate = isTelegramPrivileged({ userId, privilegedUserIds: await getSetting('telegram_privileged_user_ids', []) });
+    return this.send(chatId, `<b>Bot 权限</b>\n全局通知：${global && global === String(chatId) ? '当前会话接收' : '当前会话不接收'}。\n绕过匿名创建限制：${canCreate ? '当前用户已获授权' : '当前用户未获授权'}。`);
   }
 
   async handleSend(chatId, userId, args) {
@@ -1077,6 +1068,18 @@ export class TelegramService {
     }
   }
 
+  async claimUpdate(token, id) {
+    if (!Number.isSafeInteger(id)) return false;
+    if (Date.now() >= (this.nextUpdatePrune || 0)) {
+      this.nextUpdatePrune = Date.now() + 60 * 60_000;
+      await query("DELETE FROM telegram_processed_updates WHERE claimed_at < now() - interval '7 days'")
+        .catch(() => console.warn('[telegram] 未能清理旧更新记录'));
+    }
+    const { rowCount } = await query(`INSERT INTO telegram_processed_updates(bot_fingerprint,update_id)
+      VALUES ($1,$2) ON CONFLICT DO NOTHING`, [sha256(token.split(':')[0]), id]);
+    return rowCount === 1;
+  }
+
   async poll() {
     if (this.busy) return;
     this.busy = true;
@@ -1098,8 +1101,11 @@ export class TelegramService {
       const updates = await this.api('getUpdates', { offset: this.offset, timeout: 20, allowed_updates: ['message', 'edited_message'] });
       this.pollingState = 'receiving';
       for (const update of updates) {
+        // Claim before executing side effects. A crash may drop this update,
+        // but does not replay a completed send/delete on the next boot.
+        const claimed = await this.claimUpdate(token, update.update_id);
         this.offset = update.update_id + 1;
-        await this.handleUpdate(update).catch((error) => console.warn('[telegram] 命令失败', error.message));
+        if (claimed) await this.handleUpdate(update).catch((error) => console.warn('[telegram] 命令失败', error.message));
       }
     } catch (error) {
       const state = ['webhook_active', 'polling_conflict', 'token_invalid'].includes(error.code) ? error.code : 'unavailable';

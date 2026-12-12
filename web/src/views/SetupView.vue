@@ -169,7 +169,7 @@ onMounted(loadStatus);
               <div v-if="checkResult" class="dns-results">
                 <div class="dns-summary" :class="checkResult.summary.all ? 'ok' : 'pending'">
                   <CheckCircle2 v-if="checkResult.summary.all" :size="20" /><TriangleAlert v-else :size="20" />
-                  <div><strong>{{ checkResult.summary.all ? '域名配置完整' : '还有项目未通过' }}</strong><p>MX {{ checkResult.summary.mx ? '✓' : '×' }} · 地址 {{ checkResult.summary.address ? '✓' : '×' }} · SPF {{ checkResult.summary.spf ? '✓' : '×' }} · HELO SPF {{ checkResult.summary.heloSpf ? '✓' : '可选' }} · DKIM {{ checkResult.summary.dkim ? '✓' : '×' }} · DMARC {{ checkResult.summary.dmarc ? '✓' : '×' }}</p></div>
+                  <div><strong>{{ checkResult.summary.all ? '域名配置完整' : '还有项目未通过或待核验' }}</strong><p>MX {{ checkResult.summary.mx ? '✓' : '×' }} · 地址 {{ checkResult.summary.address ? '✓' : '×' }} · SPF {{ checkResult.summary.spf ? '✓' : checkResult.summary.spfStatus === 'manual' ? '需人工核验' : checkResult.summary.spfStatus === 'multiple' ? '记录重复' : '×' }} · HELO SPF {{ checkResult.summary.heloSpf ? '✓' : '可选' }} · DKIM {{ checkResult.summary.dkim ? '✓' : '×' }} · DMARC {{ checkResult.summary.dmarc ? '✓' : '×' }}</p></div>
                 </div>
                 <div v-if="checkResult.recommendations?.length" class="alert warn">
                   <strong>可选优化：</strong>{{ checkResult.recommendations.join(' ') }}

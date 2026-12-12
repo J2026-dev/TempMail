@@ -617,7 +617,9 @@ export async function resolvePublicUrl(raw, { allowHttp = false } = {}) {
   let url;
   try { url = new URL(raw); } catch { throw new Error('WebDAV URL 无效'); }
   if (!['http:', 'https:'].includes(url.protocol)) throw new Error('WebDAV 仅支持 HTTP/HTTPS');
-  if (!allowHttp && url.protocol !== 'https:') throw new Error('WebDAV 必须使用 HTTPS');
+  if (url.protocol !== 'https:' && !(allowHttp && process.env.WEBDAV_ALLOW_INSECURE_HTTP === '1')) {
+    throw new Error('WebDAV 必须使用 HTTPS；明文 HTTP 需要部署环境与后台同时明确允许');
+  }
   if (url.username || url.password) throw new Error('WebDAV URL 不允许包含账号密码');
   const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (hostname === 'localhost' || hostname.endsWith('.localhost') ||

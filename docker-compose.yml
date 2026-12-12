@@ -2,7 +2,7 @@ name: tempmail
 
 services:
   tempmail-db:
-    image: postgres:15-alpine
+    image: postgres:15-alpine@sha256:d8b7ec839863b06e7767043b78fe457abac4a467d515669f33db72fa6a232f0d
     container_name: tempmail-db
     restart: unless-stopped
     environment:
@@ -70,7 +70,7 @@ services:
     stop_grace_period: 30s
 
   tempmail-caddy:
-    image: caddy:2.10-alpine
+    image: caddy:2.10-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
     container_name: tempmail-caddy
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/opt/tempmail/caddy-entrypoint.sh"]
@@ -79,6 +79,7 @@ services:
       SMTP_HOSTNAME: ${SMTP_HOSTNAME:?请在 .env 设置 SMTP_HOSTNAME}
       ACME_EMAIL: ${ACME_EMAIL:?请在 .env 设置 ACME_EMAIL}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-30}
+      MAX_MIGRATION_MB: ${MAX_MIGRATION_MB:-256}
       MAX_RESTORE_MB: ${MAX_RESTORE_MB:-2048}
     depends_on:
       tempmail-app:
@@ -101,7 +102,7 @@ services:
     stop_grace_period: 30s
 
   tempmail-tls-sync:
-    image: alpine:3.21
+    image: alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
     container_name: tempmail-tls-sync
     restart: unless-stopped
     command: ["/bin/sh", "/opt/tempmail/tls-sync.sh"]
