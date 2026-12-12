@@ -114,13 +114,13 @@ async function copyCredentials() {
           <span class="quick-status"><i></i> 服务在线</span>
         </div>
         <template v-if="!created">
-          <label class="field">
-            <span>邮箱前缀</span>
-            <div class="input-group">
-              <input v-model="prefix" class="input" maxlength="64" placeholder="留空自动生成" autocomplete="off">
-              <span class="input-group-addon mono">@{{ domain || 'domain' }}</span>
+          <div class="field quick-prefix-field">
+            <label for="quick-prefix">邮箱前缀</label>
+            <div class="input-group quick-prefix-group">
+              <input id="quick-prefix" v-model="prefix" class="input" maxlength="64" placeholder="留空自动生成" autocomplete="off" aria-describedby="quick-domain-suffix">
+              <span id="quick-domain-suffix" class="input-group-addon quick-domain-suffix mono">{{ domain ? `@${domain}` : '尚未选择域名' }}</span>
             </div>
-          </label>
+          </div>
           <div class="form-grid">
             <label class="field">
               <span>使用域名</span>
@@ -143,7 +143,7 @@ async function copyCredentials() {
           </div>
           <div class="quick-preview">
             <span>你的地址</span>
-            <strong class="mono truncate">{{ address }}</strong>
+            <strong class="mono">{{ address }}</strong>
           </div>
           <button class="btn primary quick-submit" :disabled="loading || !domains.length" @click="createMailbox">
             <RefreshCw v-if="loading" class="spin" :size="16" /><Inbox v-else :size="16" />
@@ -261,7 +261,7 @@ async function copyCredentials() {
 .btn.large { min-height: 46px; padding: 0 20px; }
 .hero-trust { margin-top: 28px; display: flex; flex-wrap: wrap; gap: 10px 20px; color: var(--muted); font-size: 11px; }
 .hero-trust span { display: flex; align-items: center; gap: 5px; }
-.quick-card { position: relative; padding: 25px; border: 1px solid var(--ink); background: var(--surface); box-shadow: 12px 12px 0 var(--primary-soft), var(--shadow); }
+.quick-card { position: relative; min-width: 0; padding: 25px; border: 1px solid var(--ink); background: var(--surface); box-shadow: 12px 12px 0 var(--primary-soft), var(--shadow); }
 .quick-card::before { content: ""; position: absolute; inset: 8px; pointer-events: none; border: 1px solid var(--line-soft); }
 .quick-card > * { position: relative; z-index: 1; }
 .quick-card-head { margin-bottom: 25px; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
@@ -269,11 +269,20 @@ async function copyCredentials() {
 .quick-status { display: flex; align-items: center; gap: 5px; padding: 4px 8px; color: var(--primary); background: var(--primary-soft); font-size: 9px; font-weight: 700; letter-spacing: .05em; }
 .quick-status i { width: 6px; height: 6px; border-radius: 50%; background: var(--primary); }
 .quick-card .form-grid { margin-top: 15px; }
-.quick-card .field > span:first-child { color: var(--ink-soft); font-size: 11px; font-weight: 700; }
-.input-group-addon { padding: 0 11px; display: flex; align-items: center; border: 1px solid var(--line); background: var(--surface-2); color: var(--muted); font-size: 10px; max-width: 45%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.quick-card .form-grid .field, .quick-card .form-grid .select { min-width: 0; }
+.quick-card .field > :is(label, span):first-child { color: var(--ink-soft); font-size: 11px; font-weight: 700; }
+.quick-prefix-field { container-type: inline-size; }
+.quick-prefix-group { display: grid; grid-template-columns: minmax(0, 1fr) fit-content(52%); }
+.quick-prefix-group .input { min-width: 0; }
+.quick-domain-suffix { min-width: 0; align-content: center; padding: 7px 10px; border: 1px solid var(--line); background: var(--surface-2); color: var(--ink-soft); font-size: 12px; overflow-wrap: anywhere; }
+@container (max-width: 16rem) {
+  .quick-prefix-group { grid-template-columns: minmax(0, 1fr); }
+  .quick-prefix-group .input { border-radius: var(--radius-sm) var(--radius-sm) 0 0; }
+  .quick-prefix-group .quick-domain-suffix { border-left: 1px solid var(--line); border-top: 0; border-radius: 0 0 var(--radius-sm) var(--radius-sm); }
+}
 .quick-preview { margin-top: 17px; padding: 12px 13px; display: grid; gap: 2px; border: 1px dashed var(--line); background: var(--surface-2); }
 .quick-preview span { color: var(--muted); font-size: 9px; letter-spacing: .08em; text-transform: uppercase; }
-.quick-preview strong { font-size: 13px; color: var(--primary); }
+.quick-preview strong { min-width: 0; font-size: 13px; color: var(--primary); overflow-wrap: anywhere; }
 .quick-submit { width: 100%; margin-top: 16px; min-height: 45px; }
 .quick-note { margin: 10px 0 0; color: var(--coral); font-size: 10px; text-align: center; }
 .created-seal { width: 45px; height: 45px; margin-bottom: 14px; display: grid; place-items: center; color: #fff; background: var(--primary); border-radius: 50%; }
@@ -326,7 +335,7 @@ async function copyCredentials() {
 .landing-footer { padding: 25px clamp(20px, 4vw, 60px); display: flex; justify-content: space-between; gap: 20px; color: var(--muted); border-top: 1px solid var(--line); font-size: 10px; letter-spacing: .05em; }
 @media (max-width: 950px) {
   .landing-nav nav { display: none; }
-  .landing-hero { grid-template-columns: 1fr; min-height: auto; padding-top: 60px; }
+  .landing-hero { grid-template-columns: minmax(0, 1fr); min-height: auto; padding-top: 60px; }
   .quick-card { max-width: 560px; }
   .section-heading { display: block; }
   .section-heading p { margin: 16px 0 0; }
