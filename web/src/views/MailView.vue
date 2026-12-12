@@ -3,13 +3,15 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router';
 import {
   Archive, ArrowLeft, Check, ChevronLeft, ChevronRight, CircleAlert, Clock3, Copy,
-  Download, ExternalLink, FileText, Inbox, LoaderCircle, Mail, MailOpen, Plus, RefreshCw,
+  Download, ExternalLink, FileText, Inbox, Link2, LoaderCircle, Mail, MailOpen, Plus, RefreshCw,
   Reply, Search, Send, Settings2, ShieldAlert, Sparkles, Star, Trash2,
   WandSparkles
 } from 'lucide-vue-next';
 import ComposeModal from '../components/ComposeModal.vue';
+import BaseModal from '../components/BaseModal.vue';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import EmptyState from '../components/EmptyState.vue';
+import MailboxClaimForm from '../components/MailboxClaimForm.vue';
 import MailHtmlBody from '../components/MailHtmlBody.vue';
 import { api, downloadBlob } from '../lib/api.js';
 import { appState, loadAppState } from '../lib/store.js';
@@ -47,6 +49,8 @@ const compose = ref(null);
 const credentials = ref(null);
 const confirmAction = ref(null);
 const showCreate = ref(false);
+const showClaim = ref(false);
+const claimBusy = ref(false);
 const domains = ref([]);
 const createBusy = ref(false);
 let timer;
@@ -65,6 +69,7 @@ const canModify = computed(() => Boolean(
 ));
 const canReceive = computed(() => canModify.value && activeMailbox.value?.can_receive !== false);
 const canSend = computed(() => canModify.value && activeMailbox.value?.can_send !== false);
+const canClaimMailbox = computed(() => Boolean(appState.session?.userId));
 const canCreateMailbox = computed(() => Boolean(appState.session?.userId || !appState.session?.mailboxId));
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)));
 const allChecked = computed(() => messages.value.length > 0 && selectedIds.value.length === messages.value.length);
@@ -72,6 +77,7 @@ const currentFolder = computed(() => folders.find((item) => item.id === activeFo
 const recipientLabel = computed(() => formatRecipients(selected.value?.to_addresses, { includeNames: true }) || activeMailbox.value?.address || '—');
 const ccLabel = computed(() => formatRecipients(selected.value?.cc_addresses, { includeNames: true }));
 const emptyCopy = computed(() => {
+  if (!activeMailbox.value && canClaimMailbox.value) return { title: '还没有邮箱', text: '在左侧新建邮箱，或绑定一个已有的邮箱。' };
   if (appliedSearch.value) return { title: '没有匹配的邮件', text: '换个关键词试试，或清空搜索条件。' };
   if (!canReceive.value && ['inbox', 'starred'].includes(activeFolder.value)) return { title: '该邮箱已关闭收信', text: '历史邮件仍可阅读；如需接收新邮件，请联系管理员重新开启收信权限。' };
   if (activeFolder.value === 'draft') return { title: '草稿箱是空的', text: '写一半的邮件可以先保存草稿，稍后继续。' };
@@ -308,6 +314,18 @@ async function openCreate() {
   }
   if (!form.domain && domains.value.length) form.domain = domains.value[0];
 }
+function openClaim() {
+  if (canClaimMailbox.value) showClaim.value = true;
+}
+async function mailboxClaimed(mailbox) {
+  showClaim.value = false;
+  if (!canClaimMailbox.value || !mailboxes.value.some((box) => box.id === mailbox.id)) return;
+  appliedSearch.value = '';
+  search.value = '';
+  activeFolder.value = 'inbox';
+  try { await router.push(`/mail/${mailbox.id}`); }
+  catch (error) { toastError(error); }
+}
 async function createMailbox() {
   createBusy.value = true;
   try {
@@ -415,6 +433,7 @@ onBeforeUnmount(() => { window.clearInterval(timer); requestSerial++; detailSeri
           <Sparkles :size="17" /><span>创建第一个邮箱</span>
         </button>
       </div>
+      <button v-if="canClaimMailbox" class="btn sm sidebar-claim" type="button" @click="openClaim"><Link2 :size="14" />绑定邮箱</button>
 
       <nav class="folder-nav" aria-label="邮件分类">
         <button v-for="folder in folders" :key="folder.id" :class="{ active: activeFolder === folder.id }" type="button" @click="switchFolder(folder.id)">
@@ -426,7 +445,7 @@ onBeforeUnmount(() => { window.clearInterval(timer); requestSerial++; detailSeri
 
       <div class="sidebar-foot">
         <RouterLink to="/settings" class="sidebar-link"><Settings2 :size="15" />邮箱与账户设置</RouterLink>
-        <div class="usage-note">
+        <div v-if="activeMailbox" class="usage-note">
           <Clock3 :size="14" />
           <span>{{ activeMailbox?.expires_at ? `此邮箱将于 ${formatDate(activeMailbox.expires_at)} 到期` : '永久邮箱，不会自动到期' }}</span>
         </div>
@@ -598,6 +617,10 @@ onBeforeUnmount(() => { window.clearInterval(timer); requestSerial++; detailSeri
     </section>
   </div>
 
+  <BaseModal v-if="showClaim && canClaimMailbox" title="绑定已有邮箱" :closeable="!claimBusy" @close="showClaim = false">
+    <MailboxClaimForm @busy="claimBusy = $event" @claimed="mailboxClaimed" />
+  </BaseModal>
+
   <div v-if="showCreate" class="modal-backdrop" @mousedown.self="showCreate = false">
     <section class="card create-card" role="dialog" aria-modal="true" aria-label="新建邮箱">
       <header class="create-head">
@@ -640,6 +663,7 @@ onBeforeUnmount(() => { window.clearInterval(timer); requestSerial++; detailSeri
 .mail-sidebar { padding: 17px 12px; display: flex; flex-direction: column; background: color-mix(in srgb, var(--surface-2) 60%, var(--surface)); }
 .sidebar-heading { padding: 0 5px 13px; display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .sidebar-heading h1 { margin: 3px 0 0; font-family: var(--serif); font-size: 23px; font-weight: 400; letter-spacing: -.03em; }
+.sidebar-claim { flex: 0 0 auto; margin-top: 8px; }
 .mailbox-stack { display: grid; gap: 5px; max-height: 230px; overflow: auto; }
 .mailbox-item { width: 100%; padding: 8px; display: flex; align-items: center; gap: 9px; border: 1px solid transparent; border-radius: 9px; background: transparent; text-align: left; }
 .mailbox-item:hover { background: var(--surface); }

@@ -18,6 +18,7 @@ const loading = ref(false);
 const created = ref(null);
 const copied = ref(false);
 const address = computed(() => `${prefix.value || 'auto'}@${domain.value || '你的邮箱域名'}`);
+const hasMailSession = computed(() => Boolean(appState.session?.userId || appState.session?.mailboxId));
 const accountTarget = computed(() => {
   const session = appState.session;
   if (!session) return '/login';
@@ -84,8 +85,9 @@ async function copyCredentials() {
         <a href="/docs/SECURITY.md" v-if="false">安全</a>
       </nav>
       <div class="landing-nav-actions">
-        <RouterLink class="btn ghost account-entry" :to="accountTarget">{{ accountLabel }}</RouterLink>
-        <a class="btn dark" href="#quick-create">立即收信 <ArrowRight :size="15" /></a>
+        <RouterLink v-if="!hasMailSession || appState.session?.role === 'admin'" class="btn ghost account-entry" :to="accountTarget">{{ accountLabel }}</RouterLink>
+        <RouterLink v-if="hasMailSession" class="btn dark inbox-entry" to="/mail">进入收件箱 <ArrowRight :size="15" /></RouterLink>
+        <a v-else-if="appState.loaded" class="btn dark quick-entry" href="#quick-create">立即收信 <ArrowRight :size="15" /></a>
       </div>
     </header>
 
@@ -344,8 +346,10 @@ async function copyCredentials() {
   .mini-stats { flex-wrap: wrap; }
 }
 @media (max-width: 650px) {
-  .landing-nav { height: 62px; }
-  .landing-nav-actions .dark { display: none; }
+  .landing-nav { height: auto; min-height: 62px; padding-block: 8px; gap: 8px; flex-wrap: wrap; }
+  .landing-nav-actions .quick-entry { display: none; }
+  .landing-nav-actions .inbox-entry { padding-inline: 9px; font-size: 11px; white-space: nowrap; }
+  .landing-nav-actions .inbox-entry svg { display: none; }
   .landing-nav-actions .account-entry { padding-inline: 10px; font-size: 10px; }
   .landing-hero { padding-top: 45px; }
   .hero-actions { flex-direction: column; }
