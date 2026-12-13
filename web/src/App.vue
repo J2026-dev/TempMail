@@ -2,6 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router';
 import { Archive, Inbox, LogOut, Mail, Menu, Moon, Settings, ShieldCheck, Sun, X } from 'lucide-vue-next';
+import PostHeader from './components/PostHeader.vue';
+import './post.css';
 import { appState, clearAppState, loadAppState } from './lib/store.js';
 import { api } from './lib/api.js';
 import { toastError, toasts } from './lib/toast.js';
@@ -11,6 +13,9 @@ const router = useRouter();
 const mobileNav = ref(false);
 const theme = ref(localStorage.getItem('tm_theme') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
 const standalone = computed(() => Boolean(route.meta.standalone));
+const isHome = computed(() => route.path === '/');
+const isMail = computed(() => /^\/mail(?:\/|$)/.test(route.path));
+const postUI = computed(() => isHome.value || isMail.value);
 const session = computed(() => appState.session);
 const isAdmin = computed(() => session.value?.role === 'admin');
 const isMailboxOnly = computed(() => Boolean(session.value?.mailboxId && !session.value?.userId));
@@ -63,8 +68,9 @@ watch(() => route.fullPath, () => {
 </script>
 
 <template>
-  <div class="app-root">
-    <header v-if="!standalone" class="app-header">
+  <div class="app-root" :class="{ 'post-ui': postUI }">
+    <PostHeader v-if="isHome" :theme="theme" @theme="toggleTheme" />
+    <header v-else-if="!isMail && !standalone" class="app-header">
       <RouterLink :to="homePath" class="brand-lockup" aria-label="返回 Temp Mail 首页">
         <span class="brand-mark"><Mail :size="18" /></span>
         <span class="brand-copy"><strong>{{ appState.meta.appName }}</strong><small>SELF-HOSTED POST</small></span>
@@ -95,6 +101,7 @@ watch(() => route.fullPath, () => {
         <span class="loading-orbit"></span>
         <p>正在连接邮局…</p>
       </div>
+      <RouterView v-else-if="isMail" :theme="theme" @theme="toggleTheme" @logout="logout" />
       <RouterView v-else />
     </main>
 

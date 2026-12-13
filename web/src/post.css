@@ -1,0 +1,87 @@
+/* The new palette is opt-in while the rest of the site keeps its current theme. */
+.post-ui {
+  --bg: #f6f8fb;
+  --surface: #fff;
+  --surface-2: #f6f8fb;
+  --surface-3: #eceff3;
+  --ink: #0b1321;
+  --ink-soft: #253349;
+  --muted: #536277;
+  --faint: #647286;
+  --line: #cbd3df;
+  --line-soft: #e2e6eb;
+  --primary: #101e36;
+  --primary-strong: #233d62;
+  --primary-soft: #edf2f9;
+  --on-primary: #fff;
+  --coral: #b62834;
+  --coral-soft: #fff0f1;
+  --radius: 14px;
+  --radius-sm: 8px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --font-caption: 13px;
+  --font-control: 14px;
+  --font-label: 15px;
+  --font-body: 16px;
+  --font-title: 24px;
+  --post-header: 70px;
+  --page-width: min(1120px, 88%);
+}
+[data-theme="dark"] .post-ui {
+  --bg: #101722;
+  --surface: #111a27;
+  --surface-2: #162233;
+  --surface-3: #233044;
+  --ink: #f4f7fd;
+  --ink-soft: #d6e1f1;
+  --muted: #acbbd1;
+  --faint: #a2b2ca;
+  --line: #44556b;
+  --line-soft: #2d3c51;
+  --primary: #abccff;
+  --primary-strong: #c7dfff;
+  --primary-soft: #203755;
+  --on-primary: #081c39;
+  --coral: #ff969e;
+  --coral-soft: #442432;
+}
+.post-ui.app-root, .post-ui.modal-panel { color: var(--ink); font-family: 'Segoe UI', 'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei', sans-serif; background: var(--surface); font-size: var(--font-body); }
+.post-ui.modal-panel .modal-head h2 { margin: 0; font: 700 21px/1.4 var(--sans); }
+.post-ui.modal-panel .small { font-size: var(--font-label); color: var(--ink-soft); }
+.post-ui.modal-panel .claim-mailbox-form { gap: var(--space-5); }
+.post-ui.modal-panel .claim-mailbox-form .btn { justify-self: stretch; }
+.post-ui:has(.workspace-main) { height: 100vh; height: 100dvh; }
+.post-ui .workspace-main { display: flex; flex-direction: column; min-width: 0; }
+.post-ui :is(button, a) > svg { flex-shrink: 0; }
+.post-ui button:disabled { cursor: not-allowed; opacity: .5; }
+.post-ui .btn { font-size: var(--font-label); min-height: 42px; }
+.post-ui .btn.sm { font-size: var(--font-control); min-height: 36px; padding: 0 var(--space-3); }
+.post-ui .btn.primary { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
+.post-ui .btn.primary:hover:not(:disabled) { background: var(--primary-strong); border-color: var(--primary-strong); }
+.post-ui .icon-button { border-color: transparent; background: transparent; width: 38px; height: 38px; flex: none; }
+.post-ui .icon-button:hover:not(:disabled) { background: var(--primary-soft); color: var(--primary); }
+.post-ui :is(.field, .input, .select) { min-width: 0; }
+.post-ui :is(.input, .select) { font-size: var(--font-body); min-height: 46px; }
+.post-ui .field { font-weight: 600; font-size: var(--font-label); gap: var(--space-2); }
+.post-ui .field :is(small, input, select) { font-weight: 400; }
+.post-ui .field small, .post-ui .alert { font-size: var(--font-caption); }
+.post-ui .toast-item { font-size: var(--font-control); overflow-wrap: anywhere; }
+.post-ui .toast-item.is-error { color: var(--coral); }
+.post-ui input[type="checkbox"] { accent-color: var(--primary); cursor: pointer; }
+.post-ui .spin { animation: spin .85s linear infinite; }
+@media (max-width: 940px) {
+  .post-ui { --post-header: 62px; --page-width: calc(100% - 64px); }
+}
+@media (max-width: 600px) {
+  .post-ui { --page-width: calc(100% - 36px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .post-ui .spin { animation: none; }
+}
