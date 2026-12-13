@@ -5,6 +5,7 @@ import { X } from 'lucide-vue-next';
 const props = defineProps({
   title: { type: String, default: '' },
   wide: { type: Boolean, default: false },
+  post: Boolean,
   closeable: { type: Boolean, default: true }
 });
 const emit = defineEmits(['close']);
@@ -18,9 +19,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey));
   <Teleport to="body">
     <Transition name="modal" appear>
       <div class="modal-backdrop" @mousedown.self="close">
-        <section class="modal-panel" :class="{ wide }" role="dialog" aria-modal="true" :aria-label="title">
+        <section class="modal-panel" :class="{ wide, 'post-ui': post }" role="dialog" aria-modal="true" :aria-label="title">
           <header v-if="title || closeable" class="modal-head">
-            <div><span class="eyebrow">WORKSPACE</span><h2>{{ title }}</h2></div>
+            <div><span v-if="!post" class="eyebrow">WORKSPACE</span><h2>{{ title }}</h2></div>
             <button v-if="closeable" class="icon-button" type="button" aria-label="关闭" @click="close"><X :size="18" /></button>
           </header>
           <div class="modal-body"><slot /></div>
