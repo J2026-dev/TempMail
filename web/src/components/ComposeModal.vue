@@ -122,13 +122,13 @@ async function send() {
         </label>
         <div class="compose-mode-note">
           <span class="pill green"><Send :size="11" />SMTP 直投</span>
-          <small>邮件会由你的 VPS 直接投递，不经过第三方发信 API。</small>
+          <small>通过你的 VPS 直接投递邮件。</small>
         </div>
       </div>
       <div class="form-grid compose-addresses">
-        <label class="field">
+        <label class="field full">
           <span>收件人</span>
-          <input v-model="form.to" class="input" :disabled="mode === 'reply'" :required="mode !== 'reply'" placeholder="name@example.com，多个地址用逗号分隔">
+          <input v-model="form.to" class="input" :disabled="mode === 'reply'" :required="mode !== 'reply'" placeholder="多个邮箱地址用逗号分隔">
         </label>
         <label class="field">
           <span>抄送 CC</span>
@@ -148,7 +148,7 @@ async function send() {
         <textarea v-model="form.text" class="textarea compose-body" maxlength="200000" placeholder="写下邮件内容…"></textarea>
         <small v-if="forwarding">原邮件正文和可用附件会随邮件附上，保留可安全转发的排版与图片。</small>
       </label>
-      <button v-if="!forwarding" type="button" class="text-toggle" @click="showHtml = !showHtml">{{ showHtml ? '收起 HTML 正文' : '添加 HTML 正文（可选）' }}</button>
+      <button v-if="!forwarding" type="button" class="text-toggle" :aria-expanded="showHtml" @click="showHtml = !showHtml">{{ showHtml ? '收起 HTML 正文' : '添加 HTML 正文（可选）' }}</button>
       <label v-if="showHtml" class="field">
         <span>HTML 正文</span>
         <textarea v-model="form.html" class="textarea mono" rows="7" maxlength="500000" placeholder="<p>你好，……</p>"></textarea>
@@ -186,31 +186,32 @@ async function send() {
 </template>
 
 <style scoped>
-.compose-form { display: grid; gap: 18px; }
+.compose-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
 .compose-topline { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 280px); gap: 18px; align-items: end; }
-.compose-mode-note { display: grid; gap: 7px; justify-items: end; color: var(--muted); font-size: 12px; line-height: 1.55; text-align: right; }
-.compose-form .field { gap: 7px; font-size: 13px; }
-.compose-form .field > span { font-size: 13px; }
-.compose-form .field small { font-size: 12px; line-height: 1.55; }
-.compose-form .input, .compose-form .textarea { min-height: 44px; padding: 10px 12px; font-size: 14px; }
+.compose-mode-note { display: grid; gap: 7px; justify-items: end; color: var(--muted); font-size: var(--font-control); line-height: 1.55; text-align: right; }
+.compose-form .field { gap: 7px; font-size: var(--font-label); }
+.compose-form .field > span { font-size: var(--font-label); }
+.compose-form .field small { font-size: var(--font-control); line-height: 1.55; }
+.compose-form .input, .compose-form .textarea { min-height: 44px; padding: 10px 12px; font-size: var(--font-body); font-weight: 400; }
 .compose-addresses { gap: 14px 16px; }
-.compose-body { min-height: 250px; resize: vertical; line-height: 1.72; }
-.text-toggle { min-height: 30px; justify-self: start; padding: 4px 0; border: 0; background: none; color: var(--primary); font-size: 12px; font-weight: 650; }
+.compose-form .compose-body { min-height: clamp(150px, 23vh, 280px); resize: vertical; line-height: 1.72; }
+.text-toggle { min-height: 30px; justify-self: start; padding: 4px 0; border: 0; background: none; color: var(--primary); font-size: var(--font-control); font-weight: 650; }
 .attachment-box { padding: 16px; border: 1px solid var(--line); border-radius: 11px; background: var(--surface-2); }
 .attachment-box .row-between { align-items: flex-start; }
-.attachment-box strong { display: flex; align-items: center; gap: 7px; font-size: 13px; }
-.attachment-box small { display: block; margin-top: 3px; color: var(--muted); font-size: 11.5px; line-height: 1.5; }
+.attachment-box strong { display: flex; align-items: center; gap: 7px; font-size: var(--font-label); }
+.attachment-box small { display: block; margin-top: 3px; color: var(--muted); font-size: var(--font-control); line-height: 1.5; }
+.attachment-box label.btn:focus-within { outline: 2px solid var(--primary); }
 .attachment-box label.btn { cursor: pointer; }
 .attachment-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 13px; }
-.attachment-chip { display: flex; align-items: center; gap: 8px; max-width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); font-size: 12px; }
-.attachment-chip span { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.attachment-chip small { margin: 0; }
+.attachment-chip { display: flex; align-items: center; gap: 8px; max-width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); font-size: var(--font-control); }
+.attachment-chip span { min-width: 0; overflow-wrap: anywhere; }
+.attachment-chip small { margin: 0; white-space: nowrap; }
 .attachment-chip button { padding: 2px; border: 0; background: none; color: var(--coral); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
 .spin { animation: spin .7s linear infinite; }
 @media (max-width: 650px) {
   .compose-form { gap: 16px; }
-  .compose-topline { grid-template-columns: 1fr; align-items: start; gap: 10px; }
+  .compose-topline { grid-template-columns: minmax(0, 1fr); align-items: start; gap: 10px; }
   .compose-mode-note { max-width: none; justify-items: start; text-align: left; }
   .attachment-box .row-between { align-items: stretch; flex-direction: column; }
   .attachment-box label.btn { align-self: flex-start; }

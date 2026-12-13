@@ -6,6 +6,8 @@ import {
   Plus, Save, Settings2, ShieldCheck, Trash2, UserRound, Users, X
 } from 'lucide-vue-next';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
+import WrappingSelect from '../components/WrappingSelect.vue';
+import DomainSelect from '../components/DomainSelect.vue';
 import EmptyState from '../components/EmptyState.vue';
 import MailboxClaimForm from '../components/MailboxClaimForm.vue';
 import { api } from '../lib/api.js';
@@ -284,35 +286,35 @@ watch(activeTab, async (tab) => {
 onMounted(refreshAll);
 </script>
 <template>
-  <div class="settings-page">
-    <header class="settings-hero">
-      <div><span class="eyebrow">CONTROL ROOM</span><h1>设置与联动</h1><p>管理邮箱身份、访问凭据和通知渠道。敏感密钥只在创建时展示一次。</p></div>
+  <div class="settings-page console-page">
+    <header class="settings-hero console-head">
+      <div><h1>用户设置</h1><p>管理账户、邮箱权限、通知和 API 密钥。</p></div>
       <RouterLink to="/mail" class="btn">返回收件箱</RouterLink>
     </header>
 
-    <div class="settings-layout">
-      <nav class="settings-nav card" aria-label="设置分类">
+    <div class="settings-layout console-layout">
+      <nav class="settings-nav console-nav" aria-label="设置分类">
         <RouterLink v-for="tab in tabs" :key="tab.id" :to="`/settings/${tab.id}`" :class="{ active: activeTab === tab.id }">
           <component :is="tab.icon" :size="16" /><span>{{ tab.label }}</span>
         </RouterLink>
         <div class="settings-nav-note"><ShieldCheck :size="15" /><span>所有修改都会写入审计日志。</span></div>
       </nav>
 
-      <main class="settings-main">
+      <div class="settings-main">
         <section v-if="activeTab === 'account'" class="settings-section stack">
           <div class="card settings-card">
-            <div class="section-heading"><div><span class="eyebrow">IDENTITY</span><h2>当前账户</h2></div><UserRound :size="22" /></div>
+            <div class="section-heading"><div><h2>当前账户</h2></div><UserRound :size="22" /></div>
             <div class="profile-grid">
               <div><span>登录身份</span><strong>{{ user.email }}</strong></div>
               <div><span>权限角色</span><strong>{{ user.mailboxOnly ? '邮箱专用会话' : user.role === 'admin' ? '管理员' : '普通用户' }}</strong></div>
               <div><span>显示名称</span><strong>{{ user.displayName || '未设置' }}</strong></div>
               <div><span>关联邮箱</span><strong>{{ mailboxes.length }} 个</strong></div>
             </div>
-            <div class="alert"><strong>账户与邮箱是两种身份。</strong>账户可以统一管理多个邮箱；邮箱密码登录只访问指定信箱。管理员账户还可以进入管理后台处理域名、发件队列与备份。</div>
+            <div class="alert"><strong>账户与邮箱是两种身份。</strong>账户可以统一管理多个邮箱。使用邮箱密码登录时只能访问指定信箱。管理员账户还可以进入管理后台处理域名、发件队列与备份。</div>
             <div class="btn-row"><RouterLink to="/mail" class="btn primary"><Mail :size="15" />进入邮箱工作台</RouterLink><RouterLink v-if="appState.session?.role === 'admin'" to="/admin" class="btn"><ShieldCheck :size="15" />管理后台</RouterLink></div>
           </div>
           <div class="card settings-card">
-            <div class="section-heading"><div><span class="eyebrow">SESSION SECURITY</span><h2>会话保护</h2></div><Settings2 :size="22" /></div>
+            <div class="section-heading"><div><h2>会话保护</h2></div><Settings2 :size="22" /></div>
             <div class="security-list">
               <div><Check :size="15" /><span><strong>HttpOnly 会话 Cookie</strong><small>登录令牌不会暴露给页面脚本。</small></span></div>
               <div><Check :size="15" /><span><strong>CSRF Token</strong><small>所有写操作必须携带一次性请求令牌。</small></span></div>
@@ -320,15 +322,19 @@ onMounted(refreshAll);
             </div>
           </div>
           <div v-if="isUserAccount" class="card settings-card">
-            <div class="section-heading"><div><span class="eyebrow">CLAIM A MAILBOX</span><h2>绑定已有邮箱</h2></div><Mail :size="22" /></div>
+            <div class="section-heading"><div><h2>绑定已有邮箱</h2></div><Mail :size="22" /></div>
             <MailboxClaimForm />
           </div>
         </section>
 
         <section v-if="activeTab === 'mailbox'" class="settings-section stack">
           <div class="card settings-card">
-            <div class="section-heading"><div><span class="eyebrow">MAILBOX PROFILE</span><h2>邮箱属性</h2></div><Mail :size="22" /></div>
-            <label v-if="mailboxes.length" class="field mailbox-select"><span>当前邮箱</span><select v-model="activeMailboxId" class="select mono"><option v-for="box in mailboxes" :key="box.id" :value="box.id">{{ box.address }}</option></select></label>
+            <div class="section-heading"><div><h2>邮箱属性</h2></div><Mail :size="22" /></div>
+            <label v-if="mailboxes.length" class="field mailbox-select"><span>当前邮箱</span>
+              <WrappingSelect :text="activeMailbox?.address">
+                <select aria-label="当前邮箱" v-model="activeMailboxId" class="select mono"><option v-for="box in mailboxes" :key="box.id" :value="box.id">{{ box.address }}</option></select>
+              </WrappingSelect>
+            </label>
             <div v-else class="empty-mini">还没有邮箱。<RouterLink to="/mail">去创建一个</RouterLink></div>
             <template v-if="activeMailbox">
               <div class="mailbox-identity"><span class="mailbox-monogram">{{ (activeMailbox.label || activeMailbox.address).slice(0, 1).toUpperCase() }}</span><div><strong class="mono">{{ activeMailbox.address }}</strong><small>创建于 {{ formatDate(activeMailbox.created_at) }} · {{ permissionLabel(activeMailbox.permission) }}</small></div></div>
@@ -360,11 +366,10 @@ onMounted(refreshAll);
           </div>
 
           <div v-if="activeMailbox" class="card settings-card">
-            <div class="section-heading"><div><span class="eyebrow">ALIASES</span><h2>收件别名</h2><p>别名与主邮箱共享收件箱，也可作为发件地址。</p></div><AtSign :size="22" /></div>
+            <div class="section-heading"><div><h2>收件别名</h2><p>别名与主邮箱共享收件箱，也可作为发件地址。</p></div><AtSign :size="22" /></div>
             <form v-if="canManageMailbox" class="alias-form" @submit.prevent="addAlias">
-              <input v-model.trim="aliasForm.localPart" class="input mono" maxlength="64" placeholder="newsletter" required>
-              <span class="at-separator">@</span>
-              <select v-model="aliasForm.domain" class="select" required><option v-for="domain in domains" :key="domain" :value="domain">{{ domain }}</option></select>
+              <input v-model.trim="aliasForm.localPart" class="input mono" maxlength="64" aria-label="别名前缀" placeholder="newsletter" required>
+              <DomainSelect v-model="aliasForm.domain" :domains="domains" />
               <button class="btn primary" type="submit" :disabled="saving === 'alias'"><Plus :size="14" />添加</button>
             </form>
             <div v-if="canManageMailbox" class="code-block">{{ aliasAddress }}</div>
@@ -375,7 +380,7 @@ onMounted(refreshAll);
           </div>
 
           <div v-if="canManageMembers" class="card settings-card">
-            <div class="section-heading"><div><span class="eyebrow">SHARED ACCESS</span><h2>协作成员</h2><p>邀请其他账户共同使用这个邮箱。成员操作会写入审计日志。</p></div><Users :size="22" /></div>
+            <div class="section-heading"><div><h2>协作成员</h2><p>邀请其他账户共同使用这个邮箱。成员操作会写入审计日志。</p></div><Users :size="22" /></div>
             <div v-if="memberOwner" class="member-owner"><span class="member-avatar">{{ (memberOwner.display_name || memberOwner.email).slice(0, 1).toUpperCase() }}</span><div><span>邮箱所有者</span><strong>{{ memberOwner.display_name || memberOwner.email }}</strong><small>{{ memberOwner.email }}</small></div><span class="pill green">所有者</span></div>
             <form class="member-form" @submit.prevent="addMember">
               <label class="field"><span>邀请账户邮箱</span><input v-model.trim="memberForm.email" class="input" type="email" maxlength="320" placeholder="user@example.com" required></label>
@@ -399,7 +404,7 @@ onMounted(refreshAll);
 
         <section v-if="activeTab === 'telegram'" class="settings-section stack">
           <div class="card settings-card telegram-hero">
-            <div class="section-heading"><div><span class="eyebrow">REAL-TIME DELIVERY</span><h2>Telegram 邮件助手</h2><p>一个 Telegram 账户可绑定多个邮箱，在聊天中切换当前邮箱后收信、查验证码、创建邮箱和发信。</p></div><Bot :size="25" /></div>
+            <div class="section-heading"><div><h2>Telegram 邮件助手</h2><p>一个 Telegram 账户可绑定多个邮箱，在聊天中切换当前邮箱后收信、查验证码、创建邮箱和发信。</p></div><Bot :size="25" /></div>
             <ul class="bot-command-grid" aria-label="常用 Bot 命令">
               <li><code>/bind</code><span>追加绑定邮箱</span></li><li><code>/address</code><span>查看全部绑定</span></li><li><code>/use #2</code><span>切换当前邮箱</span></li><li><code>/code</code><span>查看验证码</span></li><li><code>/inbox</code><span>最近邮件</span></li><li><code>/ai</code><span>AI 总结</span></li><li><code>/send</code><span>发送邮件</span></li><li><code>/unbind</code><span>解除指定绑定</span></li>
             </ul>
@@ -407,7 +412,7 @@ onMounted(refreshAll);
             <div v-if="bindCode" class="bind-code-box"><span>10 分钟内有效</span><strong class="mono">{{ bindCode.code }}</strong><p>在 Telegram Bot 中发送 <code>/bind {{ bindCode.code }}</code></p><button class="btn sm" type="button" @click="copy(`/bind ${bindCode.code}`, '绑定命令')"><Copy :size="13" />复制命令</button></div>
           </div>
           <div class="card settings-card">
-            <div class="section-heading"><div><span class="eyebrow">CONNECTED CHATS</span><h2>已绑定会话</h2></div><Link2 :size="21" /></div>
+            <div class="section-heading"><div><h2>已绑定会话</h2></div><Link2 :size="21" /></div>
             <div v-if="bindings.length" class="binding-list">
               <div v-for="link in bindings" :key="link.id" class="binding-row"><span class="binding-dot"></span><div><strong>{{ link.telegram_username ? `@${link.telegram_username}` : `Chat ${link.telegram_user_id}` }}</strong><small>邮件通知{{ link.notify_enabled ? '已开启' : '已关闭' }} · {{ formatDate(link.updated_at) }}</small></div><button v-if="canManageMailbox" class="btn danger sm" type="button" @click="unlinkTelegram(link)">解除</button></div>
             </div>
@@ -419,11 +424,15 @@ onMounted(refreshAll);
           <div v-if="!isUserAccount" class="card settings-card"><EmptyState title="需要使用账户登录" text="邮箱专用会话不能创建 API Key。请先从账户登录。" /></div>
           <template v-else>
             <div class="card settings-card api-card">
-              <div class="section-heading"><div><span class="eyebrow">API ACCESS</span><h2>创建 API 密钥</h2><p>用于脚本、CLI 或自有系统接入。只授予接入所需的权限。</p></div><KeyRound :size="22" /></div>
+              <div class="section-heading"><div><h2>创建 API 密钥</h2><p>用于脚本、CLI 或自有系统接入。只授予接入所需的权限。</p></div><KeyRound :size="22" /></div>
               <form class="api-key-form" @submit.prevent="createKey">
                 <div class="api-key-fields">
                   <label class="field"><span>密钥名称</span><input v-model.trim="keyForm.name" class="input" maxlength="80" placeholder="例如：监控脚本" required></label>
-                  <label class="field"><span>限定邮箱</span><select v-model="keyForm.mailboxId" class="select"><option value="">不限定邮箱</option><option v-for="box in mailboxes" :key="box.id" :value="box.id">{{ box.address }}</option></select></label>
+                  <label class="field"><span>限定邮箱</span>
+              <WrappingSelect :text="mailboxes.find(box => box.id === keyForm.mailboxId)?.address || '不限定邮箱'">
+                <select aria-label="限定邮箱" v-model="keyForm.mailboxId" class="select"><option value="">不限定邮箱</option><option v-for="box in mailboxes" :key="box.id" :value="box.id">{{ box.address }}</option></select>
+              </WrappingSelect>
+            </label>
                   <label class="field"><span>有效期（天）</span><input v-model.number="keyForm.expiresInDays" class="input" type="number" min="1" max="3650" required></label>
                 </div>
                 <fieldset class="api-scopes">
@@ -442,7 +451,7 @@ onMounted(refreshAll);
               </form>
             </div>
             <div class="card settings-card api-card">
-              <div class="section-heading"><div><span class="eyebrow">API KEYS</span><h2>已有密钥</h2><p>查看密钥的使用记录与有效期。</p></div><KeyRound :size="21" /></div>
+              <div class="section-heading"><div><h2>已有密钥</h2><p>查看密钥的使用记录与有效期。</p></div><KeyRound :size="21" /></div>
               <ul v-if="apiKeys.length" class="api-key-list">
                 <li v-for="key in apiKeys" :key="key.id" class="api-key-item">
                   <div class="api-key-summary"><strong>{{ key.name }}</strong><code>{{ key.prefix }}…</code></div>
@@ -459,7 +468,7 @@ onMounted(refreshAll);
             </div>
           </template>
         </section>
-      </main>
+      </div>
     </div>
 
     <ConfirmDialog v-if="confirmDelete" title="删除这个邮箱？" message="邮箱会被停用并移出工作台，现有登录会话立即失效。邮件数据保留在数据库中，管理员可在备份恢复时找回。" confirm-text="删除邮箱" danger :busy="saving === 'delete'" @close="confirmDelete = false" @confirm="removeMailbox" />
@@ -467,7 +476,7 @@ onMounted(refreshAll);
     <ConfirmDialog v-if="keyToRevoke" title="撤销这把 API 密钥？" :message="`「${keyToRevoke.name}」将立即失效，撤销后无法恢复。`" confirm-text="撤销密钥" danger :busy="saving === 'revoke-key'" @close="keyToRevoke = null" @confirm="revokeKey(keyToRevoke)" />
     <div v-if="newKey" class="modal-backdrop" @mousedown.self="newKey = null">
       <section class="card key-reveal" role="dialog" aria-modal="true" aria-label="API Key 已创建">
-        <div class="section-heading"><div><span class="eyebrow">COPY IT NOW</span><h2>API Key 已创建</h2></div><KeyRound :size="23" /></div>
+        <div class="section-heading"><div><h2>API Key 已创建</h2></div><KeyRound :size="23" /></div>
         <div class="alert danger"><strong>只显示这一次。</strong>关闭窗口后无法再次查看完整密钥。</div>
         <button class="code-block key-code" type="button" @click="copy(newKey.key, 'API Key')">{{ newKey.key }}</button>
         <div class="btn-row"><button class="btn primary" type="button" @click="copy(newKey.key, 'API Key')"><Copy :size="15" />复制密钥</button><button class="btn" type="button" @click="newKey = null"><X :size="15" />我已保存</button></div>
@@ -477,97 +486,97 @@ onMounted(refreshAll);
 </template>
 
 <style scoped>
-.settings-page { min-height: calc(100vh - 68px); background: linear-gradient(180deg, var(--surface-2), transparent 30rem); }
-.settings-hero { max-width: 1380px; margin: 0 auto; padding: 34px clamp(18px, 4vw, 58px) 25px; display: flex; align-items: end; justify-content: space-between; gap: 24px; border-bottom: 1px solid var(--line); }
-.settings-hero h1 { margin: 5px 0 0; font-family: var(--serif); font-size: clamp(32px, 4vw, 52px); font-weight: 400; letter-spacing: -.04em; }
-.settings-hero p { max-width: 680px; margin: 10px 0 0; color: var(--muted); line-height: 1.7; }
-.settings-layout { max-width: 1380px; margin: 0 auto; padding: 24px clamp(18px, 4vw, 58px) 70px; display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 20px; align-items: start; }
-.settings-nav { position: sticky; top: 88px; padding: 9px; display: grid; gap: 3px; }
-.settings-nav > a { min-height: 42px; padding: 0 11px; display: flex; align-items: center; gap: 9px; border-radius: 8px; color: var(--muted); font-size: 12px; text-decoration: none; }
-.settings-nav > a:hover { color: var(--ink); background: var(--surface-2); }
-.settings-nav > a.active { color: var(--primary); background: var(--primary-soft); font-weight: 650; }
-.settings-nav-note { margin-top: 8px; padding: 12px 10px 5px; display: flex; gap: 7px; border-top: 1px solid var(--line-soft); color: var(--muted); font-size: 9px; line-height: 1.55; }
+.settings-nav-note { margin-top: 8px; padding: 12px 10px 5px; display: flex; gap: 7px; border-top: 1px solid var(--line-soft); color: var(--muted); font-size: var(--font-caption); line-height: 1.55; }
 .settings-nav-note svg { flex: 0 0 auto; }
 .settings-main, .settings-section { min-width: 0; }
-.settings-card { padding: 24px; }
+.settings-card { padding: var(--space-6); }
+.section-heading > svg { flex: none; }
+.member-form .btn, .alias-form .btn { min-height: 46px; }
+.api-key-item, .api-key-form, .telegram-hero, .member-row, .mailbox-profile-form { min-width: 0; }
+.settings-card .input, .settings-card .select { max-width: 100%; }
+.settings-card .alert { overflow-wrap: anywhere; }
+.profile-grid + .alert, .settings-card > .alert + .btn-row { margin-top: var(--space-4); }
+.settings-card > .section-heading + .alert { margin-bottom: var(--space-4); }
+.settings-card .api-form-footer { flex-wrap: wrap; }
+.settings-card .api-form-footer p { min-width: 0; }
+.settings-card .api-form-footer svg { flex: none; }
 .section-heading { margin-bottom: 20px; display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
-.section-heading h2 { margin: 4px 0 0; font-family: var(--serif); font-size: 27px; font-weight: 400; letter-spacing: -.025em; }
-.section-heading p { margin: 5px 0 0; color: var(--muted); font-size: 11px; line-height: 1.6; }
+.section-heading h2 { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: -.025em; }
+.section-heading p { margin: 5px 0 0; color: var(--muted); font-size: var(--font-control); line-height: 1.6; }
 .section-heading > svg { color: var(--primary); }
 .profile-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
 .profile-grid > div { padding: 15px; display: grid; gap: 4px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); background: var(--surface-2); }
 .profile-grid > div:nth-child(2n) { border-right: 0; }
 .profile-grid > div:nth-last-child(-n+2) { border-bottom: 0; }
-.profile-grid span { color: var(--muted); font-size: 9px; letter-spacing: .07em; text-transform: uppercase; }
-.profile-grid strong { font-size: 13px; overflow-wrap: anywhere; }
+.profile-grid span { color: var(--muted); font-size: var(--font-caption); letter-spacing: .07em; text-transform: uppercase; }
+.profile-grid strong { font-size: var(--font-label); overflow-wrap: anywhere; }
 .security-list { display: grid; }
 .security-list > div { padding: 13px 0; display: flex; gap: 10px; border-bottom: 1px solid var(--line-soft); }
 .security-list > div:last-child { border-bottom: 0; }
 .security-list svg { flex: 0 0 auto; color: var(--primary); }
 .security-list span { display: grid; gap: 3px; }
-.security-list strong { font-size: 12px; }
-.security-list small { color: var(--muted); font-size: 10px; }
+.security-list strong { font-size: var(--font-control); }
+.security-list small { color: var(--muted); font-size: var(--font-caption); }
 .mailbox-select { min-width: 0; margin-bottom: 12px; }
 .mailbox-identity { margin-bottom: 20px; padding: 15px; display: flex; align-items: center; gap: 13px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }
-.mailbox-monogram { width: 44px; height: 44px; display: grid; place-items: center; flex: 0 0 auto; border-radius: 50%; color: #fff; background: var(--primary); font-family: var(--serif); font-size: 21px; }
+.mailbox-monogram { width: 44px; height: 44px; display: grid; place-items: center; flex: 0 0 auto; border-radius: 50%; color: var(--on-primary); background: var(--primary); font-size: 21px; }
 .mailbox-identity > div { min-width: 0; display: grid; gap: 4px; }
 .mailbox-identity strong { overflow-wrap: anywhere; }
-.mailbox-identity small { color: var(--muted); font-size: 10px; }
+.mailbox-identity small { color: var(--muted); font-size: var(--font-caption); }
 .mailbox-profile-form, .mailbox-profile-fields { display: grid; gap: 16px; }
 .mailbox-profile-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
 .mailbox-profile-form .field { min-width: 0; }
 .mailbox-profile-form .field > span, .mailbox-select > span, .expiry-control legend { font-size: 14px; font-weight: 650; }
-.check-line { display: flex; align-items: center; gap: 8px; color: var(--ink-soft); font-size: 13px; }
+.check-line { display: flex; align-items: center; gap: 8px; color: var(--ink-soft); font-size: var(--font-label); }
 .check-line input, .expiry-options input { flex: 0 0 auto; margin: 0; accent-color: var(--primary); }
 .expiry-control { min-width: 0; margin: 0; padding: 8px 14px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-2); }
 .expiry-control legend { padding: 0 5px; }
 .expiry-options, .expiry-presets { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; }
-.expiry-options label { display: inline-flex; align-items: center; gap: 7px; min-height: 32px; font-size: 13px; cursor: pointer; }
+.expiry-options label { display: inline-flex; align-items: center; gap: 7px; min-height: 32px; font-size: var(--font-label); cursor: pointer; }
 .expiry-date { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 9px 14px; margin-top: 9px; }
 .expiry-date .field { flex: 1 1 210px; max-width: 320px; }
 .expiry-date .input { min-width: 0; }
-.expiry-date .field > span { font-size: 12px; }
+.expiry-date .field > span { font-size: var(--font-control); }
 .expiry-presets { gap: 6px; }
 .expiry-presets .btn { min-height: 36px; }
 .mailbox-profile-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
-.alias-form { display: grid; grid-template-columns: minmax(140px, 1fr) auto minmax(170px, .8fr) auto; gap: 8px; align-items: center; }
-.at-separator { color: var(--muted); font-family: var(--mono); }
+.alias-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; align-items: center; }
 .alias-form + .code-block { margin-top: 10px; }
 .alias-list { margin-top: 14px; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; }
 .alias-row { min-height: 43px; padding: 7px 10px; display: flex; align-items: center; gap: 9px; border-bottom: 1px solid var(--line-soft); }
 .alias-row:last-child { border-bottom: 0; }
-.alias-row > span:first-child { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.alias-row > span:first-child { min-width: 0; flex: 1; overflow-wrap: anywhere; }
 .member-owner { margin-bottom: 14px; padding: 12px; display: flex; align-items: center; gap: 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-2); }
 .member-owner > div, .member-copy { min-width: 0; display: grid; gap: 2px; flex: 1; }
-.member-owner > div > span { color: var(--muted); font-size: 9px; letter-spacing: .06em; text-transform: uppercase; }
+.member-owner > div > span { color: var(--muted); font-size: var(--font-caption); letter-spacing: .06em; text-transform: uppercase; }
 .member-owner strong, .member-owner small, .member-copy strong, .member-copy small { overflow-wrap: anywhere; }
-.member-owner small, .member-copy small { color: var(--muted); font-size: 9px; }
-.member-avatar { width: 34px; height: 34px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 50%; color: var(--primary); background: var(--primary-soft); font-family: var(--serif); font-size: 16px; }
+.member-owner small, .member-copy small { color: var(--muted); font-size: var(--font-caption); }
+.member-avatar { width: 34px; height: 34px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 50%; color: var(--primary); background: var(--primary-soft); font-size: 16px; }
 .member-form { display: grid; grid-template-columns: minmax(210px, 1fr) minmax(150px, .55fr) auto; gap: 9px; align-items: end; }
 .member-form .btn { min-height: 38px; }
-.permission-note { margin: 9px 0 15px; color: var(--muted); font-size: 10px; line-height: 1.6; }
+.permission-note { margin: 9px 0 15px; color: var(--muted); font-size: var(--font-caption); line-height: 1.6; }
 .member-list { border: 1px solid var(--line); border-radius: 9px; overflow: hidden; }
 .member-row { min-height: 58px; padding: 9px 11px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--line-soft); }
 .member-row:last-child { border-bottom: 0; }
-.member-copy strong { font-size: 11px; }
+.member-copy strong { font-size: var(--font-control); }
 .permission-select { width: 158px; flex: 0 0 auto; }
 .telegram-hero { display: grid; gap: 14px; }
 .telegram-hero .section-heading { margin-bottom: 0; }
 .telegram-hero .section-heading > svg { flex: 0 0 auto; }
-.telegram-hero .section-heading p { font-size: 13px; }
+.telegram-hero .section-heading p { font-size: var(--font-label); }
 .bot-command-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 0; padding: 0; list-style: none; }
-.bot-command-grid li { display: grid; gap: 2px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); color: var(--ink-soft); font-size: 12px; }
+.bot-command-grid li { display: grid; gap: 2px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); color: var(--ink-soft); font-size: var(--font-control); }
 .bot-command-grid code { color: var(--primary); font-weight: 700; overflow-wrap: anywhere; }
 .bind-code-box { padding: 22px; display: grid; justify-items: center; gap: 8px; border: 1px dashed var(--primary); border-radius: 12px; background: var(--primary-soft); text-align: center; }
 .bind-code-box strong { font-family: "Cascadia Code", Consolas, monospace; font-size: clamp(28px, 5vw, 46px); letter-spacing: .12em; }
-.bind-code-box small { color: var(--muted); font-size: 10px; }
+.bind-code-box small { color: var(--muted); font-size: var(--font-caption); }
 .binding-list { display: grid; gap: 7px; }
 .binding-list > div { padding: 10px 12px; display: flex; align-items: center; gap: 10px; border: 1px solid var(--line); border-radius: 8px; }
 .binding-dot { flex: 0 0 8px; height: 8px; border-radius: 50%; background: var(--primary); }
 .binding-row > div { min-width: 0; flex: 1; display: grid; gap: 2px; overflow-wrap: anywhere; }
 .binding-row small { color: var(--muted); }
 .binding-row .btn { flex: 0 0 auto; }
-.api-card .section-heading p { font-size: 13px; }
+.api-card .section-heading p { font-size: var(--font-label); }
 .api-card .section-heading > svg { flex: 0 0 auto; }
 .api-key-form { display: grid; gap: 20px; }
 .api-key-fields, .api-scope-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
@@ -578,41 +587,34 @@ onMounted(refreshAll);
 .api-scope { display: flex; align-items: flex-start; gap: 9px; padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-2); cursor: pointer; }
 .api-scope input { flex: 0 0 auto; margin: 4px 0 0; accent-color: var(--primary); }
 .api-scope strong, .api-scope small { display: block; }
-.api-scope code { margin-left: 3px; color: var(--muted); font-size: 11px; }
-.api-scope small { margin-top: 3px; color: var(--ink-soft); font-size: 12px; }
+.api-scope code { margin-left: 3px; color: var(--muted); font-size: var(--font-control); }
+.api-scope small { margin-top: 3px; color: var(--ink-soft); font-size: var(--font-control); }
 .api-scope.active { border-color: var(--primary); background: var(--primary-soft); }
 .api-form-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
-.api-form-footer p { display: flex; align-items: center; gap: 7px; margin: 0; color: var(--muted); font-size: 13px; }
+.api-form-footer p { display: flex; align-items: center; gap: 7px; margin: 0; color: var(--muted); font-size: var(--font-label); }
 .api-form-footer svg { flex: 0 0 auto; }
 .api-key-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
 .api-key-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 11px 14px; padding: 13px 15px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }
 .api-key-summary, .api-key-meta > div { min-width: 0; overflow-wrap: anywhere; }
-.api-key-summary code { display: block; color: var(--muted); font-size: 12px; }
+.api-key-summary code { display: block; color: var(--muted); font-size: var(--font-control); }
 .api-key-meta { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) repeat(2, minmax(0, 1fr)); gap: 10px; margin: 0; padding-top: 10px; border-top: 1px solid var(--line-soft); }
-.api-key-meta dt { color: var(--muted); font-size: 11px; }
-.api-key-meta dd { margin: 2px 0 0; font-size: 13px; }
+.api-key-meta dt { color: var(--muted); font-size: var(--font-control); }
+.api-key-meta dd { margin: 2px 0 0; font-size: var(--font-label); }
 .api-key-pills, .api-key-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 .api-key-actions { grid-area: 1 / 2; }
 .key-reveal { width: min(680px, calc(100vw - 32px)); max-height: calc(100vh - 32px); padding: 24px; overflow: auto; }
-.key-code { width: 100%; padding: 16px; border: 1px solid var(--primary); color: var(--primary); font-size: 13px; text-align: left; cursor: copy; }
+.key-code { width: 100%; padding: 16px; border: 1px solid var(--primary); color: var(--primary); font-size: var(--font-label); text-align: left; cursor: copy; }
 .empty-mini { padding: 20px; border: 1px dashed var(--line); color: var(--muted); text-align: center; }
-@media (max-width: 900px) {
-  .settings-layout { grid-template-columns: 1fr; }
-  .settings-nav { position: static; grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .settings-nav > a { justify-content: center; padding: 0 5px; }
+@media (max-width: 940px) {
   .settings-nav-note { display: none; }
   .bot-command-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 650px) {
-  .settings-hero { padding-top: 24px; align-items: flex-start; flex-direction: column; }
-  .settings-layout { padding-top: 14px; }
-  .settings-nav { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .settings-card { padding: 17px; }
   .profile-grid { grid-template-columns: 1fr; }
   .profile-grid > div { border-right: 0; }
   .profile-grid > div:nth-last-child(2) { border-bottom: 1px solid var(--line); }
-  .alias-form { grid-template-columns: 1fr auto; }
-  .alias-form select { grid-column: 1 / -1; }
+  .alias-form { grid-template-columns: minmax(0, 1fr); }
   .member-form { grid-template-columns: 1fr; }
   .member-row { align-items: flex-start; flex-wrap: wrap; }
   .member-copy { flex-basis: calc(100% - 46px); }

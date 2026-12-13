@@ -717,7 +717,7 @@ onBeforeUnmount(() => {
     </section>
   </div>
 
-  <BaseModal v-if="showClaim && canClaimMailbox" post title="绑定已有邮箱" :closeable="!claimBusy" @close="showClaim = false">
+  <BaseModal v-if="showClaim && canClaimMailbox" title="绑定已有邮箱" :closeable="!claimBusy" @close="showClaim = false">
     <MailboxClaimForm @busy="claimBusy = $event" @claimed="mailboxClaimed" />
   </BaseModal>
 
