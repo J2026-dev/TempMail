@@ -1,5 +1,4 @@
-/* The new palette is opt-in while the rest of the site keeps its current theme. */
-.post-ui {
+:root {
   --bg: #f6f8fb;
   --surface: #fff;
   --surface-2: #f6f8fb;
@@ -33,9 +32,19 @@
   --font-title: 24px;
   --post-header: 70px;
   --page-width: min(1120px, 88%);
+  --console-width: min(1440px, 94%);
+  --sans: 'Segoe UI', 'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
+  --shadow-tight: 0 8px 28px #11203117;
+  --shadow: 0 18px 60px #1120311a;
+  --amber: #865710;
+  --amber-soft: #fff5df;
 }
-[data-theme="dark"] .post-ui {
+[data-theme="dark"] {
   --bg: #101722;
+  --shadow-tight: 0 10px 30px #0004;
+  --shadow: 0 22px 70px #0005;
+  --amber: #f1ce88;
+  --amber-soft: #382e1e;
   --surface: #111a27;
   --surface-2: #162233;
   --surface-3: #233044;
@@ -52,12 +61,13 @@
   --coral: #ff969e;
   --coral-soft: #442432;
 }
-.post-ui.app-root, .post-ui.modal-panel { color: var(--ink); font-family: 'Segoe UI', 'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei', sans-serif; background: var(--surface); font-size: var(--font-body); }
+:root, [data-theme="dark"] { --blue: var(--primary); --blue-soft: var(--primary-soft); }
+.post-ui.app-root, .post-ui.modal-panel { color: var(--ink); font-family: var(--sans); background: var(--surface); font-size: var(--font-body); }
 .post-ui.modal-panel .modal-head h2 { margin: 0; font: 700 21px/1.4 var(--sans); }
 .post-ui.modal-panel .small { font-size: var(--font-label); color: var(--ink-soft); }
 .post-ui.modal-panel .claim-mailbox-form { gap: var(--space-5); }
 .post-ui.modal-panel .claim-mailbox-form .btn { justify-self: stretch; }
-.post-ui:has(.workspace-main) { height: 100vh; height: 100dvh; }
+.mail-page { height: 100vh; height: 100dvh; }
 .post-ui .workspace-main { display: flex; flex-direction: column; min-width: 0; }
 .post-ui :is(button, a) > svg { flex-shrink: 0; }
 .post-ui button:disabled { cursor: not-allowed; opacity: .5; }
@@ -70,18 +80,61 @@
 .post-ui :is(.field, .input, .select) { min-width: 0; }
 .post-ui :is(.input, .select) { font-size: var(--font-body); min-height: 46px; }
 .post-ui .field { font-weight: 600; font-size: var(--font-label); gap: var(--space-2); }
-.post-ui .field :is(small, input, select) { font-weight: 400; }
+.post-ui .field :is(small, input, select, textarea) { font-weight: 400; }
 .post-ui .field small, .post-ui .alert { font-size: var(--font-caption); }
 .post-ui .toast-item { font-size: var(--font-control); overflow-wrap: anywhere; }
 .post-ui .toast-item.is-error { color: var(--coral); }
 .post-ui input[type="checkbox"] { accent-color: var(--primary); cursor: pointer; }
 .post-ui .spin { animation: spin .85s linear infinite; }
 @media (max-width: 940px) {
-  .post-ui { --post-header: 62px; --page-width: calc(100% - 64px); }
+  :root { --post-header: 62px; --page-width: calc(100% - 64px); }
 }
 @media (max-width: 600px) {
-  .post-ui { --page-width: calc(100% - 36px); }
+  :root { --page-width: calc(100% - 36px); --console-width: calc(100% - 28px); }
 }
 @media (prefers-reduced-motion: reduce) {
   .post-ui .spin { animation: none; }
+}
+
+/* Access forms share the same width and baseline across login and site unlock. */
+.access-page { min-height: calc(100dvh - var(--post-header)); background: var(--surface-2); padding: clamp(28px, 5vh, 60px) 16px; display: grid; place-items: center; }
+.access-panel { width: min(480px, 100%); min-width: 0; padding: clamp(24px, 4vw, 38px); border: 1px solid var(--line-soft); border-radius: var(--radius); background: var(--surface); overflow-wrap: anywhere; }
+.access-panel h1 { margin: 0; font-size: 32px; line-height: 1.3; letter-spacing: -.03em; }
+.access-hint { margin: 16px 0 22px; color: var(--muted); font-size: var(--font-label); line-height: 1.7; }
+.access-panel form { display: grid; gap: var(--space-5); }
+.access-panel form .btn { min-height: 48px; font-size: var(--font-body); margin-top: 4px; }
+
+/* The settings and administration workspaces share a single responsive frame. */
+.console-page { width: var(--console-width); margin: 0 auto; padding-bottom: 64px; overflow-wrap: anywhere; }
+.console-head { display: flex; justify-content: space-between; gap: 18px; align-items: center; padding: 30px 0 26px; }
+.console-head h1 { font-size: clamp(28px, 2.6vw, 36px); font-weight: 750; letter-spacing: -.035em; margin: 0; line-height: 1.3; }
+.console-head p { font-size: var(--font-label); color: var(--muted); margin: 7px 0 0; }
+.console-head > :last-child { flex: none; }
+.console-layout { display: grid; grid-template-columns: clamp(178px, 15vw, 224px) minmax(0, 1fr); align-items: start; gap: var(--space-6); }
+.console-nav { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; position: sticky; top: calc(var(--post-header) + 16px); max-height: calc(100dvh - var(--post-header) - 32px); overflow-y: auto; border-right: 1px solid var(--line-soft); padding-right: 14px; }
+.console-nav > :is(a,button) { display: flex; gap: 10px; align-items: center; text-align: left; border: 0; border-radius: var(--radius-sm); min-height: 42px; padding: 9px 12px; font-size: var(--font-label); color: var(--ink-soft); background: transparent; }
+.console-nav > :is(a,button):hover { background: var(--surface-2); }
+.console-nav > :is(a,button).active { font-weight: 650; background: var(--surface-3); color: var(--ink); }
+.console-nav > :is(a,button):focus-visible { outline-offset: -2px; }
+.console-page .panel-head { border-color: var(--line-soft); }
+.console-page .field small, .console-page .alert, .modal-panel.post-ui .alert { font-size: var(--font-control); line-height: 1.65; }
+.console-page :is(.btn, .pill) { white-space: normal; }
+.console-page .btn { flex-shrink: 0; }
+.console-page .form-grid { align-items: start; }
+.console-page .form-grid > .btn-row { align-self: end; }
+.console-page .empty-state { min-height: 160px; padding: 28px 18px; }
+.console-page .empty-state strong { font-size: var(--font-body); }
+.console-page .empty-state p { margin-bottom: 0; }
+@media (max-width: 940px) {
+  .console-layout { grid-template-columns: minmax(0, 1fr); gap: 18px; }
+  .console-nav { position: static; max-height: none; padding: 0; border: 0; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .console-nav > :is(a,button) { justify-content: center; padding-inline: 6px; }
+}
+@media (max-width: 650px) {
+  .console-head { align-items: flex-start; flex-wrap: wrap; padding: 20px 2px 16px; gap: 12px; }
+  .console-nav { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .console-nav > :is(a,button) { font-size: var(--font-control); }
+  .access-page { background: var(--surface); align-items: start; padding: 32px 20px; }
+  .access-panel { padding: 0; border: 0; }
+  .access-panel h1 { font-size: 28px; }
 }

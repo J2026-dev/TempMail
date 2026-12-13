@@ -2,12 +2,13 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
-  Activity, ArrowLeftRight, AtSign, Bot, CheckCircle2, ChevronLeft, ChevronRight,
+  Activity, ArrowLeftRight, AtSign, Bot, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight,
   CircleAlert, Cloud, Copy, DatabaseBackup, Download, ExternalLink, Eye, Globe2, Inbox,
   KeyRound, LoaderCircle, LockKeyhole, Mail, MailOpen, Play, Plus, Power, RefreshCw, RotateCcw, Save,
   ScrollText, Send, ShieldCheck, SlidersHorizontal, Sparkles, Trash2, Upload, UserRound,
   Users, X
 } from 'lucide-vue-next';
+import WrappingSelect from '../components/WrappingSelect.vue';
 import BaseModal from '../components/BaseModal.vue';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import EmptyState from '../components/EmptyState.vue';
@@ -34,6 +35,7 @@ const tabs = [
 ];
 const activeTab = computed(() => tabs.some((tab) => tab.id === route.params.tab) ? route.params.tab : 'overview');
 const adminTabsRef = ref(null);
+const tabsOpen = ref(false);
 const pageTitle = computed(() => tabs.find((tab) => tab.id === activeTab.value)?.label || '管理后台');
 const loading = ref(false);
 const busy = ref('');
@@ -985,12 +987,12 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 </script>
 
 <template>
-  <div class="admin-shell">
-    <header class="admin-hero">
+  <div class="admin-shell console-page">
+    <header class="admin-hero console-head">
       <div>
-        <span class="eyebrow">POSTMASTER CONSOLE</span>
+
         <h1>管理后台</h1>
-        <p>集中管理邮局账户、域名、投递、审计与备份。所有敏感操作都会留下记录。</p>
+        <p>管理用户、域名、邮件投递与系统配置。</p>
       </div>
       <div class="hero-actions">
         <span class="version-pill">v{{ overview?.version || appState.meta.version || '1.0.0' }}</span>
@@ -1000,15 +1002,19 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
       </div>
     </header>
 
-    <nav ref="adminTabsRef" class="admin-tabs" aria-label="管理功能">
-      <button v-for="tab in tabs" :key="tab.id" type="button" :class="{ active: activeTab === tab.id }" @click="go(tab.id)">
-        <component :is="tab.icon" :size="15" /><span>{{ tab.label }}</span>
-      </button>
-    </nav>
-
-    <div v-if="loading" class="admin-loading"><LoaderCircle class="spin" :size="18" />正在读取{{ pageTitle }}…</div>
-
-    <main class="admin-content">
+    <div class="console-layout">
+      <div class="admin-navigation" @keydown.esc="tabsOpen = false">
+        <button class="btn admin-menu" type="button" :aria-expanded="tabsOpen" aria-controls="admin-tabs" @click="tabsOpen = !tabsOpen">
+          {{ pageTitle }} <ChevronDown :size="17" />
+        </button>
+        <nav ref="adminTabsRef" id="admin-tabs" class="admin-tabs console-nav" :class="{ open: tabsOpen }" aria-label="管理功能" @click="tabsOpen = false">
+          <button v-for="tab in tabs" :key="tab.id" type="button" :class="{ active: activeTab === tab.id }" :aria-current="activeTab === tab.id ? 'page' : undefined" @click="go(tab.id)">
+            <component :is="tab.icon" :size="17" /><span>{{ tab.label }}</span>
+          </button>
+        </nav>
+      </div>
+      <div class="admin-content">
+        <div v-if="loading" class="admin-loading"><LoaderCircle class="spin" :size="18" />正在读取{{ pageTitle }}…</div>
       <section v-if="activeTab === 'overview'" class="stack">
         <div class="stat-grid">
           <article v-for="card in statCards" :key="card.label" class="card stat-card" :class="{ alert: card.alert }">
@@ -1020,7 +1026,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
         </div>
         <div class="overview-grid">
           <section class="card">
-            <div class="panel-head"><div><span class="eyebrow">ACTIVITY</span><h2>最近管理操作</h2></div><ScrollText :size="19" /></div>
+            <div class="panel-head"><div><h2>最近管理操作</h2></div><ScrollText :size="19" /></div>
             <div v-if="overview?.recentAudit?.length" class="audit-list">
               <div v-for="item in overview.recentAudit" :key="item.id" class="audit-row">
                 <span class="audit-dot"></span>
@@ -1031,7 +1037,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
             <EmptyState v-else title="还没有管理记录" text="完成首次配置后，关键操作会显示在这里。" />
           </section>
           <section class="card quick-panel">
-            <div class="panel-head"><div><span class="eyebrow">QUICK START</span><h2>邮局快捷操作</h2></div><ShieldCheck :size="19" /></div>
+            <div class="panel-head"><div><h2>邮局快捷操作</h2></div><ShieldCheck :size="19" /></div>
             <div class="quick-grid">
               <button type="button" class="quick-action" @click="go('domains')"><Globe2 :size="20" /><span><strong>配置邮件域名</strong><small>MX、SPF、DKIM、DMARC 与 PTR</small></span></button>
               <button type="button" class="quick-action" @click="go('telegram')"><Bot :size="20" /><span><strong>联动 Telegram</strong><small>验证码提醒与 Bot 命令</small></span></button>
@@ -1045,7 +1051,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 
       <section v-else-if="activeTab === 'users'" class="stack">
         <div class="card panel-head admin-panel-head">
-          <div><span class="eyebrow">ACCOUNTS</span><h2>用户与权限</h2><p>共 {{ usersTotal }} 个账户，可搜索邮箱或显示名称。</p></div>
+          <div><h2>用户与权限</h2><p>共 {{ usersTotal }} 个账户，可搜索邮箱或显示名称。</p></div>
           <form class="search-form" @submit.prevent="userPage = 1; loadUsers()">
             <input v-model.trim="userSearch" class="input" placeholder="搜索用户…" maxlength="200">
             <button class="btn" type="submit">搜索</button>
@@ -1055,16 +1061,16 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
         <div class="card table-card">
           <div class="table-scroll">
             <table class="data-table">
-              <thead><tr><th>用户</th><th>角色</th><th>状态</th><th>邮箱数</th><th>最近登录</th><th>创建时间</th><th></th></tr></thead>
+              <thead><tr><th>用户</th><th>角色</th><th>状态</th><th>邮箱数</th><th>最近登录</th><th>创建时间</th><th>操作</th></tr></thead>
               <tbody>
                 <tr v-for="user in users" :key="user.id">
-                  <td><div class="identity-cell"><span class="monogram">{{ (user.display_name || user.email || 'U').slice(0, 1).toUpperCase() }}</span><span><strong>{{ user.email }}</strong><small>{{ user.display_name || '未设置显示名称' }}</small></span></div></td>
-                  <td><span class="pill" :class="statusClass(user.role)">{{ statusLabel(user.role) }}</span></td>
-                  <td><span class="pill" :class="statusClass(user.status)">{{ statusLabel(user.status) }}</span></td>
-                  <td>{{ user.mailbox_count }}</td>
-                  <td class="muted">{{ user.last_login_at ? formatDate(user.last_login_at) : '从未登录' }}</td>
-                  <td class="muted">{{ formatDate(user.created_at, { time: false }) }}</td>
-                  <td class="action-cell"><div class="actions"><button class="btn sm" type="button" @click="openUser(user)">编辑</button><span :title="userDeleteBlock(user) || '删除用户'"><button class="btn sm danger" type="button" :disabled="Boolean(busy || userDeleteBlock(user))" :aria-label="userDeleteBlock(user) || `删除 ${user.email}`" @click="confirmDeleteUser(user)"><Trash2 :size="14" />删除</button></span></div></td>
+                  <td data-label="用户"><div class="identity-cell"><span class="monogram">{{ (user.display_name || user.email || 'U').slice(0, 1).toUpperCase() }}</span><span><strong>{{ user.email }}</strong><small>{{ user.display_name || '未设置显示名称' }}</small></span></div></td>
+                  <td data-label="角色"><span class="pill" :class="statusClass(user.role)">{{ statusLabel(user.role) }}</span></td>
+                  <td data-label="状态"><span class="pill" :class="statusClass(user.status)">{{ statusLabel(user.status) }}</span></td>
+                  <td data-label="邮箱数">{{ user.mailbox_count }}</td>
+                  <td data-label="最近登录" class="muted">{{ user.last_login_at ? formatDate(user.last_login_at) : '从未登录' }}</td>
+                  <td data-label="创建时间" class="muted">{{ formatDate(user.created_at, { time: false }) }}</td>
+                  <td data-label="操作" class="action-cell"><div class="actions"><button class="btn sm" type="button" @click="openUser(user)">编辑</button><span :title="userDeleteBlock(user) || '删除用户'"><button class="btn sm danger" type="button" :disabled="Boolean(busy || userDeleteBlock(user))" :aria-label="userDeleteBlock(user) || `删除 ${user.email}`" @click="confirmDeleteUser(user)"><Trash2 :size="14" />删除</button></span></div></td>
                 </tr>
               </tbody>
             </table>
@@ -1076,7 +1082,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 
       <section v-else-if="activeTab === 'domains'" class="stack">
         <div class="card panel-head admin-panel-head">
-          <div><span class="eyebrow">MAIL DOMAINS</span><h2>域名与 DNS</h2><p>每个邮件域名都有独立 DKIM 密钥。创建后，请逐条配置下方 DNS 记录。</p></div>
+          <div><h2>域名与 DNS</h2><p>每个邮件域名都有独立 DKIM 密钥。创建后，请逐条配置下方 DNS 记录。</p></div>
           <form class="inline-form" @submit.prevent="createDomain">
             <input v-model.trim="domainForm.name" class="input" placeholder="example.com" maxlength="253" aria-label="邮箱域名" required :disabled="busy === 'domain'">
             <select v-model="domainForm.status" class="select" aria-label="域名初始状态" :disabled="busy === 'domain'"><option value="pending">待配置</option><option value="active">启用</option></select>
@@ -1099,18 +1105,20 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
           </div>
           <div v-if="expandedDomain === domain.id" class="domain-details">
             <div class="catchall-panel">
-              <div><span class="eyebrow">CATCH-ALL ROUTING</span><h3>Catch-all 收件</h3><p>发往该域名任意不存在地址的邮件，都会进入这里选择的邮箱。</p></div>
+              <div><h3>Catch-all 收件</h3><p>发往该域名任意不存在地址的邮件，都会进入这里选择的邮箱。</p></div>
               <div v-if="domainMailboxLoading === domain.id" class="catchall-loading"><LoaderCircle class="spin" :size="15" />正在加载可用邮箱…</div>
               <div v-else class="catchall-controls">
-                <select v-model="catchAllDrafts[domain.id]" class="select" aria-label="Catch-all 目标邮箱">
-                  <option value="">关闭 Catch-all</option>
-                  <option v-for="mailbox in (domainMailboxes[domain.id] || [])" :key="mailbox.id" :value="mailbox.id">{{ mailbox.address }}</option>
-                </select>
+                <WrappingSelect class="catchall-picker" :text="domainMailboxes[domain.id]?.find(box => box.id === catchAllDrafts[domain.id])?.address || '关闭 Catch-all'">
+                  <select v-model="catchAllDrafts[domain.id]" class="select" aria-label="Catch-all 目标邮箱">
+                    <option value="">关闭 Catch-all</option>
+                    <option v-for="mailbox in (domainMailboxes[domain.id] || [])" :key="mailbox.id" :value="mailbox.id">{{ mailbox.address }}</option>
+                  </select>
+                </WrappingSelect>
                 <button class="btn primary sm" type="button" :disabled="busy === `catchall-${domain.id}`" @click="saveCatchAll(domain)"><Save :size="14" />{{ busy === `catchall-${domain.id}` ? '正在保存…' : '保存路由' }}</button>
               </div>
               <small v-if="!(domainMailboxes[domain.id] || []).length" class="catchall-empty">该域名还没有可用邮箱。先创建一个启用且未过期的邮箱。</small>
             </div>
-            <div class="section-title-row"><div><span class="eyebrow">DNS RECORDS</span><h3>将以下记录添加到 DNS 服务商</h3></div><div class="actions"><button class="btn sm" type="button" @click="copy(dnsLines(domain), 'DNS 记录')"><Copy :size="14" />复制全部</button><a class="btn sm" href="/setup"><ShieldCheck :size="14" />运行 DNS 检查</a></div></div>
+            <div class="section-title-row"><div><h3>将以下记录添加到 DNS 服务商</h3></div><div class="actions"><button class="btn sm" type="button" @click="copy(dnsLines(domain), 'DNS 记录')"><Copy :size="14" />复制全部</button><a class="btn sm" href="/setup"><ShieldCheck :size="14" />运行 DNS 检查</a></div></div>
             <div class="dns-list">
               <div v-for="(record, key) in domain.records" :key="key" class="dns-row">
                 <div class="dns-type">{{ record.type }}</div>
@@ -1126,7 +1134,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 
       <section v-else-if="activeTab === 'mailboxes'" class="stack">
         <div class="card panel-head admin-panel-head">
-          <div><span class="eyebrow">MAILBOXES</span><h2>邮箱管理</h2><p>共 {{ mailboxTotal }} 个有效邮箱；回收站内另有 {{ deletedMailboxTotal }} 个，可在 30 天内一键恢复。</p></div>
+          <div><h2>邮箱管理</h2><p>共 {{ mailboxTotal }} 个有效邮箱；回收站内另有 {{ deletedMailboxTotal }} 个，可在 30 天内一键恢复。</p></div>
           <form class="search-form" @submit.prevent="mailboxPage = 1; deletedMailboxPage = 1; loadMailboxes()">
             <input v-model.trim="mailboxSearch" class="input" placeholder="搜索地址或标签…" maxlength="200"><button class="btn" type="submit">搜索</button>
             <button class="btn primary" type="button" :disabled="Boolean(busy)" @click="openCreate('mailbox')"><Plus :size="15" />创建邮箱</button>
@@ -1134,16 +1142,16 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
         </div>
         <div class="card table-card">
           <div class="table-scroll"><table class="data-table">
-            <thead><tr><th>邮箱</th><th>域名</th><th>所有者</th><th>邮件</th><th>到期时间</th><th>创建时间</th><th></th></tr></thead>
+            <thead><tr><th>邮箱</th><th>域名</th><th>所有者</th><th>邮件</th><th>到期时间</th><th>创建时间</th><th>操作</th></tr></thead>
             <tbody>
               <tr v-for="mailbox in mailboxRows" :key="mailbox.id">
-                <td><div class="identity-cell"><span class="monogram"><Mail :size="15" /></span><span><strong>{{ mailbox.address }}</strong><small>{{ mailbox.label || (mailbox.disabled ? '已停用' : '正常') }}</small></span></div></td>
-                <td>{{ mailbox.domain }}</td>
-                <td class="muted">{{ mailbox.owner_email || '无主 / 匿名' }}</td>
-                <td>{{ mailbox.message_count }}</td>
-                <td class="muted">{{ mailbox.expires_at ? formatDate(mailbox.expires_at, { time: false }) : '永久' }}</td>
-                <td class="muted">{{ formatDate(mailbox.created_at, { time: false }) }}</td>
-                <td class="action-cell"><div class="actions">
+                <td data-label="邮箱"><div class="identity-cell"><span class="monogram"><Mail :size="15" /></span><span><strong>{{ mailbox.address }}</strong><small>{{ mailbox.label || (mailbox.disabled ? '已停用' : '正常') }}</small></span></div></td>
+                <td data-label="域名">{{ mailbox.domain }}</td>
+                <td data-label="所有者" class="muted">{{ mailbox.owner_email || '无主 / 匿名' }}</td>
+                <td data-label="邮件">{{ mailbox.message_count }}</td>
+                <td data-label="到期时间" class="muted">{{ mailbox.expires_at ? formatDate(mailbox.expires_at, { time: false }) : '永久' }}</td>
+                <td data-label="创建时间" class="muted">{{ formatDate(mailbox.created_at, { time: false }) }}</td>
+                <td data-label="操作" class="action-cell"><div class="actions">
                   <button class="btn sm" type="button" @click="openMailboxManage(mailbox)"><Eye :size="13" />管理</button>
                   <button class="icon-button danger-hover" type="button" title="删除邮箱" @click="confirmDeleteMailbox(mailbox)"><Trash2 :size="15" /></button>
                 </div></td>
@@ -1156,20 +1164,20 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 
         <section class="card table-card mailbox-trash-card">
           <div class="panel-head">
-            <div><span class="eyebrow">30-DAY SAFETY NET</span><h2>邮箱回收站</h2><p>管理员、用户和 Telegram 删除的邮箱会在此保留 30 天。恢复前会检查地址冲突与域名状态。</p></div>
+            <div><h2>邮箱回收站</h2><p>管理员、用户和 Telegram 删除的邮箱会在此保留 30 天。恢复前会检查地址冲突与域名状态。</p></div>
             <span class="pill">{{ deletedMailboxTotal }} 个可恢复</span>
           </div>
           <div class="table-scroll"><table class="data-table">
-            <thead><tr><th>邮箱</th><th>所有者</th><th>邮件</th><th>删除时间</th><th>恢复截止</th><th>来源</th><th></th></tr></thead>
+            <thead><tr><th>邮箱</th><th>所有者</th><th>邮件</th><th>删除时间</th><th>恢复截止</th><th>来源</th><th>操作</th></tr></thead>
             <tbody>
               <tr v-for="mailbox in deletedMailboxRows" :key="mailbox.id">
-                <td><div class="identity-cell"><span class="monogram danger"><Trash2 :size="15" /></span><span><strong>{{ mailbox.address }}</strong><small>{{ mailbox.label || '已删除邮箱' }}</small></span></div></td>
-                <td class="muted">{{ mailbox.owner_email || '无主 / Telegram' }}</td>
-                <td>{{ mailbox.message_count }}</td>
-                <td class="muted">{{ formatDate(mailbox.deleted_at) }}</td>
-                <td class="muted">{{ formatDate(mailbox.restore_until, { time: false }) }}</td>
-                <td><span class="pill" :class="mailbox.deleted_by_type === 'admin' ? 'amber' : ''">{{ mailbox.deleted_by_type === 'admin' ? '管理员删除' : mailbox.deleted_by_type === 'telegram' ? 'Telegram 删除' : '用户删除' }}</span><small class="trash-reason">{{ mailbox.deleted_reason === 'admin_delete' ? '后台软删除' : mailbox.deleted_reason === 'telegram_delete' ? 'Bot 主动删除' : '用户主动删除' }}</small></td>
-                <td class="action-cell"><div class="actions"><button class="btn sm" type="button" @click="confirmRestoreMailbox(mailbox)"><RotateCcw :size="13" />恢复</button></div></td>
+                <td data-label="邮箱"><div class="identity-cell"><span class="monogram danger"><Trash2 :size="15" /></span><span><strong>{{ mailbox.address }}</strong><small>{{ mailbox.label || '已删除邮箱' }}</small></span></div></td>
+                <td data-label="所有者" class="muted">{{ mailbox.owner_email || '无主 / Telegram' }}</td>
+                <td data-label="邮件">{{ mailbox.message_count }}</td>
+                <td data-label="删除时间" class="muted">{{ formatDate(mailbox.deleted_at) }}</td>
+                <td data-label="恢复截止" class="muted">{{ formatDate(mailbox.restore_until, { time: false }) }}</td>
+                <td data-label="来源"><span class="pill" :class="mailbox.deleted_by_type === 'admin' ? 'amber' : ''">{{ mailbox.deleted_by_type === 'admin' ? '管理员删除' : mailbox.deleted_by_type === 'telegram' ? 'Telegram 删除' : '用户删除' }}</span><small class="trash-reason">{{ mailbox.deleted_reason === 'admin_delete' ? '后台软删除' : mailbox.deleted_reason === 'telegram_delete' ? 'Bot 主动删除' : '用户主动删除' }}</small></td>
+                <td data-label="操作" class="action-cell"><div class="actions"><button class="btn sm" type="button" @click="confirmRestoreMailbox(mailbox)"><RotateCcw :size="13" />恢复</button></div></td>
               </tr>
             </tbody>
           </table></div>
@@ -1180,7 +1188,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 
       <section v-else-if="activeTab === 'messages'" class="stack">
         <div class="card panel-head admin-panel-head">
-          <div><span class="eyebrow">MAIL CONTROL</span><h2>邮件管控</h2><p>跨邮箱检索所有入站邮件。批量删除会先移入回收站，可在同一页面恢复或永久清理。共 {{ allMailTotal }} 封。</p></div>
+          <div><h2>邮件管控</h2><p>跨邮箱检索所有入站邮件。批量删除会先移入回收站，可在同一页面恢复或永久清理。共 {{ allMailTotal }} 封。</p></div>
           <div class="all-mail-refresh">
             <button class="btn sm" type="button" :disabled="allMailSearching || Boolean(allMailBusy)" @click="loadAllMail()"><RefreshCw :size="15" :class="{ spin: allMailSearching }" />立即刷新</button>
             <label><input v-model="allMailAutoRefresh" type="checkbox" class="switch">自动刷新</label>
@@ -1211,7 +1219,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
           </div>
         </div>
         <div class="card table-card">
-          <div class="panel-head"><div><span class="eyebrow">INBOUND MESSAGES</span><h2>邮件列表</h2><p>勾选邮件后可打包下载、移入回收站、恢复或永久删除。</p></div><Inbox :size="19" /></div>
+          <div class="panel-head"><div><h2>邮件列表</h2><p>勾选邮件后可打包下载、移入回收站、恢复或永久删除。</p></div><Inbox :size="19" /></div>
           <div v-if="selectedAllMailIds.length" class="bulk-toolbar">
             <strong>已选择 {{ selectedAllMailIds.length }} 封</strong>
             <span>回收站内 {{ selectedAllMailTrashCount }} 封 · 正常邮件 {{ selectedAllMailActiveCount }} 封</span>
@@ -1227,16 +1235,16 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
             <thead><tr><th class="check-cell"><input class="row-check" type="checkbox" :checked="allMailPageSelected" aria-label="全选当前页" @change="toggleAllMailPage($event.target.checked)"></th><th>时间</th><th>邮箱</th><th>收件人</th><th>发件人</th><th>主题 / 摘要</th><th>验证码</th><th>文件夹</th><th>附件</th><th>操作</th></tr></thead>
             <tbody>
               <tr v-for="item in allMailRows" :key="item.id">
-                <td class="check-cell"><input class="row-check" type="checkbox" :checked="selectedAllMailIds.includes(item.id)" :aria-label="`选择 ${item.subject || '无主题邮件'}`" @change="toggleAllMailItem(item.id, $event.target.checked)"></td>
-                <td class="muted all-mail-time">{{ formatDate(item.received_at) }}</td>
-                <td><div class="mail-address-cell"><strong>{{ item.mailbox_address }}</strong><small v-if="item.mailbox_deleted_at">邮箱已在回收站</small><small v-else>{{ item.domain }}</small></div></td>
-                <td><div class="mail-address-cell"><strong>{{ recipientsLabel(item.to_addresses) }}</strong></div></td>
-                <td><div class="mail-address-cell"><strong>{{ item.from_name || item.from_address }}</strong><small>{{ item.from_name ? item.from_address : '' }}</small></div></td>
-                <td><div class="mail-subject-cell"><strong>{{ item.subject || '(无主题)' }}</strong><small>{{ item.preview || '无文本摘要' }}</small></div></td>
-                <td><span v-if="item.verification_code" class="mono verification-code">{{ item.verification_code }}</span><span v-else class="muted">—</span></td>
-                <td><span class="pill" :class="item.folder === 'spam' ? 'amber' : item.folder === 'trash' ? 'red' : 'green'">{{ folderLabel(item.folder) }}</span></td>
-                <td>{{ item.attachment_count || 0 }}</td>
-                <td class="action-cell"><div class="actions"><button class="btn sm" type="button" :disabled="allMailBusy === 'open'" @click="openAllMessage(item)"><LoaderCircle v-if="allMailBusy === 'open'" class="spin" :size="13" /><Eye v-else :size="13" />查看</button><button class="icon-button" type="button" title="下载邮件（.eml）" aria-label="下载邮件" :disabled="downloadingAllMail" @click="downloadAllMail(item.id)"><Download :size="15" /></button></div></td>
+                <td data-label="选择" class="check-cell"><input class="row-check" type="checkbox" :checked="selectedAllMailIds.includes(item.id)" :aria-label="`选择 ${item.subject || '无主题邮件'}`" @change="toggleAllMailItem(item.id, $event.target.checked)"></td>
+                <td data-label="时间" class="muted all-mail-time">{{ formatDate(item.received_at) }}</td>
+                <td data-label="邮箱"><div class="mail-address-cell"><strong>{{ item.mailbox_address }}</strong><small v-if="item.mailbox_deleted_at">邮箱已在回收站</small><small v-else>{{ item.domain }}</small></div></td>
+                <td data-label="收件人"><div class="mail-address-cell"><strong>{{ recipientsLabel(item.to_addresses) }}</strong></div></td>
+                <td data-label="发件人"><div class="mail-address-cell"><strong>{{ item.from_name || item.from_address }}</strong><small>{{ item.from_name ? item.from_address : '' }}</small></div></td>
+                <td data-label="主题 / 摘要"><div class="mail-subject-cell"><strong>{{ item.subject || '(无主题)' }}</strong><small>{{ item.preview || '无文本摘要' }}</small></div></td>
+                <td data-label="验证码"><span v-if="item.verification_code" class="mono verification-code">{{ item.verification_code }}</span><span v-else class="muted">—</span></td>
+                <td data-label="文件夹"><span class="pill" :class="item.folder === 'spam' ? 'amber' : item.folder === 'trash' ? 'red' : 'green'">{{ folderLabel(item.folder) }}</span></td>
+                <td data-label="附件">{{ item.attachment_count || 0 }}</td>
+                <td data-label="操作" class="action-cell"><div class="actions"><button class="btn sm" type="button" :disabled="allMailBusy === 'open'" @click="openAllMessage(item)"><LoaderCircle v-if="allMailBusy === 'open'" class="spin" :size="13" /><Eye v-else :size="13" />查看</button><button class="icon-button" type="button" title="下载邮件（.eml）" aria-label="下载邮件" :disabled="downloadingAllMail" @click="downloadAllMail(item.id)"><Download :size="15" /></button></div></td>
               </tr>
             </tbody>
           </table></div>
@@ -1246,7 +1254,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
       </section>
       <section v-else-if="activeTab === 'queue'" class="stack">
         <div class="card panel-head admin-panel-head">
-          <div><span class="eyebrow">DELIVERY QUEUE</span><h2>发件队列</h2><p>系统通过本机 25 端口直投收件方 MX。失败任务会按退避策略自动重试。</p></div>
+          <div><h2>发件队列</h2><p>系统通过本机 25 端口直投收件方 MX。失败任务会按退避策略自动重试。</p></div>
           <form class="inline-form" @submit.prevent="queuePage = 1; loadQueue()">
             <select v-model="queueStatus" class="select"><option value="">全部状态</option><option value="queued">排队中</option><option value="sending">投递中</option><option value="retry">等待重试</option><option value="sent">已发送</option><option value="failed">失败</option></select>
             <button class="btn primary" type="submit">筛选</button>
@@ -1257,13 +1265,13 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
             <thead><tr><th>状态</th><th>发件人 / 收件人</th><th>主题</th><th>尝试</th><th>下次尝试</th><th>最后错误</th><th>操作</th></tr></thead>
             <tbody>
               <tr v-for="item in queueRows" :key="item.id">
-                <td><span class="pill" :class="statusClass(item.status)">{{ statusLabel(item.status) }}</span></td>
-                <td><div class="stack-tight"><strong>{{ item.from_address }}</strong><small class="muted">→ {{ recipientsLabel(item.to_addresses) }}</small></div></td>
-                <td class="subject-cell">{{ item.subject || '(无主题)' }}</td>
-                <td>{{ item.attempts }} / {{ item.max_attempts }}</td>
-                <td class="muted">{{ item.next_attempt_at ? formatDate(item.next_attempt_at) : '—' }}</td>
-                <td class="error-cell">{{ item.last_error || '—' }}</td>
-                <td class="action-cell"><div class="actions">
+                <td data-label="状态"><span class="pill" :class="statusClass(item.status)">{{ statusLabel(item.status) }}</span></td>
+                <td data-label="收发地址"><div class="stack-tight"><strong>{{ item.from_address }}</strong><small class="muted">→ {{ recipientsLabel(item.to_addresses) }}</small></div></td>
+                <td data-label="主题" class="subject-cell">{{ item.subject || '(无主题)' }}</td>
+                <td data-label="尝试" class="attempts">{{ item.attempts }} / {{ item.max_attempts }}</td>
+                <td data-label="下次尝试" class="muted">{{ item.next_attempt_at ? formatDate(item.next_attempt_at) : '—' }}</td>
+                <td data-label="最后错误" :class="item.last_error ? 'error-cell' : 'muted'">{{ item.last_error || '—' }}</td>
+                <td data-label="操作" class="action-cell"><div class="actions">
                   <button v-if="['failed','retry'].includes(item.status)" class="btn sm" type="button" @click="retryQueue(item)"><RotateCcw :size="13" />重试</button>
                   <button v-if="['queued','retry'].includes(item.status)" class="btn sm ghost-danger" type="button" @click="cancelQueue(item)"><X :size="13" />取消</button>
                 </div></td>
@@ -1277,7 +1285,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 
       <section v-else-if="activeTab === 'audit'" class="stack">
         <div class="card panel-head admin-panel-head">
-          <div><span class="eyebrow">AUDIT TRAIL</span><h2>审计日志</h2><p>记录登录、管理、备份、迁移等敏感操作。共 {{ auditTotal }} 条。</p></div>
+          <div><h2>审计日志</h2><p>记录登录、管理、备份、迁移等敏感操作。共 {{ auditTotal }} 条。</p></div>
           <div class="audit-tools">
             <form class="search-form" @submit.prevent="auditPage = 1; loadAudit()"><input v-model.trim="auditSearch" class="input" placeholder="筛选 action，例如 login…" maxlength="100"><button class="btn primary" type="submit">筛选</button></form>
             <div class="inline-form audit-prune">
@@ -1302,48 +1310,52 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 
       <section v-else-if="activeTab === 'settings'" class="stack">
         <form class="settings-grid" @submit.prevent="saveSystem">
-          <section class="card settings-card">
-            <div class="panel-head"><div><span class="eyebrow">GENERAL</span><h2>基础与注册</h2></div><SlidersHorizontal :size="19" /></div>
-            <div class="form-stack">
-              <label class="field"><span>站点名称</span><input v-model.trim="system.app_name" class="input" maxlength="80" required></label>
-              <label class="toggle-row"><span><strong>开放用户注册</strong><small>允许访客创建账户并使用工作台。</small></span><input v-model="system.registration_enabled" type="checkbox" class="switch"></label>
-              <label class="toggle-row"><span><strong>允许匿名临时邮箱</strong><small>访客无需账户即可创建短时邮箱。</small></span><input v-model="system.anonymous_mailbox_enabled" type="checkbox" class="switch"></label>
-              <label class="toggle-row"><span><strong>默认加载远程图片</strong><small>适用于普通邮箱和管理后台。加载远程图片可能让发件方知道邮件已被打开。</small></span><input v-model="system.mail_auto_load_remote_images" type="checkbox" class="switch"></label>
-              <div class="form-grid">
-                <label class="field"><span>临时邮箱有效期（小时）</span><input v-model.number="system.temp_mailbox_ttl_hours" class="input" type="number" min="1" max="720" required></label>
-                <label class="field"><span>单用户邮箱上限</span><input v-model.number="system.max_mailbox_per_user" class="input" type="number" min="1" max="100" required></label>
+          <div class="stack">
+            <section class="card settings-card">
+              <div class="panel-head"><div><h2>基础与注册</h2></div><SlidersHorizontal :size="19" /></div>
+              <div class="form-stack">
+                <label class="field"><span>站点名称</span><input v-model.trim="system.app_name" class="input" maxlength="80" required></label>
+                <label class="toggle-row"><span><strong>开放用户注册</strong><small>允许访客创建账户并使用工作台。</small></span><input v-model="system.registration_enabled" type="checkbox" class="switch"></label>
+                <label class="toggle-row"><span><strong>允许匿名临时邮箱</strong><small>访客无需账户即可创建短时邮箱。</small></span><input v-model="system.anonymous_mailbox_enabled" type="checkbox" class="switch"></label>
+                <label class="toggle-row"><span><strong>默认加载远程图片</strong><small>适用于普通邮箱和管理后台。加载远程图片可能让发件方知道邮件已被打开。</small></span><input v-model="system.mail_auto_load_remote_images" type="checkbox" class="switch"></label>
+                <div class="form-grid">
+                  <label class="field"><span>临时邮箱有效期（小时）</span><input v-model.number="system.temp_mailbox_ttl_hours" class="input" type="number" min="1" max="720" required></label>
+                  <label class="field"><span>单用户邮箱上限</span><input v-model.number="system.max_mailbox_per_user" class="input" type="number" min="1" max="100" required></label>
+                </div>
+                <label class="field"><span>单封邮件大小上限（MB）</span><input v-model.number="system.max_message_size_mb" class="input" type="number" min="1" max="100" required></label>
               </div>
-              <label class="field"><span>单封邮件大小上限（MB）</span><input v-model.number="system.max_message_size_mb" class="input" type="number" min="1" max="100" required></label>
-            </div>
-          </section>
-          <section class="card settings-card">
-            <div class="panel-head"><div><span class="eyebrow">OUTBOUND</span><h2>发信策略</h2></div><Send :size="19" /></div>
-            <div class="form-stack">
-              <label class="toggle-row"><span><strong>启用外发邮件</strong><small>关闭后用户只能收信，无法创建新的发送任务。</small></span><input v-model="system.outbound_enabled" type="checkbox" class="switch"></label>
-              <label class="field"><span>每个邮箱每日发信额度</span><input v-model.number="system.outbound_daily_limit" class="input" type="number" min="1" max="10000" required><small>建议新域名从低额度开始预热，并先完成 SPF、DKIM、DMARC 和 PTR。</small></label>
-              <div class="alert warn"><strong>VPS 发信要求：</strong>服务器 25 端口必须允许出站，公网 IP 需要设置与 SMTP 主机名一致的 PTR。部分云厂商默认封锁 25 端口。</div>
-            </div>
-          </section>
-          <section class="card settings-card">
-            <div class="panel-head"><div><span class="eyebrow">MAILBOX DEFAULTS</span><h2>新建邮箱默认权限</h2></div><ShieldCheck :size="19" /></div>
-            <div class="form-stack">
-              <label class="toggle-row"><span><strong>默认允许收信</strong><small>新建的临时邮箱、永久邮箱和 Telegram 邮箱会自动接收来信。</small></span><input v-model="system.default_mailbox_can_receive" type="checkbox" class="switch"></label>
-              <label class="toggle-row"><span><strong>默认允许发信</strong><small>新建邮箱默认获得发件权限，仍受站点每日发信额度限制。</small></span><input v-model="system.default_mailbox_can_send" type="checkbox" class="switch"></label>
-              <div class="alert">这些选项只影响之后创建的邮箱，不会覆盖现有邮箱权限。创建后仍可在“邮箱”页单独调整。</div>
-            </div>
-          </section>
-          <section class="card settings-card">
-            <div class="panel-head"><div><span class="eyebrow">PRIVATE SITE</span><h2>站点访问保护</h2></div><LockKeyhole :size="19" /></div>
-            <div class="form-stack">
-              <label class="toggle-row"><span><strong>启用私密站点</strong><small>访客会先进入独立密码页，通过后才能访问站点和登录页。不会使用浏览器原生弹窗。</small></span><input v-model="privateSite.enabled" type="checkbox" class="switch"></label>
-              <label class="field"><span>站点访问密码 <span v-if="privateSite.configured" class="pill green">已配置</span></span><input v-model="privateSite.password" class="input" type="password" minlength="8" maxlength="256" autocomplete="new-password" placeholder="留空则保持现有密码"><small>至少 8 位。修改密码会立即注销所有已通过站点密码验证的访问者。</small></label>
-              <div class="alert"><ShieldCheck :size="16" /><span>站点密码只保护页面入口，不替代账户登录。管理员和邮箱账户仍需使用各自密码。</span></div>
-              <small class="muted">无法进入后台时，可在 VPS 运维菜单中重设站点密码或关闭访问保护。</small>
-              <div class="actions"><button class="btn primary" type="button" :disabled="busy === 'private-site'" @click="savePrivateSite"><LoaderCircle v-if="busy === 'private-site'" class="spin" :size="15" /><Save v-else :size="15" />保存访问保护</button></div>
-            </div>
-          </section>
+            </section>
+            <section class="card settings-card">
+              <div class="panel-head"><div><h2>新建邮箱默认权限</h2></div><ShieldCheck :size="19" /></div>
+              <div class="form-stack">
+                <label class="toggle-row"><span><strong>默认允许收信</strong><small>新建的临时邮箱、永久邮箱和 Telegram 邮箱会自动接收来信。</small></span><input v-model="system.default_mailbox_can_receive" type="checkbox" class="switch"></label>
+                <label class="toggle-row"><span><strong>默认允许发信</strong><small>新建邮箱默认获得发件权限，仍受站点每日发信额度限制。</small></span><input v-model="system.default_mailbox_can_send" type="checkbox" class="switch"></label>
+                <div class="alert">这些选项只影响之后创建的邮箱，不会覆盖现有邮箱权限。创建后仍可在“邮箱”页单独调整。</div>
+              </div>
+            </section>
+          </div>
+          <div class="stack">
+            <section class="card settings-card">
+              <div class="panel-head"><div><h2>发信策略</h2></div><Send :size="19" /></div>
+              <div class="form-stack">
+                <label class="toggle-row"><span><strong>启用外发邮件</strong><small>关闭后用户只能收信，无法创建新的发送任务。</small></span><input v-model="system.outbound_enabled" type="checkbox" class="switch"></label>
+                <label class="field"><span>每个邮箱每日发信额度</span><input v-model.number="system.outbound_daily_limit" class="input" type="number" min="1" max="10000" required><small>建议新域名从低额度开始预热，并先完成 SPF、DKIM、DMARC 和 PTR。</small></label>
+                <div class="alert warn"><strong>VPS 发信要求：</strong>服务器 25 端口必须允许出站，公网 IP 需要设置与 SMTP 主机名一致的 PTR。部分云厂商默认封锁 25 端口。</div>
+              </div>
+            </section>
+            <section class="card settings-card">
+              <div class="panel-head"><div><h2>站点访问保护</h2></div><LockKeyhole :size="19" /></div>
+              <div class="form-stack">
+                <label class="toggle-row"><span><strong>启用私密站点</strong><small>访客会先进入独立密码页，通过后才能访问站点和登录页。不会使用浏览器原生弹窗。</small></span><input v-model="privateSite.enabled" type="checkbox" class="switch"></label>
+                <label class="field"><span>站点访问密码 <span v-if="privateSite.configured" class="pill green">已配置</span></span><input v-model="privateSite.password" class="input" type="password" minlength="8" maxlength="256" autocomplete="new-password" placeholder="留空则保持现有密码"><small>至少 8 位。修改密码会立即注销所有已通过站点密码验证的访问者。</small></label>
+                <div class="alert"><ShieldCheck :size="16" /><span>站点密码只保护页面入口，不替代账户登录。管理员和邮箱账户仍需使用各自密码。</span></div>
+                <small class="muted">无法进入后台时，可在 VPS 运维菜单中重设站点密码或关闭访问保护。</small>
+                <div class="actions"><button class="btn primary" type="button" :disabled="busy === 'private-site'" @click="savePrivateSite"><LoaderCircle v-if="busy === 'private-site'" class="spin" :size="15" /><Save v-else :size="15" />保存访问保护</button></div>
+              </div>
+            </section>
+          </div>
           <section class="card settings-card settings-card-wide">
-            <div class="panel-head"><div><span class="eyebrow">AI ASSISTANT</span><h2>OpenAI 兼容助手</h2></div><Sparkles :size="19" /></div>
+            <div class="panel-head"><div><h2>OpenAI 兼容助手</h2></div><Sparkles :size="19" /></div>
             <div class="form-stack">
               <label class="toggle-row"><span><strong>启用 AI 邮件总结</strong><small>Telegram Bot 的 <code>/ai</code> 命令会调用此服务总结邮件，配置只保存在服务器端。</small></span><input v-model="aiSettings.enabled" type="checkbox" class="switch"></label>
               <div class="form-grid">
@@ -1367,7 +1379,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
       <section v-else-if="activeTab === 'telegram'" class="stack">
         <div class="telegram-layout">
           <form class="card settings-card" @submit.prevent="saveTelegram">
-            <div class="panel-head"><div><span class="eyebrow">BOT INTEGRATION</span><h2>Telegram Bot</h2></div><Bot :size="20" /></div>
+            <div class="panel-head"><div><h2>Telegram Bot</h2></div><Bot :size="20" /></div>
             <div class="form-stack">
               <label class="toggle-row"><span><strong>启用 Telegram 通知</strong><small>新邮件、验证码、发信失败等事件可推送到聊天。</small></span><input v-model="telegram.enabled" type="checkbox" class="switch"></label>
               <label class="field"><span>Bot Token <span v-if="telegram.tokenConfigured" class="pill green">已配置</span></span><input v-model.trim="telegram.token" class="input mono" type="password" autocomplete="new-password" placeholder="留空则保持现有 Token"></label>
@@ -1391,7 +1403,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
             </div>
           </form>
           <section class="card command-card">
-            <div class="panel-head"><div><span class="eyebrow">COMMANDS</span><h2>用户可用命令</h2></div><Send :size="19" /></div>
+            <div class="panel-head"><div><h2>用户可用命令</h2></div><Send :size="19" /></div>
             <div class="command-list">
               <div><code>/bind 绑定码</code><span>追加绑定网页生成的邮箱；不会覆盖已有绑定</span></div>
               <div><code>/new [前缀] [12h|7d|permanent]</code><span>按后台默认策略创建；可指定临时有效期或 permanent 创建永久邮箱，并自动绑定当前 Telegram</span></div>
@@ -1417,7 +1429,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
         <div class="alert danger backup-warning"><CircleAlert :size="18" /><span><strong>恢复会覆盖当前数据库，当前会话可能失效。</strong> 导入前会自动创建本地安全快照；快照失败会中止恢复。恢复完成后请重新登录，并建议重启 <code>tempmail-app</code>。</span></div>
         <form class="backup-layout" @submit.prevent="saveBackupSettings">
           <section class="card settings-card">
-            <div class="panel-head"><div><span class="eyebrow">SCHEDULE</span><h2>自动备份</h2></div><DatabaseBackup :size="19" /></div>
+            <div class="panel-head"><div><h2>自动备份</h2></div><DatabaseBackup :size="19" /></div>
             <div class="form-stack">
               <label class="toggle-row"><span><strong>启用定时备份</strong><small>按服务器本地时间自动执行。</small></span><input v-model="backupForm.enabled" type="checkbox" class="switch"></label>
               <div class="form-grid backup-schedule-fields">
@@ -1436,7 +1448,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
             </div>
           </section>
           <section class="card settings-card">
-            <div class="panel-head"><div><span class="eyebrow">WEBDAV</span><h2>异地备份</h2></div><Cloud :size="19" /></div>
+            <div class="panel-head"><div><h2>异地备份</h2></div><Cloud :size="19" /></div>
             <div class="form-stack">
               <label class="field"><span>WebDAV 目录 URL</span><input v-model.trim="backupForm.webdavUrl" class="input mono" type="url" placeholder="https://dav.example.com/tempmail/"><small>仅允许公网地址；默认要求 HTTPS，且不允许重定向。</small></label>
               <div class="form-grid"><label class="field"><span>用户名</span><input v-model.trim="backupForm.webdavUsername" class="input" autocomplete="username"></label><label class="field"><span>密码 <span v-if="backupForm.webdavPasswordConfigured" class="pill green">已配置</span></span><input v-model="backupForm.webdavPassword" class="input" type="password" autocomplete="new-password" placeholder="留空则保持现有密码"></label></div>
@@ -1449,7 +1461,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 
         <section class="card table-card">
           <div class="panel-head backup-panel-head">
-            <div><span class="eyebrow">BACKUP VAULT</span><h2>手动备份与恢复</h2><p>上次备份：{{ backups.lastAt ? formatDate(backups.lastAt) : '尚未执行' }}</p></div>
+            <div><h2>手动备份与恢复</h2><p>上次备份：{{ backups.lastAt ? formatDate(backups.lastAt) : '尚未执行' }}</p></div>
             <div class="actions">
               <button class="btn primary" type="button" :disabled="Boolean(busy)" @click="runBackup('local', true)"><LoaderCircle v-if="busy === 'backup-export'" class="spin" :size="15" /><Download v-else :size="15" />立即导出备份</button>
               <button class="btn" type="button" :disabled="Boolean(busy)" @click="runBackup('local')"><LoaderCircle v-if="busy === 'backup-local'" class="spin" :size="15" /><DatabaseBackup v-else :size="15" />备份到本地</button>
@@ -1482,20 +1494,20 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
         </section>
 
         <section class="card table-card">
-          <div class="panel-head"><div><span class="eyebrow">HISTORY</span><h2>最近备份任务</h2></div></div>
-          <div class="table-scroll"><table class="data-table"><thead><tr><th>状态</th><th>目的地</th><th>文件名</th><th>大小</th><th>完成时间</th><th>错误</th></tr></thead><tbody><tr v-for="job in backups.jobs" :key="job.id"><td><span class="pill" :class="statusClass(job.status)">{{ statusLabel(job.status) }}</span></td><td>{{ statusLabel(job.destination) }}</td><td class="mono">{{ job.filename || '—' }}</td><td>{{ job.size_bytes ? bytes(job.size_bytes) : '—' }}</td><td class="muted">{{ job.completed_at ? formatDate(job.completed_at) : '—' }}</td><td class="error-cell">{{ job.error || '—' }}</td></tr></tbody></table></div>
+          <div class="panel-head"><div><h2>最近备份任务</h2></div></div>
+          <div class="table-scroll"><table class="data-table"><thead><tr><th>状态</th><th>目的地</th><th>文件名</th><th>大小</th><th>完成时间</th><th>错误</th></tr></thead><tbody><tr v-for="job in backups.jobs" :key="job.id"><td data-label="状态"><span class="pill" :class="statusClass(job.status)">{{ statusLabel(job.status) }}</span></td><td data-label="目的地">{{ statusLabel(job.destination) }}</td><td data-label="文件名" class="mono">{{ job.filename || '—' }}</td><td data-label="大小">{{ job.size_bytes ? bytes(job.size_bytes) : '—' }}</td><td data-label="完成时间" class="muted">{{ job.completed_at ? formatDate(job.completed_at) : '—' }}</td><td data-label="错误" :class="job.error ? 'error-cell' : 'muted'">{{ job.error || '—' }}</td></tr></tbody></table></div>
           <EmptyState v-if="!backups.jobs?.length" title="还没有备份任务" text="创建备份后，执行结果会记录在这里。" />
         </section>
       </section>
 
       <section v-else-if="activeTab === 'migration'" class="stack">
         <div class="migration-hero card">
-          <div><span class="eyebrow">IMPORT ASSISTANT</span><h2>从 Cloudflare Temp Email 迁移</h2><p>只迁移邮箱地址、历史收件和已发邮件。旧站的用户、账号权限、密码、密钥与配置不会导入，也不会改动这里已有邮箱的密码。</p></div>
+          <div><h2>从 Cloudflare Temp Email 迁移</h2><p>只迁移邮箱地址、历史收件和已发邮件。旧站的用户、账号权限、密码、密钥与配置不会导入，也不会改动这里已有邮箱的密码。</p></div>
           <div class="migration-logos"><span><Cloud :size="26" /></span><ArrowLeftRight :size="22" /><span><Mail :size="26" /></span></div>
         </div>
         <div class="migration-layout">
           <section class="card settings-card">
-            <div class="panel-head"><div><span class="eyebrow">SOURCE FILE</span><h2>选择迁移文件</h2></div><Upload :size="19" /></div>
+            <div class="panel-head"><div><h2>选择迁移文件</h2></div><Upload :size="19" /></div>
             <div class="form-stack">
               <div class="alert migration-guide">
                 <p><strong>Cloudflare 网页导出</strong></p>
@@ -1512,7 +1524,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
             </div>
           </section>
           <section class="card report-card">
-            <div class="panel-head"><div><span class="eyebrow">MIGRATION REPORT</span><h2>迁移报告</h2></div><CheckCircle2 :size="19" /></div>
+            <div class="panel-head"><div><h2>迁移报告</h2></div><CheckCircle2 :size="19" /></div>
             <template v-if="migrationReport">
               <div class="report-summary"><div><span>文件类型</span><strong>{{ migrationSourceLabel(migrationReport.sourceType) }}</strong></div><div><span>结果</span><strong>{{ migrationReport.dryRun ? '仅预检' : migrationReport.hasFailures ? '有未完成项' : '处理完成' }}</strong></div><div><span>识别域名</span><strong>{{ migrationReport.counts.domains }}</strong></div></div>
               <div class="migration-counts"><div v-for="row in migrationSummary(migrationReport)" :key="row.label"><span>源文件 · {{ row.label }}</span><strong>{{ row.count }}</strong><small>{{ row.detail }}</small><small v-if="row.sourceOnly">{{ row.sourceOnly }}</small></div></div>
@@ -1523,17 +1535,18 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
           </section>
         </div>
         <section class="card table-card">
-          <div class="panel-head"><div><span class="eyebrow">HISTORY</span><h2>最近迁移任务</h2></div></div>
-          <div class="table-scroll"><table class="data-table"><thead><tr><th>状态</th><th>文件</th><th>来源</th><th>创建时间</th><th>完成时间</th></tr></thead><tbody><tr v-for="job in migrationJobs" :key="job.id"><td><span class="pill" :class="job.report?.hasFailures ? 'amber' : statusClass(job.status)">{{ job.report?.hasFailures && job.status === 'completed' ? '有未完成项' : statusLabel(job.status) }}</span></td><td class="mono">{{ job.filename }}</td><td>{{ job.source }}</td><td class="muted">{{ formatDate(job.created_at) }}</td><td class="muted">{{ job.completed_at ? formatDate(job.completed_at) : '—' }}</td></tr></tbody></table></div>
+          <div class="panel-head"><div><h2>最近迁移任务</h2></div></div>
+          <div class="table-scroll"><table class="data-table"><thead><tr><th>状态</th><th>文件</th><th>来源</th><th>创建时间</th><th>完成时间</th></tr></thead><tbody><tr v-for="job in migrationJobs" :key="job.id"><td data-label="状态"><span class="pill" :class="job.report?.hasFailures ? 'amber' : statusClass(job.status)">{{ job.report?.hasFailures && job.status === 'completed' ? '有未完成项' : statusLabel(job.status) }}</span></td><td data-label="文件" class="mono">{{ job.filename }}</td><td data-label="来源">{{ job.source }}</td><td data-label="创建时间" class="muted">{{ formatDate(job.created_at) }}</td><td data-label="完成时间" class="muted">{{ job.completed_at ? formatDate(job.completed_at) : '—' }}</td></tr></tbody></table></div>
           <EmptyState v-if="!migrationJobs.length && !loading" title="还没有迁移记录" text="完成一次预检或导入后，记录会显示在这里。" />
         </section>
       </section>
-    </main>
+      </div>
+    </div>
 
     <BaseModal v-if="selectedAllMessage" wide title="邮件详情" @close="selectedAllMessage = null">
       <div class="admin-message-detail">
         <header class="admin-message-head">
-          <div><span class="eyebrow">ARCHIVED MESSAGE</span><h3>{{ selectedAllMessage.subject || '(无主题)' }}</h3></div>
+          <div><h3>{{ selectedAllMessage.subject || '(无主题)' }}</h3></div>
           <span class="pill" :class="selectedAllMessage.folder === 'spam' ? 'amber' : selectedAllMessage.folder === 'trash' ? 'red' : 'green'">{{ folderLabel(selectedAllMessage.folder) }}</span>
         </header>
         <div class="admin-message-meta">
@@ -1563,7 +1576,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
           <div class="mailbox-admin-identity">
             <span class="mailbox-admin-icon"><Mail :size="21" /></span>
             <div>
-              <span class="eyebrow">MAILBOX CONTROL</span>
+
               <h3>{{ mailboxDetail.address }}</h3>
               <p>{{ mailboxDetail.owner_email || '无主 / 匿名邮箱' }} · @{{ mailboxDetail.domain }}</p>
             </div>
@@ -1583,7 +1596,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
         </div>
 
         <section class="mailbox-admin-settings">
-          <div class="section-title-row"><div><span class="eyebrow">ACCESS & POLICY</span><h3>访问、有效期与收发权限</h3></div><ShieldCheck :size="18" /></div>
+          <div class="section-title-row"><div><h3>访问、有效期与收发权限</h3></div><ShieldCheck :size="18" /></div>
           <div class="form-grid mailbox-access-fields">
             <label class="field"><span>邮箱标签</span><input v-model.trim="mailboxDraft.label" class="input" maxlength="80" placeholder="例如：工作、注册验证"></label>
             <label class="field"><span>重新设置访问密码</span><input v-model="mailboxDraft.password" class="input" type="password" minlength="4" maxlength="128" autocomplete="new-password" placeholder="留空则不修改"><small>重置后该邮箱的现有登录会话会立即失效。</small></label>
@@ -1598,7 +1611,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
         </section>
 
         <section class="mailbox-admin-settings mailbox-bind-panel">
-          <div class="section-title-row"><div><span class="eyebrow">TELEGRAM</span><h3>Telegram 绑定</h3></div><Bot :size="18" /></div>
+          <div class="section-title-row"><div><h3>Telegram 绑定</h3></div><Bot :size="18" /></div>
           <p v-if="!canGenerateAdminBindCode" class="muted">邮箱停用、过期或域名未启用时，无法生成绑定码。</p>
           <template v-else>
             <p class="muted">绑定码 10 分钟内有效，限用一次。持有码的 Telegram 账户可接收此邮箱通知和访问邮件，请勿公开分享。</p>
@@ -1615,7 +1628,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 
         <div class="mailbox-browser">
           <section class="mailbox-browser-list">
-            <div class="panel-head"><div><span class="eyebrow">RECEIVED</span><h3>收件箱浏览</h3></div><Inbox :size="17" /></div>
+            <div class="panel-head"><div><h3>收件箱浏览</h3></div><Inbox :size="17" /></div>
             <div class="mailbox-folder-tabs">
               <button v-for="folder in [{ id: 'inbox', label: '收件箱' }, { id: 'spam', label: '垃圾邮件' }, { id: 'trash', label: '回收站' }, { id: 'starred', label: '星标' }]" :key="folder.id" type="button" :class="{ active: mailboxFolder === folder.id }" @click="loadAdminMailboxMessages(folder.id)">{{ folder.label }}</button>
             </div>
@@ -1630,7 +1643,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
             </div>
             <EmptyState v-else title="这个分类没有邮件" text="切换分类，或等待新邮件到达。" />
 
-            <div class="panel-head sent-heading"><div><span class="eyebrow">SENT</span><h3>发件记录</h3></div><Send :size="17" /></div>
+            <div class="panel-head sent-heading"><div><h3>发件记录</h3></div><Send :size="17" /></div>
             <div v-if="mailboxSent.length" class="admin-sent-list">
               <button v-for="item in mailboxSent" :key="item.id" type="button" :class="{ active: selectedAdminMessageKind === 'sent' && selectedAdminMessage?.id === item.id }" @click="openAdminMessage(item, 'sent')">
                 <span class="admin-mail-row-top"><strong>致 {{ recipientsLabel(item.to_addresses) }}</strong><time>{{ formatDate(item.sent_at || item.created_at) }}</time></span>
@@ -1644,7 +1657,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
           <section class="mailbox-browser-detail">
             <template v-if="selectedAdminMessage">
               <header class="admin-message-head">
-                <div><span class="eyebrow">{{ selectedAdminMessageKind === 'sent' ? 'OUTBOUND MESSAGE' : 'INBOUND MESSAGE' }}</span><h3>{{ selectedAdminMessage.subject || '(无主题)' }}</h3></div>
+                <div><span class="muted small">{{ selectedAdminMessageKind === 'sent' ? '发件详情' : '收件详情' }}</span><h3>{{ selectedAdminMessage.subject || '(无主题)' }}</h3></div>
                 <button class="icon-button" type="button" title="关闭邮件详情" @click="selectedAdminMessage = null"><X :size="16" /></button>
               </header>
               <div class="admin-message-meta">
@@ -1691,7 +1704,15 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
           <p class="muted">同时创建同地址的永久邮箱，继承默认收发权限。用户通过「账户登录」即可使用该邮箱，不受开放注册开关影响。</p>
           <div class="form-grid">
             <label class="field"><span>用户名</span><input v-model.trim="createDraft.prefix" class="input mono" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}" placeholder="例如 alice" required></label>
-            <label class="field"><span>邮箱域名</span><select v-model="createDraft.domain" class="select" required><option value="" disabled>选择启用的域名</option><option v-for="name in createDomains" :key="name" :value="name">{{ name }}</option></select></label>
+            <label class="field">
+              <span>邮箱域名</span>
+              <WrappingSelect :text="createDraft.domain || '选择启用的域名'">
+                <select v-model="createDraft.domain" required aria-label="邮箱域名">
+                  <option value="" disabled>选择启用的域名</option>
+                  <option v-for="name in createDomains" :key="name" :value="name">{{ name }}</option>
+                </select>
+              </WrappingSelect>
+            </label>
           </div>
           <p v-if="createDraft.prefix && createDraft.domain" class="user-mailbox-preview muted">账户和邮箱地址：<code>{{ createDraft.prefix.toLowerCase() }}@{{ createDraft.domain }}</code></p>
           <label class="field"><span>显示名称（可选）</span><input v-model.trim="createDraft.displayName" class="input" maxlength="80"></label>
@@ -1700,7 +1721,15 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
         <template v-else>
           <div class="form-grid">
             <label class="field"><span>邮箱前缀</span><input v-model.trim="createDraft.prefix" class="input mono" maxlength="64" placeholder="example" required><small>以字母或数字开头，允许点、下划线和短横线。</small></label>
-            <label class="field"><span>邮箱域名</span><select v-model="createDraft.domain" class="select" required><option value="" disabled>选择启用的域名</option><option v-for="name in createDomains" :key="name" :value="name">{{ name }}</option></select></label>
+            <label class="field">
+              <span>邮箱域名</span>
+              <WrappingSelect :text="createDraft.domain || '选择启用的域名'">
+                <select v-model="createDraft.domain" required aria-label="邮箱域名">
+                  <option value="" disabled>选择启用的域名</option>
+                  <option v-for="name in createDomains" :key="name" :value="name">{{ name }}</option>
+                </select>
+              </WrappingSelect>
+            </label>
           </div>
           <label class="field"><span>所有者的登录邮箱（可选）</span><input v-model.trim="createDraft.ownerEmail" class="input" type="email" maxlength="254"><small>留空可创建独立邮箱，使用邮箱地址和邮箱密码登录。</small></label>
           <label class="field"><span>备注（可选）</span><input v-model.trim="createDraft.label" class="input" maxlength="80"></label>
@@ -1740,46 +1769,44 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 </template>
 
 <style scoped>
-.admin-shell { max-width: 1480px; margin: 0 auto; padding: 28px clamp(16px, 3vw, 44px) 70px; }
-.admin-hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; padding: 12px 0 24px; border-bottom: 1px solid var(--line); }
-.admin-hero h1 { margin: 4px 0 7px; font-family: var(--serif); font-size: clamp(34px, 5vw, 58px); font-weight: 400; letter-spacing: -.045em; line-height: 1; }
-.admin-hero p { max-width: 720px; margin: 0; color: var(--muted); }
+.admin-navigation { position: sticky; top: calc(var(--post-header) + 16px); min-width: 0; }
+.admin-navigation .admin-menu { display: none; }
 .hero-actions, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.version-pill { padding: 5px 9px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--muted); font: 11px/1.2 "Cascadia Code", Consolas, monospace; }
-.admin-tabs { display: flex; gap: 3px; overflow-x: auto; padding: 12px 0 16px; scrollbar-width: thin; }
-.admin-tabs button { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 7px; padding: 8px 11px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--muted); font-size: 12px; cursor: pointer; }
-.admin-tabs button:hover { background: var(--surface-2); color: var(--ink); }
-.admin-tabs button.active { border-color: var(--line); background: var(--surface); color: var(--primary); box-shadow: var(--shadow-tight); }
-.admin-loading { display: flex; align-items: center; justify-content: center; gap: 9px; min-height: 160px; color: var(--muted); }
-.admin-content { min-height: 320px; }
-.stat-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
-.stat-card { position: relative; min-height: 142px; padding: 16px; display: flex; flex-direction: column; border-top: 2px solid var(--primary); }
-.stat-card.alert { border-top-color: var(--coral); }
-.stat-card > span { margin-top: 14px; color: var(--muted); font-size: 11px; }
-.stat-card > strong { margin: 2px 0 auto; font-family: var(--serif); font-size: clamp(25px, 3vw, 38px); font-weight: 400; line-height: 1.1; }
-.stat-card > small { color: var(--faint); font-size: 10px; }
-.stat-icon { width: 32px; height: 32px; display: grid; place-items: center; border-radius: 8px; background: var(--primary-soft); color: var(--primary); }
-.overview-grid { display: grid; grid-template-columns: 1.08fr 1fr; gap: 16px; }
-.panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; }
-.panel-head h2 { margin: 3px 0 0; font-family: var(--serif); font-size: 24px; font-weight: 400; letter-spacing: -.02em; }
-.panel-head p { margin: 5px 0 0; color: var(--muted); font-size: 12px; }
-.admin-panel-head { align-items: center; }
-.audit-list { margin-top: 15px; }
+.version-pill { font-size: var(--font-control); color: var(--muted); margin-right: 6px; }
+.admin-loading { display: flex; align-items: center; gap: 9px; padding: 10px 0; color: var(--muted); }
+.admin-content { min-width: 0; }
+.stat-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.stat-card { padding: 18px 20px; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 10px; }
+.stat-card.alert { border: 1px solid var(--coral); background: var(--coral-soft); }
+.stat-card.alert :is(.stat-icon, strong) { color: var(--coral); }
+.stat-card > span { color: var(--ink-soft); font-size: var(--font-label); font-weight: 500; }
+.stat-card > strong { grid-column: 1 / -1; font-size: clamp(26px, 2.3vw, 36px); font-weight: 700; line-height: 1.3; font-variant-numeric: tabular-nums; }
+.stat-card > small { grid-column: 1 / -1; color: var(--muted); font-size: var(--font-control); }
+.stat-icon { grid-column: 2; grid-row: 1; display: grid; color: var(--muted); }
+.overview-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 16px; align-items: start; }
+.panel-head { align-items: flex-start; gap: 14px; }
+.panel-head > div { min-width: 0; }
+.inline-form .btn, .search-form .btn, .all-mail-filter-actions .btn, .catchall-controls .btn { min-height: 46px; }
+.panel-head h2 { margin: 0; font-size: 20px; line-height: 1.5; }
+.panel-head p { margin: 5px 0 0; color: var(--muted); font-size: var(--font-control); }
+.admin-panel-head { align-items: center; flex-wrap: wrap; }
+.overview-grid .panel-head { padding: 0 0 14px; align-items: center; }
+.overview-grid .panel-head svg { color: var(--muted); }
+.audit-row:first-child { border-top: 0; }
 .audit-row { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 11px 0; border-top: 1px solid var(--line-soft); }
-.audit-row small { display: block; margin-top: 2px; color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
-.audit-row time { color: var(--faint); font-size: 10px; white-space: nowrap; }
+.audit-row small { display: block; margin-top: 2px; color: var(--muted); font-size: var(--font-caption); overflow-wrap: anywhere; }
+.audit-row time { color: var(--faint); font-size: var(--font-caption); white-space: nowrap; }
 .audit-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--primary); box-shadow: 0 0 0 4px var(--primary-soft); }
 .quick-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 15px; }
 .quick-action { display: flex; align-items: flex-start; gap: 10px; padding: 13px; border: 1px solid var(--line-soft); border-radius: 9px; background: var(--surface-2); color: var(--ink); text-align: left; cursor: pointer; }
 .quick-action:hover { border-color: var(--primary); background: var(--primary-soft); }
 .quick-action > svg { flex: 0 0 auto; margin-top: 2px; color: var(--primary); }
 .quick-action strong, .quick-action small { display: block; }
-.quick-action strong, .quick-action small { display: block; }
-.quick-action strong { font-size: 12px; }
-.quick-action small { margin-top: 3px; color: var(--muted); font-size: 10px; line-height: 1.45; }
+.quick-action strong { font-size: var(--font-control); }
+.quick-action small { margin-top: 3px; color: var(--muted); font-size: var(--font-caption); line-height: 1.45; }
 .admin-note { display: flex; gap: 9px; align-items: flex-start; margin-top: 14px; padding: 10px 12px; border-radius: 8px; background: var(--blue-soft); color: var(--ink-soft); }
 .admin-note svg { flex: 0 0 auto; margin-top: 2px; color: var(--blue); }
-.admin-note p { margin: 0; font-size: 11px; line-height: 1.6; }
+.admin-note p { margin: 0; font-size: var(--font-control); line-height: 1.6; }
 .search-form, .inline-form { display: flex; align-items: center; gap: 7px; }
 .search-form .input { width: min(260px, 38vw); }
 .inline-form .input { width: min(250px, 34vw); }
@@ -1787,49 +1814,64 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .inline-form .btn { flex: 0 0 auto; white-space: nowrap; }
 .table-card { padding: 0; overflow: hidden; }
 .table-scroll { width: 100%; overflow-x: auto; }
-.data-table { width: 100%; border-collapse: collapse; font-size: 11px; }
-.data-table th { padding: 11px 13px; border-bottom: 1px solid var(--line); background: var(--surface-2); color: var(--muted); font-size: 10px; font-weight: 600; text-align: left; white-space: nowrap; }
-.data-table td { padding: 12px 13px; border-bottom: 1px solid var(--line-soft); vertical-align: middle; }
-.data-table tbody tr:last-child td { border-bottom: 0; }
-.data-table tbody tr:hover { background: var(--surface-2); }
-.data-table td.action-cell { text-align: right; white-space: nowrap; }
-.data-table .action-cell .actions { justify-content: flex-end; }
+.table-scroll .data-table { font-size: var(--font-control); }
+.data-table th { padding: 12px; font-size: var(--font-caption); letter-spacing: normal; font-weight: 600; }
+.data-table td { overflow-wrap: anywhere; line-height: 1.55; }
+.data-table:has(.action-cell) th:last-child { text-align: right; }
+.data-table td.action-cell { text-align: right; }
+.action-cell .actions { flex-wrap: nowrap; justify-content: flex-end; white-space: nowrap; }
+.action-cell .actions .btn { white-space: nowrap; }
+.data-table .stack-tight { min-width: 172px; }
+.data-table .attempts, .data-table td .pill { white-space: nowrap; }
+@media (min-width: 801px) {
+  .data-table { border-collapse: separate; border-spacing: 0; }
+  .data-table td.action-cell { width: 1%; }
+  .data-table:has(.action-cell) th:last-child, .data-table td.action-cell { position: sticky; right: 0; z-index: 1; }
+  .data-table td.action-cell { background: var(--surface); }
+  .data-table tr:hover td.action-cell { background: var(--surface-2); }
+  .data-table td, .data-table th { padding-inline: 10px; }
+  .data-table .mail-address-cell { min-width: 130px; }
+  .data-table .mail-subject-cell { min-width: 210px; }
+  .data-table .error-cell { min-width: 120px; max-width: 165px; }
+  .data-table .all-mail-time { white-space: normal; }
+}
+.data-table .muted { font-size: var(--font-caption); }
 .identity-cell { display: flex; align-items: center; gap: 9px; min-width: 170px; }
 .identity-cell > span:last-child { min-width: 0; }
 .identity-cell strong, .identity-cell small { display: block; overflow-wrap: anywhere; }
-.identity-cell small { margin-top: 2px; color: var(--muted); font-size: 10px; }
-.monogram { flex: 0 0 auto; width: 30px; height: 30px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 50%; background: var(--surface-2); color: var(--primary); font-family: var(--serif); font-size: 14px; }
+.identity-cell small { margin-top: 2px; color: var(--muted); font-size: var(--font-caption); }
+.monogram { flex: 0 0 auto; width: 30px; height: 30px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 50%; background: var(--surface-2); color: var(--primary); font-size: 14px; }
 .monogram.danger { color: var(--coral); background: var(--coral-soft, color-mix(in srgb, var(--coral) 10%, var(--surface))); }
-.mailbox-trash-card { border-top: 2px solid color-mix(in srgb, var(--coral) 48%, var(--line)); }
-.trash-reason { display: block; margin-top: 3px; color: var(--muted); font-size: 9px; white-space: nowrap; }
-.pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px; padding: 12px 16px; border-top: 1px solid var(--line); background: var(--surface-2); color: var(--muted); font-size: 11px; }
+
+.trash-reason { display: block; margin-top: 3px; color: var(--muted); font-size: var(--font-caption); white-space: nowrap; }
+.pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px; padding: 12px 16px; border-top: 1px solid var(--line); background: var(--surface-2); color: var(--muted); font-size: var(--font-control); }
 .pager .btn { display: inline-flex; align-items: center; gap: 3px; }
 .domain-card { padding: 0; overflow: hidden; }
 .domain-summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 18px; }
 .domain-title { display: flex; align-items: center; gap: 11px; min-width: 0; }
 .domain-title > div { min-width: 0; }
-.domain-title strong { display: block; margin-bottom: 5px; font-family: var(--serif); font-size: 20px; font-weight: 400; overflow-wrap: anywhere; }
+.domain-title strong { display: block; margin-bottom: 5px; font-size: 20px; font-weight: 700; overflow-wrap: anywhere; }
 .domain-icon { flex: 0 0 auto; width: 38px; height: 38px; display: grid; place-items: center; border-radius: 10px; background: var(--primary-soft); color: var(--primary); }
 .domain-details { padding: 18px; border-top: 1px solid var(--line); background: var(--surface-2); }
 .catchall-panel { margin-bottom: 18px; padding: 15px; display: grid; gap: 12px; border: 1px solid color-mix(in srgb, var(--primary) 28%, var(--line)); border-radius: 10px; background: var(--surface); }
-.catchall-panel h3 { margin: 3px 0 0; font-family: var(--serif); font-size: 19px; font-weight: 400; }
-.catchall-panel p { margin: 4px 0 0; color: var(--muted); font-size: 10px; line-height: 1.6; }
+.catchall-panel h3 { margin: 3px 0 0; font-size: 19px; font-weight: 700; }
+.catchall-panel p { margin: 4px 0 0; color: var(--muted); font-size: var(--font-caption); line-height: 1.6; }
 .catchall-controls { display: flex; align-items: center; gap: 8px; }
-.catchall-controls .select { width: min(420px, 100%); }
-.catchall-loading { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 10px; }
-.catchall-empty { color: var(--amber); font-size: 10px; }
+.catchall-controls .catchall-picker { width: min(420px, 100%); }
+.catchall-loading { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: var(--font-caption); }
+.catchall-empty { color: var(--amber); font-size: var(--font-caption); }
 .section-title-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 12px; }
-.section-title-row h3 { margin: 2px 0 0; font-family: var(--serif); font-size: 18px; font-weight: 400; }
+.section-title-row h3 { margin: 2px 0 0; font-size: 18px; font-weight: 700; }
 .dns-list { display: grid; gap: 7px; }
 .dns-row { display: grid; grid-template-columns: 74px minmax(100px, .7fr) minmax(240px, 2fr) 36px; align-items: center; gap: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
 .dns-type { justify-self: start; padding: 4px 7px; border-radius: 5px; background: var(--ink); color: var(--surface); font: 10px/1.4 "Cascadia Code", Consolas, monospace; }
-.dns-name small, .dns-value small { display: block; margin-bottom: 3px; color: var(--faint); font-size: 9px; text-transform: uppercase; letter-spacing: .08em; }
-.dns-row code { font-family: "Cascadia Code", Consolas, monospace; font-size: 10px; overflow-wrap: anywhere; }
-.dns-note { display: block; margin-top: 3px; color: var(--amber); font-size: 10px; }
+.dns-name small, .dns-value small { display: block; margin-bottom: 3px; color: var(--faint); font-size: var(--font-caption); text-transform: uppercase; letter-spacing: .08em; }
+.dns-row code { font-family: "Cascadia Code", Consolas, monospace; font-size: var(--font-caption); overflow-wrap: anywhere; }
+.dns-note { display: block; margin-top: 3px; color: var(--amber); font-size: var(--font-caption); }
 .alert code { font-family: "Cascadia Code", Consolas, monospace; }
 .stack-tight { display: grid; gap: 2px; }
 .subject-cell { min-width: 150px; max-width: 260px; overflow-wrap: anywhere; }
-.error-cell { max-width: 240px; color: var(--coral); font-size: 10px; overflow-wrap: anywhere; }
+.error-cell { max-width: 240px; color: var(--coral); font-size: var(--font-caption); overflow-wrap: anywhere; }
 .ghost-danger { color: var(--coral); }
 .danger-hover:hover { color: var(--coral); border-color: var(--coral); }
 .audit-table-card { overflow: hidden; }
@@ -1838,49 +1880,46 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .audit-event:last-child { border-bottom: 0; }
 .audit-event-icon { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 50%; background: var(--surface-2); color: var(--muted); }
 .audit-event-main strong { font: 11px/1.4 "Cascadia Code", Consolas, monospace; }
-.audit-event-main p { margin: 2px 0 0; color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
-.audit-event-meta { display: grid; justify-items: end; gap: 3px; color: var(--faint); font-size: 9px; }
+.audit-event-main p { margin: 2px 0 0; color: var(--muted); font-size: var(--font-caption); overflow-wrap: anywhere; }
+.audit-event-meta { display: grid; justify-items: end; gap: 3px; color: var(--faint); font-size: var(--font-caption); }
 .audit-event-meta code { font-family: "Cascadia Code", Consolas, monospace; }
-.settings-grid, .backup-layout, .telegram-layout, .migration-layout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: stretch; }
-.settings-card, .command-card, .report-card { min-width: 0; padding: 0; display: flex; flex-direction: column; align-self: stretch; overflow: hidden; }
+.settings-grid, .backup-layout, .telegram-layout, .migration-layout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+.settings-card, .command-card, .report-card { min-width: 0; padding: 0; display: flex; flex-direction: column; align-self: start; overflow: hidden; }
 .settings-card-wide { grid-column: 1 / -1; }
 .backup-vault, .migration-hero { padding: 20px; align-self: start; }
 .overview-grid > .card, .empty-card { padding: 18px 20px; }
 .admin-content > .stack > .card.panel-head { padding: 17px 20px; }
 .table-card > .panel-head { padding: 17px 18px; border-bottom: 1px solid var(--line-soft); }
 .settings-actions { grid-column: 1 / -1; display: flex; justify-content: flex-end; }
-.form-stack { display: grid; gap: 14px; margin-top: 16px; }
-.settings-card > .form-stack { flex: 1; margin-top: 0; padding: 20px; align-content: start; }
+.form-stack { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; margin-top: 16px; }
+.settings-card > .form-stack { margin-top: 0; padding: 20px; align-content: start; }
 .backup-schedule-fields { align-items: start; row-gap: 7px; }
 .backup-schedule-fields .field { min-width: 0; }
 .backup-schedule-fields .input, .backup-schedule-fields .select { height: 44px; min-width: 0; }
 .backup-schedule-fields .select { background-position: calc(100% - 16px) 50%, calc(100% - 11px) 50%; }
-.backup-retention-note { grid-column: 2; color: var(--muted); font-size: 12px; line-height: 1.55; }
+.backup-retention-note { grid-column: 2; color: var(--muted); font-size: var(--font-control); line-height: 1.55; }
 @media (max-width: 740px) {
   .backup-schedule-fields { grid-template-columns: minmax(0, 1fr); }
   .backup-schedule-fields .field + .field { margin-top: 7px; }
   .backup-retention-note { grid-column: 1; }
 }
-.field { display: grid; gap: 6px; color: var(--ink-soft); font-size: 11px; }
+.field { display: grid; gap: 6px; color: var(--ink-soft); font-size: var(--font-control); }
 .field > span { display: flex; align-items: center; gap: 7px; font-weight: 600; }
-.field small { color: var(--muted); font-size: 10px; line-height: 1.5; }
-.paired-fields { align-items: stretch; }
-.paired-fields > .field { height: 100%; grid-template-rows: auto 40px minmax(36px, auto); align-content: start; }
-.paired-fields > .field > .input { height: 40px; min-height: 40px; }
-.paired-fields > .field small { align-self: start; }
+.field small { color: var(--muted); font-size: var(--font-caption); line-height: 1.5; }
+.paired-fields { align-items: start; }
+.paired-fields > .field { grid-template-rows: auto auto auto; }
 .toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 11px 0; border-top: 1px solid var(--line-soft); border-bottom: 1px solid var(--line-soft); }
 .toggle-row strong, .toggle-row small { display: block; }
-.toggle-row strong { font-size: 11px; }
-.toggle-row small { margin-top: 2px; color: var(--muted); font-size: 10px; line-height: 1.5; }
+.toggle-row strong { font-size: var(--font-control); }
+.toggle-row small { margin-top: 2px; color: var(--muted); font-size: var(--font-caption); line-height: 1.5; }
 .switch { width: 38px; height: 21px; flex: 0 0 auto; appearance: none; border: 1px solid var(--line); border-radius: 999px; background: var(--surface-3); cursor: pointer; transition: .2s ease; }
 .switch::after { content: ""; display: block; width: 15px; height: 15px; margin: 2px; border-radius: 50%; background: var(--surface); box-shadow: 0 1px 4px rgba(0,0,0,.18); transition: .2s ease; }
 .switch:checked { border-color: var(--primary); background: var(--primary); }
 .switch:checked::after { transform: translateX(17px); }
-.command-card { align-self: stretch; }
 .command-list { display: grid; margin-top: 0; padding: 0 20px; border-top: 1px solid var(--line-soft); }
 .command-list > div { display: grid; grid-template-columns: minmax(150px, .8fr) 1fr; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line-soft); }
-.command-list code { color: var(--primary); font: 12px/1.55 "Cascadia Code", Consolas, monospace; overflow-wrap: anywhere; }
-.command-list span { color: var(--muted); font-size: 12px; }
+.command-list code { color: var(--primary); font: 13px/1.55 "Cascadia Code", Consolas, monospace; overflow-wrap: anywhere; }
+.command-list span { color: var(--muted); font-size: var(--font-control); }
 .command-card .admin-note { margin: 14px 20px 20px; }
 .backup-warning, .backup-restore-alert { display: grid; grid-template-columns: 20px minmax(0, 1fr); align-items: start; gap: 10px; line-height: 1.65; }
 .backup-warning svg, .backup-restore-alert svg { margin-top: 2px; }
@@ -1894,12 +1933,12 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .backup-list-toolbar label { display: flex; align-items: center; gap: 8px; }
 .backup-item { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: center; gap: 9px; padding: 10px 0; border-bottom: 1px solid var(--line-soft); }
 .backup-item strong, .backup-item small { display: block; }
-.backup-item strong { font: 12px/1.45 "Cascadia Code", Consolas, monospace; overflow-wrap: anywhere; }
-.backup-item small { margin-top: 3px; color: var(--muted); font-size: 12px; }
+.backup-item strong { font: 13px/1.45 "Cascadia Code", Consolas, monospace; overflow-wrap: anywhere; }
+.backup-item small { margin-top: 3px; color: var(--muted); font-size: var(--font-control); }
 .upload-btn { cursor: pointer; }
 .migration-hero { display: flex; align-items: center; justify-content: space-between; gap: 20px; border-left: 3px solid var(--primary); }
-.migration-hero h2 { margin: 3px 0 7px; font-family: var(--serif); font-size: 27px; font-weight: 400; }
-.migration-hero p { max-width: 820px; margin: 0; color: var(--muted); font-size: 12px; }
+.migration-hero h2 { margin: 3px 0 7px; font-size: 27px; font-weight: 700; }
+.migration-hero p { max-width: 820px; margin: 0; color: var(--muted); font-size: var(--font-control); }
 .migration-guide p { margin: 0; }
 .migration-guide p + p { margin-top: 4px; }
 .migration-logos { display: flex; align-items: center; gap: 10px; color: var(--primary); }
@@ -1907,66 +1946,43 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .file-drop { display: grid; place-items: center; gap: 5px; padding: 30px 16px; border: 1px dashed var(--line); border-radius: 10px; background: var(--surface-2); color: var(--muted); text-align: center; cursor: pointer; }
 .file-drop:hover { border-color: var(--primary); background: var(--primary-soft); }
 .file-drop svg { color: var(--primary); }
-.file-drop strong { color: var(--ink); font-size: 12px; }
-.file-drop span { font-size: 10px; }
-.report-card { align-self: stretch; }
+.file-drop strong { color: var(--ink); font-size: var(--font-control); }
+.file-drop span { font-size: var(--font-caption); }
 .report-summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 14px 20px 0; }
 .report-summary > div { padding: 10px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--surface-2); }
 .report-summary span, .report-summary strong { display: block; }
-.report-summary span { color: var(--muted); font-size: 9px; }
-.report-summary strong { margin-top: 3px; font-size: 12px; overflow-wrap: anywhere; }
+.report-summary span { color: var(--muted); font-size: var(--font-caption); }
+.report-summary strong { margin-top: 3px; font-size: var(--font-control); overflow-wrap: anywhere; }
 .migration-counts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 10px 20px 16px; }
 .migration-counts > div { padding: 10px; border-bottom: 2px solid var(--primary); background: var(--surface-2); }
 .migration-counts span, .migration-counts strong, .migration-counts small { display: block; }
-.migration-counts span { color: var(--muted); font-size: 9px; }
-.migration-counts strong { font-family: var(--serif); font-size: 24px; font-weight: 400; }
-.migration-counts small { color: var(--faint); font-size: 9px; }
+.migration-counts span { color: var(--muted); font-size: var(--font-caption); }
+.migration-counts strong { font-size: 24px; font-weight: 700; }
+.migration-counts small { color: var(--faint); font-size: var(--font-caption); }
 .report-list { margin: 14px 20px 0; }
 .report-card > .report-list:last-child { margin-bottom: 20px; }
 .report-card > .empty-state { margin: 14px 20px 20px; min-height: 250px; }
-.report-list h3 { margin: 0 0 7px; font-family: var(--serif); font-size: 16px; font-weight: 400; }
-.report-list p { display: flex; gap: 7px; margin: 5px 0; color: var(--amber); font-size: 10px; line-height: 1.5; }
+.report-list h3 { margin: 0 0 7px; font-size: 16px; font-weight: 700; }
+.report-list p { display: flex; gap: 7px; margin: 5px 0; color: var(--amber); font-size: var(--font-caption); line-height: 1.5; }
 .report-list p svg { flex: 0 0 auto; margin-top: 1px; }
 .report-list.errors p { color: var(--coral); }
 .audit-tools { display: grid; justify-items: end; gap: 8px; }
 .audit-prune .input { width: 92px; }
-.settings-card .alert { display: flex; align-items: flex-start; gap: 8px; }
+.settings-card .alert:has(> svg) { display: flex; align-items: flex-start; gap: 8px; }
 .settings-card .alert svg { flex: 0 0 auto; margin-top: 2px; }
-.admin-shell .panel-head p { font-size: 13px; line-height: 1.55; }
-.admin-shell .field { gap: 7px; font-size: 13px; }
-.admin-shell .field > span { font-size: 13px; }
-.admin-shell .field small, .admin-shell .toggle-row small { font-size: 12px; line-height: 1.55; }
-.admin-shell .toggle-row strong { font-size: 13px; }
-.admin-shell .toggle-row { gap: 16px; padding: 12px 0; }
-.admin-shell .input, .admin-shell .select, .admin-shell .textarea { font-size: 14px; }
-.admin-shell .input:not(.textarea), .admin-shell .select { min-height: 44px; }
-.admin-shell .alert { font-size: 13px; }
-.admin-shell .admin-note p { font-size: 12px; line-height: 1.65; }
-.admin-shell .data-table { font-size: 12px; }
-.admin-shell .data-table th { font-size: 11px; }
-.admin-shell .identity-cell small, .admin-shell .trash-reason { font-size: 11px; }
-.admin-shell .audit-event-main strong { font-size: 12px; }
-.admin-shell .audit-event-main p, .admin-shell .audit-event-meta { font-size: 11px; }
-.admin-shell .catchall-panel p, .admin-shell .catchall-loading, .admin-shell .catchall-empty, .admin-shell .dns-note { font-size: 11px; }
-.admin-shell .dns-row code, .admin-shell .dns-type, .admin-shell .dns-name small, .admin-shell .dns-value small { font-size: 11px; }
-.admin-shell .report-list p, .admin-shell .report-summary span, .admin-shell .migration-counts span, .admin-shell .migration-counts small { font-size: 11px; }
-.admin-shell .mailbox-admin-identity p, .admin-shell .mailbox-admin-stats span, .admin-shell .mailbox-admin-stats small { font-size: 11px; }
-.admin-shell .admin-mail-row-top strong, .admin-shell .admin-message-meta strong { font-size: 11px; }
-.admin-shell .admin-mail-subject { font-size: 12px; }
-.admin-shell .admin-mail-preview, .admin-shell .admin-mail-row-top time, .admin-shell .browser-empty, .admin-shell .browser-placeholder p { font-size: 11px; }
 .mailbox-admin { display: grid; gap: 16px; }
 .mailbox-admin-hero { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding-bottom: 15px; border-bottom: 1px solid var(--line); }
 .mailbox-admin-identity { min-width: 0; display: flex; align-items: center; gap: 12px; }
 .mailbox-admin-icon { flex: 0 0 auto; width: 46px; height: 46px; display: grid; place-items: center; border-radius: 12px; color: var(--primary); background: var(--primary-soft); }
-.mailbox-admin-identity h3 { margin: 3px 0 4px; font-family: var(--serif); font-size: 25px; font-weight: 400; overflow-wrap: anywhere; }
-.mailbox-admin-identity p { margin: 0; color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
+.mailbox-admin-identity h3 { margin: 3px 0 4px; font-size: 25px; font-weight: 700; overflow-wrap: anywhere; }
+.mailbox-admin-identity p { margin: 0; color: var(--muted); font-size: var(--font-caption); overflow-wrap: anywhere; }
 .mailbox-admin-badges { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
 .mailbox-admin-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .mailbox-admin-stats > div { padding: 11px 12px; border: 1px solid var(--line-soft); border-radius: 9px; background: var(--surface-2); }
 .mailbox-admin-stats span, .mailbox-admin-stats strong, .mailbox-admin-stats small { display: block; }
-.mailbox-admin-stats span { color: var(--muted); font-size: 9px; }
-.mailbox-admin-stats strong { margin: 2px 0; font-family: var(--serif); font-size: 24px; font-weight: 400; }
-.mailbox-admin-stats small { color: var(--faint); font-size: 9px; }
+.mailbox-admin-stats span { color: var(--muted); font-size: var(--font-caption); }
+.mailbox-admin-stats strong { margin: 2px 0; font-size: 24px; font-weight: 700; }
+.mailbox-admin-stats small { color: var(--faint); font-size: var(--font-caption); }
 .mailbox-admin-settings { padding: 15px; border: 1px solid var(--line); border-radius: 11px; background: var(--surface-2); }
 .mailbox-access-fields { align-items: start; }
 .mailbox-access-fields .field > :first-child { line-height: 1.5; }
@@ -1982,24 +1998,24 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .mailbox-browser-list, .mailbox-browser-detail { min-width: 0; border: 1px solid var(--line); border-radius: 11px; background: var(--surface); overflow: hidden; }
 .mailbox-browser-list { display: flex; flex-direction: column; }
 .mailbox-browser-list > .panel-head, .admin-message-head { padding: 13px 14px; }
-.mailbox-browser-list .panel-head h3, .admin-message-head h3 { margin: 2px 0 0; font-family: var(--serif); font-size: 19px; font-weight: 400; }
-.mailbox-folder-tabs { display: flex; gap: 4px; padding: 9px 10px; overflow-x: auto; border-bottom: 1px solid var(--line-soft); background: var(--surface-2); }
-.mailbox-folder-tabs button { flex: 0 0 auto; padding: 5px 8px; border: 0; border-radius: 5px; background: transparent; color: var(--muted); font-size: 9px; }
+.mailbox-browser-list .panel-head h3, .admin-message-head h3 { margin: 2px 0 0; font-size: 19px; font-weight: 700; }
+.mailbox-folder-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 9px 10px; overflow-x: auto; border-bottom: 1px solid var(--line-soft); background: var(--surface-2); }
+.mailbox-folder-tabs button { flex: 0 0 auto; padding: 5px 8px; border: 0; border-radius: 5px; background: transparent; color: var(--muted); font-size: var(--font-caption); }
 .mailbox-folder-tabs button.active { color: var(--primary); background: var(--surface); box-shadow: var(--shadow-tight); }
-.browser-loading { min-height: 160px; display: flex; align-items: center; justify-content: center; gap: 7px; color: var(--muted); font-size: 10px; }
+.browser-loading { min-height: 160px; display: flex; align-items: center; justify-content: center; gap: 7px; color: var(--muted); font-size: var(--font-caption); }
 .admin-mail-list, .admin-sent-list { max-height: 255px; overflow: auto; }
 .admin-mail-list button, .admin-sent-list button { width: 100%; padding: 10px 12px; display: grid; gap: 4px; border: 0; border-bottom: 1px solid var(--line-soft); background: transparent; color: var(--ink); text-align: left; }
 .admin-mail-list button:hover, .admin-sent-list button:hover { background: var(--surface-2); }
 .admin-mail-list button.active, .admin-sent-list button.active { background: var(--primary-soft); box-shadow: inset 3px 0 var(--primary); }
 .admin-mail-list button.unread .admin-mail-subject { font-weight: 800; }
 .admin-mail-row-top { min-width: 0; display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-.admin-mail-row-top strong { min-width: 0; overflow: hidden; color: var(--ink-soft); font-size: 10px; white-space: nowrap; text-overflow: ellipsis; }
-.admin-mail-row-top time { flex: 0 0 auto; color: var(--faint); font-size: 8px; }
-.admin-mail-subject { overflow: hidden; font-size: 11px; white-space: nowrap; text-overflow: ellipsis; }
-.admin-mail-preview { overflow: hidden; color: var(--muted); font-size: 9px; white-space: nowrap; text-overflow: ellipsis; }
+.admin-mail-row-top strong { min-width: 0; overflow: hidden; color: var(--ink-soft); font-size: var(--font-caption); white-space: nowrap; text-overflow: ellipsis; }
+.admin-mail-row-top time { flex: 0 0 auto; color: var(--faint); font-size: var(--font-caption); }
+.admin-mail-subject { overflow: hidden; font-size: var(--font-control); white-space: nowrap; text-overflow: ellipsis; }
+.admin-mail-preview { overflow: hidden; color: var(--muted); font-size: var(--font-caption); white-space: nowrap; text-overflow: ellipsis; }
 .admin-mail-badges { display: flex; flex-wrap: wrap; gap: 4px; }
 .sent-heading { margin-top: auto; border-top: 1px solid var(--line); }
-.browser-empty { margin: 0; padding: 16px; color: var(--muted); font-size: 10px; }
+.browser-empty { margin: 0; padding: 16px; color: var(--muted); font-size: var(--font-caption); }
 .mailbox-browser-detail { max-height: 620px; overflow: auto; }
 .admin-message-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--line); }
 .admin-message-head > div { min-width: 0; }
@@ -2007,63 +2023,62 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .admin-message-meta { display: grid; gap: 0; padding: 4px 14px; border-bottom: 1px solid var(--line-soft); background: var(--surface-2); }
 .admin-message-meta > div { padding: 8px 0; display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 10px; border-bottom: 1px solid var(--line-soft); }
 .admin-message-meta > div:last-child { border-bottom: 0; }
-.admin-message-meta span { color: var(--muted); font-size: 9px; }
-.admin-message-meta strong { min-width: 0; font-size: 10px; overflow-wrap: anywhere; }
+.admin-message-meta span { color: var(--muted); font-size: var(--font-caption); }
+.admin-message-meta strong { min-width: 0; font-size: var(--font-caption); overflow-wrap: anywhere; }
 .verification-code { color: var(--primary); letter-spacing: .08em; }
 .all-mail-refresh { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; flex-shrink: 0; }
-.all-mail-refresh label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; }
-.all-mail-refresh small { color: var(--muted); font-size: 11px; }
+.all-mail-refresh label { display: inline-flex; align-items: center; gap: 6px; font-size: var(--font-control); white-space: nowrap; }
+.all-mail-refresh small { color: var(--muted); font-size: var(--font-control); }
 .all-mail-filter-card { padding: 18px; }
 .all-mail-filters { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: end; }
 .all-mail-keyword { grid-column: span 2; }
 .all-mail-filter-actions { display: flex; align-items: center; gap: 8px; min-height: 38px; }
 .mail-folder-tabs { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
-.mail-folder-tabs button { display: inline-flex; align-items: center; gap: 5px; padding: 7px 11px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--ink-soft); font-size: 11px; font-weight: 700; cursor: pointer; }
+.mail-folder-tabs button { display: inline-flex; align-items: center; gap: 5px; padding: 7px 11px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--ink-soft); font-size: var(--font-control); font-weight: 700; cursor: pointer; }
 .mail-folder-tabs button:hover { border-color: color-mix(in srgb, var(--primary) 45%, var(--line)); color: var(--primary); }
 .mail-folder-tabs button.active { border-color: var(--primary); background: var(--primary); color: var(--surface); }
-.all-mail-table { min-width: 1240px; }
+.all-mail-table { min-width: 1120px; }
 .all-mail-time { white-space: nowrap; }
 .check-cell { width: 42px; text-align: center !important; }
 .row-check { width: 15px; height: 15px; margin: 0; accent-color: var(--primary); cursor: pointer; }
 .bulk-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--primary-soft); }
-.bulk-toolbar strong { color: var(--primary); font-size: 12px; }
-.bulk-toolbar > span { color: var(--ink-soft); font-size: 11px; }
+.bulk-toolbar strong { color: var(--primary); font-size: var(--font-control); }
+.bulk-toolbar > span { color: var(--ink-soft); font-size: var(--font-control); }
 .bulk-toolbar .actions { margin-left: auto; display: flex; flex-wrap: wrap; gap: 7px; }
 .mail-address-cell, .mail-subject-cell { min-width: 0; }
 .mail-address-cell { max-width: 230px; }
 .mail-subject-cell { min-width: 260px; max-width: 400px; }
 .mail-address-cell strong, .mail-address-cell small, .mail-subject-cell strong, .mail-subject-cell small { display: block; overflow-wrap: anywhere; }
-.mail-address-cell small, .mail-subject-cell small { margin-top: 2px; color: var(--muted); font-size: 9px; }
+.mail-address-cell small, .mail-subject-cell small { margin-top: 2px; color: var(--muted); font-size: var(--font-caption); }
 .mail-subject-cell small { display: -webkit-box; overflow: hidden; line-height: 1.5; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .admin-message-detail { border: 1px solid var(--line); border-radius: 11px; overflow: hidden; }
 .admin-message-detail .alert, .mailbox-browser-detail > .alert { margin: 12px 14px; }
-.admin-message-body { margin: 0; padding: 16px 14px; color: var(--ink-soft); font-size: 11px; line-height: 1.7; overflow-wrap: anywhere; }
+.admin-message-body { margin: 0; padding: 16px 14px; color: var(--ink-soft); font-size: var(--font-control); line-height: 1.7; overflow-wrap: anywhere; }
 .admin-message-text { white-space: pre-wrap; font-family: inherit; }
 .admin-message-attachments { padding: 0 14px 16px; }
-.admin-message-attachments h4 { margin: 0 0 8px; display: flex; align-items: center; gap: 6px; font-size: 10px; }
+.admin-message-attachments h4 { margin: 0 0 8px; display: flex; align-items: center; gap: 6px; font-size: var(--font-caption); }
 .admin-message-attachments .attachment-card { width: 100%; margin-top: 6px; }
 .browser-placeholder { min-height: 430px; padding: 30px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; color: var(--muted); }
 .browser-placeholder > span { width: 54px; height: 54px; margin-bottom: 12px; display: grid; place-items: center; border-radius: 50%; color: var(--primary); background: var(--primary-soft); }
-.browser-placeholder strong { color: var(--ink); font-size: 12px; }
-.browser-placeholder p { max-width: 280px; margin: 6px 0 0; font-size: 10px; line-height: 1.6; }
+.browser-placeholder strong { color: var(--ink); font-size: var(--font-control); }
+.browser-placeholder p { max-width: 280px; margin: 6px 0 0; font-size: var(--font-caption); line-height: 1.6; }
 .user-modal-head { display: flex; align-items: center; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--line-soft); }
 .user-modal-head strong, .user-modal-head small { display: block; overflow-wrap: anywhere; }
 .user-modal-head small { margin-top: 3px; color: var(--muted); font: 9px/1.4 "Cascadia Code", Consolas, monospace; }
 .spin { animation: spin .75s linear infinite; }
 @media (max-width: 1160px) {
-  .stat-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .settings-grid, .backup-layout, .telegram-layout, .migration-layout { grid-template-columns: 1fr; }
   .all-mail-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .all-mail-keyword { grid-column: auto; }
   .all-mail-filter-actions { grid-column: 1 / -1; justify-content: flex-end; }
 }
 @media (max-width: 800px) {
-  .admin-hero, .domain-summary, .admin-panel-head, .migration-hero { align-items: flex-start; flex-direction: column; }
+  .domain-summary, .admin-panel-head, .migration-hero { align-items: flex-start; flex-direction: column; }
   .overview-grid, .backup-columns { grid-template-columns: 1fr; }
   .backup-columns { padding: 16px 18px 18px; }
   .backup-columns > div, .backup-columns > div + div { padding: 0; border-left: 0; }
   .backup-columns > div + div { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--line-soft); }
-  .search-form, .inline-form { width: 100%; flex-wrap: wrap; }
+  .search-form, .inline-form { min-width: 0; flex-wrap: wrap; width: 100%; flex-wrap: wrap; }
   .search-form .input, .inline-form .input, .inline-form .select { width: 100%; flex-basis: 100%; }
   .inline-form .btn { width: 100%; }
   .audit-tools { width: 100%; justify-items: stretch; }
@@ -2078,7 +2093,6 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
   .mailbox-browser-detail, .browser-placeholder { min-height: 320px; }
 }
 @media (max-width: 560px) {
-  .admin-shell { padding: 20px 16px 50px; }
   .backup-vault, .migration-hero, .overview-grid > .card, .empty-card, .admin-content > .stack > .card.panel-head, .all-mail-filter-card { padding: 16px; }
   .settings-card > .form-stack { padding: 16px; }
   .command-list { padding: 0 16px; }
@@ -2089,9 +2103,6 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
   .all-mail-filter-actions { justify-content: stretch; }
   .all-mail-filter-actions .btn { flex: 1; justify-content: center; }
   .table-card > .panel-head { padding: 15px 16px; }
-  .admin-hero h1 { font-size: 40px; }
-  .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .stat-card { min-height: 125px; }
   .quick-grid, .form-grid, .report-summary, .migration-counts { grid-template-columns: 1fr; }
   .mailbox-admin-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .mailbox-policy-grid { grid-template-columns: 1fr; }
@@ -2100,7 +2111,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
   .admin-message-meta > div { grid-template-columns: 1fr; gap: 3px; }
   .domain-details { padding: 13px; }
   .catchall-controls { align-items: stretch; flex-direction: column; }
-  .catchall-controls .select { width: 100%; }
+  .catchall-controls .catchall-picker { width: 100%; }
   .section-title-row { align-items: flex-start; flex-direction: column; }
   .dns-row { grid-template-columns: 58px 1fr; }
   .dns-row > .icon-button { grid-column: 2; grid-row: auto; justify-self: start; }
@@ -2109,5 +2120,44 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
   .command-list > div { grid-template-columns: 1fr; gap: 3px; }
   .backup-item { grid-template-columns: 20px minmax(0, 1fr); }
   .backup-item > .actions { grid-column: 2; }
+}
+@media (max-width: 940px) {
+  .admin-navigation { position: static; }
+  .admin-tabs.open { padding: 6px 0; }
+  .admin-navigation .admin-menu { display: flex; width: 100%; justify-content: space-between; }
+  .admin-navigation .admin-menu[aria-expanded="true"] svg { transform: rotate(180deg); }
+  .admin-tabs { display: none; }
+  .admin-tabs.open { display: grid; margin-top: 8px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .admin-tabs > button { justify-content: flex-start; }
+}
+@media (max-width: 800px) {
+  .data-table, .data-table tbody, .data-table tr { display: block; }
+  .table-scroll .data-table { min-width: 0; }
+  .data-table thead { display: none; }
+  .all-mail-table thead { display: block; background: var(--surface-2); }
+  .all-mail-table th:not(.check-cell) { display: none; }
+  .all-mail-table th.check-cell { display: flex; width: 100%; align-items: center; gap: 10px; padding: 14px 16px; }
+  .all-mail-table th.check-cell::after { content: '全选当前页'; }
+  .data-table tbody tr { padding: 10px 16px; border-bottom: 1px solid var(--line); }
+  .data-table tbody tr:last-child { border-bottom: 0; }
+  .data-table tbody td { display: grid; grid-template-columns: 76px minmax(0, 1fr); align-items: start; gap: 10px; padding: 6px 0; width: 100%; max-width: none; border: 0; text-align: left; font-size: var(--font-control); }
+  .data-table tbody td::before { content: attr(data-label); color: var(--muted); font-size: var(--font-caption); }
+  .data-table td > * { min-width: 0; max-width: 100%; }
+  .data-table td :is(.pill,.row-check) { justify-self: start; align-self: center; }
+  .data-table tbody td.action-cell { display: block; width: 100%; }
+  .data-table td.action-cell::before { content: none; }
+  .action-cell .actions { flex-wrap: wrap; }
+  .data-table .stack-tight, .identity-cell { min-width: 0; }
+  .data-table .identity-cell .monogram { display: none; }
+  .admin-panel-head .actions, .admin-panel-head .btn-row { flex-wrap: wrap; }
+}
+@media (max-width: 560px) {
+  .admin-tabs.open { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .stat-card { padding: 14px; gap: 4px; }
+  .stat-card > small { font-size: var(--font-caption); }
+  .panel-head { flex-wrap: wrap; }
+  .pager { gap: 8px; justify-content: space-between; padding: 12px; }
+  .pager .btn { padding-inline: 8px; }
 }
 </style>

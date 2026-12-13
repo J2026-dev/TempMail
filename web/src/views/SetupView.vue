@@ -3,11 +3,15 @@ import { computed, onMounted, reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import {
   ArrowRight, Check, CheckCircle2, Clipboard, CloudCog, Globe2, LockKeyhole,
-  Mail, RefreshCw, Route, Server, ShieldCheck, TerminalSquare, TriangleAlert
+  RefreshCw, Route, Server, ShieldCheck, TerminalSquare, TriangleAlert
 } from 'lucide-vue-next';
+import PostHeader from '../components/PostHeader.vue';
 import { api } from '../lib/api.js';
 import { appState, loadAppState } from '../lib/store.js';
 import { toast, toastError } from '../lib/toast.js';
+
+defineProps({ theme: String });
+defineEmits(['theme']);
 
 const router = useRouter();
 const status = ref(null);
@@ -60,25 +64,20 @@ onMounted(loadStatus);
 
 <template>
   <div class="setup-page">
-    <header class="setup-nav">
-      <RouterLink to="/" class="brand-lockup">
-        <span class="brand-mark"><Mail :size="18" /></span>
-        <span class="brand-copy"><strong>{{ appState.meta.appName }}</strong><small>INSTALLATION</small></span>
-      </RouterLink>
+    <PostHeader simple :theme="theme" @theme="$emit('theme')">
       <div class="setup-nav-actions">
         <span v-if="status?.httpsManaged" class="pill green"><LockKeyhole :size="11" />HTTPS 已托管</span>
         <RouterLink :to="status?.authenticated ? '/mail' : '/login'" class="btn ghost">{{ status?.authenticated ? '返回工作台' : '管理员登录' }}</RouterLink>
       </div>
-    </header>
+    </PostHeader>
 
     <div v-if="loading" class="setup-loading"><span class="loading-orbit"></span><p>正在读取安装状态…</p></div>
 
     <template v-else-if="status">
       <section class="setup-hero">
         <div>
-          <span class="eyebrow">FIRST-RUN GUIDE</span>
-          <h1 class="display-title">把域名接入<br><em>你的邮局。</em></h1>
-          <p>网页域名由 Caddy 自动申请并续期 HTTPS 证书；邮箱域名负责 MX 收信、DKIM 签名与发信信誉。建议首次部署按顺序完成。</p>
+          <h1>安装向导</h1>
+          <p>先确认网页和邮箱域名，再检查 HTTPS 证书与 DNS 记录。网页证书由 Caddy 自动申请和续期。</p>
         </div>
         <div class="setup-progress-card">
           <span>安装进度</span>
@@ -93,7 +92,7 @@ onMounted(loadStatus);
         </div>
       </section>
 
-      <main class="setup-content">
+      <div class="setup-content">
         <div v-if="!status.authenticated" class="setup-gate card">
           <ShieldCheck :size="28" />
           <div><h2>需要管理员身份</h2><p>安装向导会创建邮箱域名、生成 DKIM 密钥并修改公开设置，因此仅管理员可操作。</p></div>
@@ -108,7 +107,7 @@ onMounted(loadStatus);
           <section class="setup-step card">
             <div class="step-number">01</div>
             <div class="step-body">
-              <div class="step-title"><div><span class="eyebrow">DOMAIN & IDENTITY</span><h2>确认网页与邮箱域名</h2></div><Server :size="22" /></div>
+              <div class="step-title"><div><h2>确认网页与邮箱域名</h2></div><Server :size="22" /></div>
               <div class="alert warn">
                 <strong>先分清三个名字：</strong>邮箱域名决定邮箱地址；网页域名决定浏览器地址和 HTTPS；SMTP 主机名决定 MX 目标和 STARTTLS 证书。三者可以不同。真正的网页证书域名由服务器 <code>.env</code> 中的 <code>WEB_DOMAIN</code> 决定；修改后请运行 <code>./scripts/manage.sh domain</code>。
               </div>
@@ -132,7 +131,7 @@ onMounted(loadStatus);
           <section class="setup-step card">
             <div class="step-number">02</div>
             <div class="step-body">
-              <div class="step-title"><div><span class="eyebrow">HTTPS & REVERSE PROXY</span><h2>让 Caddy 自动签发证书</h2></div><LockKeyhole :size="22" /></div>
+              <div class="step-title"><div><h2>让 Caddy 自动签发证书</h2></div><LockKeyhole :size="22" /></div>
               <p class="step-copy">一键脚本启动 Caddy 后，只要网页域名的 A/AAAA 记录已经指向本机，并且公网 80/443 端口可访问，Caddy 会自动申请并续期 Let’s Encrypt 证书。无需手动运行 certbot。</p>
               <div class="https-grid">
                 <div><span>当前网页域名</span><strong class="mono">{{ status.webDomain || '尚未配置' }}</strong></div>
@@ -148,7 +147,7 @@ onMounted(loadStatus);
           <section v-if="status.defaultDomain" class="setup-step card">
             <div class="step-number">03</div>
             <div class="step-body">
-              <div class="step-title"><div><span class="eyebrow">DNS RECORDS</span><h2>{{ status.defaultDomain }} 的 DNS 配置</h2></div><Globe2 :size="22" /></div>
+              <div class="step-title"><div><h2>{{ status.defaultDomain }} 的 DNS 配置</h2></div><Globe2 :size="22" /></div>
               <div class="alert">
                 <strong>MX 怎么填：</strong>主机/名称是 <code>@</code>，代表邮箱域名 <code>{{ status.defaultDomain }}</code>；值是 <code>10 {{ status.smtpHostname }}</code>。不要填 VPS IP，也不要把值写成 <code>{{ status.defaultDomain }}</code>。如果 DNS 面板要求完整域名，MX 主机填 <code>{{ status.defaultDomain }}</code>。
               </div>
@@ -160,7 +159,7 @@ onMounted(loadStatus);
                   <span class="record-type">{{ record.type }}</span>
                   <div><strong class="mono">{{ record.name }}</strong><p>{{ record.note || '添加到域名的 DNS 管理面板。' }}</p></div>
                   <div class="record-value mono">{{ record.value }}</div>
-                  <button class="icon-button" @click="copy(record.value)"><Clipboard :size="14" /></button>
+                  <button class="icon-button" aria-label="复制记录值" @click="copy(record.value)"><Clipboard :size="14" /></button>
                 </div>
               </div>
               <div class="alert"><strong>PTR/rDNS：</strong>请在 VPS 服务商控制台将公网 IP 的反向解析设置为 <code>{{ status.smtpHostname }}</code>。这与普通 DNS 记录分开管理，是提升发信到达率的重要步骤。</div>
@@ -187,13 +186,13 @@ onMounted(loadStatus);
 
           <section v-else class="setup-step card muted-step">
             <div class="step-number">03</div>
-            <div class="step-body"><div class="step-title"><div><span class="eyebrow">DNS RECORDS</span><h2>先保存邮箱域名</h2></div><Route :size="22" /></div><p class="step-copy">保存后系统会生成 DKIM 密钥，并在这里列出 MX、SPF、DKIM、DMARC 与 mail 主机记录。</p></div>
+            <div class="step-body"><div class="step-title"><div><h2>先保存邮箱域名</h2></div><Route :size="22" /></div><p class="step-copy">保存后系统会生成 DKIM 密钥，并在这里列出 MX、SPF、DKIM、DMARC 与 mail 主机记录。</p></div>
           </section>
 
           <section class="setup-step card">
             <div class="step-number">04</div>
             <div class="step-body">
-              <div class="step-title"><div><span class="eyebrow">OPERATIONS</span><h2>部署与排查</h2></div><TerminalSquare :size="22" /></div>
+              <div class="step-title"><div><h2>部署与排查</h2></div><TerminalSquare :size="22" /></div>
               <div class="ops-grid">
                 <div><CloudCog :size="18" /><strong>查看服务状态</strong><code>./scripts/manage.sh status</code></div>
                 <div><RefreshCw :size="18" /><strong>跟踪证书与应用日志</strong><code>./scripts/manage.sh logs</code></div>
@@ -203,105 +202,105 @@ onMounted(loadStatus);
             </div>
           </section>
         </template>
-      </main>
+      </div>
     </template>
   </div>
 </template>
 
 <style scoped>
-.setup-page { min-height: 100vh; background: radial-gradient(circle at 90% 0%, var(--primary-soft), transparent 32rem), var(--bg); }
-.setup-nav { height: 68px; padding: 0 clamp(20px, 4vw, 58px); display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--surface) 90%, transparent); }
+.setup-page { background: var(--surface-2); min-height: 100dvh; overflow-wrap: anywhere; }
 .setup-nav-actions { display: flex; align-items: center; gap: 10px; }
 .setup-loading { min-height: 65vh; display: grid; place-content: center; justify-items: center; color: var(--muted); }
-.setup-hero { max-width: 1240px; margin: auto; padding: 75px clamp(20px, 4vw, 45px) 55px; display: grid; grid-template-columns: 1.2fr .8fr; gap: 70px; align-items: end; }
-.setup-hero h1 em { color: var(--primary); font-style: italic; }
-.setup-hero > div > p { max-width: 650px; margin: 24px 0 0; color: var(--ink-soft); line-height: 1.8; }
-.setup-progress-card { padding: 23px; border: 1px solid var(--ink); background: var(--surface); box-shadow: 8px 8px 0 var(--primary-soft); }
-.setup-progress-card > span { color: var(--muted); font-size: 10px; letter-spacing: .1em; text-transform: uppercase; }
-.setup-progress-card > strong { display: block; margin-top: 4px; font-family: var(--serif); font-size: 22px; font-weight: 400; }
-.progress-line { height: 4px; margin: 16px 0 18px; overflow: hidden; background: var(--surface-3); }
-.progress-line i { display: block; height: 100%; background: var(--primary); transition: .4s ease; }
-.setup-progress-card ul { margin: 0; padding: 0; display: grid; gap: 9px; list-style: none; }
-.setup-progress-card li { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 11px; }
-.setup-progress-card li span, .setup-progress-card li svg { width: 17px; height: 17px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 50%; font-size: 8px; }
-.setup-progress-card li.done { color: var(--primary); }
-.setup-progress-card li.done svg { border-color: var(--primary); background: var(--primary); color: #fff; }
-.setup-content { max-width: 1240px; margin: 0 auto; padding: 0 clamp(20px, 4vw, 45px) 80px; display: grid; gap: 18px; }
+.setup-hero, .setup-content { width: var(--page-width); margin: auto; }
+.setup-hero { display: grid; grid-template-columns: 1fr 1.25fr; align-items: center; gap: 6%; padding-block: 40px; }
+.setup-hero h1 { margin: 0; font-size: clamp(30px, 3.4vw, 44px); line-height: 1.3; letter-spacing: -.03em; }
+.setup-hero > div > p { margin: 12px 0 0; color: var(--ink-soft); line-height: 1.8; }
+.setup-progress-card { border-radius: var(--radius); background: var(--primary); color: var(--on-primary); padding: 22px 24px; }
+.setup-progress-card > span { font-size: var(--font-control); }
+.setup-progress-card > strong { display: block; margin-top: 2px; font-size: 21px; }
+.progress-line { height: 4px; margin: 14px 0 18px; overflow: hidden; background: color-mix(in srgb, currentColor 25%, transparent); border-radius: 4px; }
+.progress-line i { display: block; height: 100%; background: currentColor; }
+.setup-progress-card ul { margin: 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; list-style: none; }
+.setup-progress-card li { display: flex; align-items: center; gap: 8px; font-size: var(--font-control); }
+.setup-progress-card li span, .setup-progress-card li svg { flex: none; width: 19px; height: 19px; display: grid; place-items: center; border: 1px solid currentColor; border-radius: 50%; font-size: 12px; }
+.setup-progress-card li.done svg { background: var(--on-primary); color: var(--primary); padding: 2px; }
+.setup-content { padding-bottom: 80px; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-5); }
 .setup-gate { padding: 28px; display: flex; align-items: center; gap: 20px; border-left: 3px solid var(--primary); }
-.setup-gate svg { color: var(--primary); flex-shrink: 0; }
-.setup-gate h2 { margin: 0; font-family: var(--serif); font-size: 24px; font-weight: 400; }
+.setup-gate > svg { color: var(--primary); flex-shrink: 0; }
+.setup-gate h2 { margin: 0; font-size: 24px; font-weight: 700; }
 .setup-gate p { margin: 4px 0 0; color: var(--muted); }
 .setup-gate .btn { margin-left: auto; flex-shrink: 0; }
-.setup-step { display: grid; grid-template-columns: 90px 1fr; overflow: hidden; }
-.step-number { padding: 25px 15px; border-right: 1px solid var(--line); color: var(--primary); background: var(--surface-2); font-family: var(--serif); font-size: 30px; font-style: italic; text-align: center; }
-.step-body { min-width: 0; padding: 27px 30px 30px; }
-.step-title { margin-bottom: 20px; display: flex; justify-content: space-between; gap: 20px; }
-.step-title h2 { margin: 4px 0 0; font-family: var(--serif); font-size: 28px; font-weight: 400; letter-spacing: -.025em; }
-.step-title svg { color: var(--muted); }
+.setup-step { position: relative; padding: clamp(18px, 2.4vw, 32px); }
+.step-number { position: absolute; display: grid; place-items: center; width: 34px; height: 34px; background: var(--primary-soft); color: var(--primary); border-radius: var(--radius-sm); font-size: var(--font-label); font-weight: 700; }
+.step-title { min-height: 34px; margin: 0 0 20px 46px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.step-title h2 { margin: 0; font-size: 21px; line-height: 1.45; }
+.step-title svg { flex: none; color: var(--muted); }
 .step-copy { margin: -5px 0 20px; color: var(--muted); line-height: 1.8; }
 .domain-map { margin: 20px 0; display: grid; grid-template-columns: repeat(3, 1fr); border: 1px solid var(--line); background: var(--surface-2); }
 .domain-map div { min-width: 0; padding: 16px; display: grid; gap: 5px; border-right: 1px solid var(--line); }
 .domain-map div:last-child { border-right: 0; }
-.domain-map span { color: var(--muted); font-size: 9px; letter-spacing: .07em; text-transform: uppercase; }
-.domain-map strong { min-width: 0; color: var(--primary); font-size: 12px; overflow-wrap: anywhere; }
-.domain-map small { color: var(--muted); font-size: 10px; line-height: 1.55; }
+.domain-map span { color: var(--muted); font-size: var(--font-caption); letter-spacing: .07em; text-transform: uppercase; }
+.domain-map strong { min-width: 0; color: var(--primary); font-size: var(--font-control); overflow-wrap: anywhere; }
+.domain-map small { color: var(--muted); font-size: var(--font-caption); line-height: 1.55; }
 .setup-form { margin-top: 20px; }
+.step-body > .alert + .alert, .step-body > .alert + .btn, .step-body > .setup-form + .btn-row { margin-top: 14px; }
+.step-body > .alert + .record-list { margin-top: 18px; }
+.step-body > .btn-row { margin-top: 18px; }
+.step-body > .step-title + .alert { margin-top: 0; }
 .https-grid { margin: 20px 0; display: grid; grid-template-columns: repeat(3, 1fr); border: 1px solid var(--line); }
 .https-grid div { padding: 14px; display: grid; gap: 3px; border-right: 1px solid var(--line); }
 .https-grid div:last-child { border-right: 0; }
-.https-grid span { color: var(--muted); font-size: 9px; text-transform: uppercase; letter-spacing: .07em; }
-.https-grid strong { font-size: 12px; overflow-wrap: anywhere; }
+.https-grid span { color: var(--muted); font-size: var(--font-caption); text-transform: uppercase; letter-spacing: .07em; }
+.https-grid strong { font-size: var(--font-control); overflow-wrap: anywhere; }
 .code-line { display: flex; align-items: center; gap: 8px; }
-.code-line code { flex: 1; padding: 10px 13px; border: 1px solid var(--line); background: var(--surface-2); color: var(--primary); font-family: "Cascadia Code", Consolas, monospace; font-size: 11px; }
-.port-list { margin-top: 15px; display: flex; flex-wrap: wrap; gap: 16px; color: var(--muted); font-size: 10px; }
-.port-list b { color: var(--ink); font-family: var(--serif); font-size: 16px; font-weight: 400; }
-.fine-print { margin: 14px 0 0; color: var(--muted); font-size: 10px; }
+.code-line code { flex: 1; min-width: 0; padding: 10px 13px; border: 1px solid var(--line); background: var(--surface-2); color: var(--primary); font-family: "Cascadia Code", Consolas, monospace; font-size: var(--font-control); }
+.port-list { margin-top: 15px; display: flex; flex-wrap: wrap; gap: 16px; color: var(--muted); font-size: var(--font-caption); }
+.port-list b { color: var(--ink); font-size: 16px; font-weight: 700; }
+.fine-print { margin: 14px 0 0; color: var(--muted); font-size: var(--font-caption); }
 .record-list { margin-bottom: 17px; border-top: 1px solid var(--line); }
-.record-row { padding: 12px 0; display: grid; grid-template-columns: 70px minmax(110px, .55fr) minmax(220px, 1.45fr) 34px; gap: 14px; align-items: center; border-bottom: 1px solid var(--line-soft); }
-.record-type { padding: 4px 7px; border: 1px solid var(--line); color: var(--primary); background: var(--primary-soft); font-size: 9px; font-weight: 700; text-align: center; }
-.record-row strong { font-size: 11px; }
-.record-row p { margin: 2px 0 0; color: var(--muted); font-size: 9px; }
-.record-value { color: var(--ink-soft); font-size: 9px; overflow-wrap: anywhere; }
+.record-row { padding: 12px 0; display: grid; grid-template-columns: 70px minmax(110px, .55fr) minmax(220px, 1.45fr) 38px; gap: 14px; align-items: center; border-bottom: 1px solid var(--line-soft); }
+.record-type { padding: 4px 7px; border: 1px solid var(--line); color: var(--primary); background: var(--primary-soft); font-size: var(--font-caption); font-weight: 700; text-align: center; }
+.record-row strong { font-size: var(--font-control); }
+.record-row p { margin: 2px 0 0; color: var(--muted); font-size: var(--font-caption); }
+.record-value { color: var(--ink-soft); font-size: var(--font-caption); overflow-wrap: anywhere; }
 .dns-results { margin-top: 20px; padding-top: 20px; border-top: 1px solid var(--line); }
 .dns-summary { padding: 14px; display: flex; gap: 11px; border: 1px solid var(--line); }
 .dns-summary.ok { color: var(--primary); background: var(--primary-soft); border-color: color-mix(in srgb, var(--primary) 35%, var(--line)); }
 .dns-summary.pending { color: var(--amber); background: var(--amber-soft); }
-.dns-summary strong { font-size: 12px; }
-.dns-summary p { margin: 2px 0 0; color: var(--ink-soft); font-size: 10px; }
+.dns-summary strong { font-size: var(--font-control); }
+.dns-summary p { margin: 2px 0 0; color: var(--ink-soft); font-size: var(--font-caption); }
 .check-list { margin-top: 10px; display: grid; gap: 5px; }
 .check-item { padding: 8px 10px; display: grid; grid-template-columns: 15px 120px 1fr; gap: 8px; align-items: center; border: 1px solid var(--line-soft); background: var(--surface-2); }
 .check-item .yes { color: var(--primary); }
 .check-item .no { color: var(--coral); }
-.check-item strong { font-size: 10px; }
-.check-item small { display: block; color: var(--muted); font-size: 9px; }
-.check-item code { color: var(--ink-soft); font-size: 9px; overflow-wrap: anywhere; }
+.check-item strong { font-size: var(--font-caption); }
+.check-item small { display: block; color: var(--muted); font-size: var(--font-caption); }
+.check-item code { color: var(--ink-soft); font-size: var(--font-caption); overflow-wrap: anywhere; }
 .ops-grid { margin-bottom: 20px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
 .ops-grid div { padding: 14px; display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--line); background: var(--surface-2); }
 .ops-grid svg { color: var(--primary); }
-.ops-grid strong { font-size: 11px; }
-.ops-grid code { color: var(--muted); font-size: 9px; overflow-wrap: anywhere; }
-.muted-step { opacity: .8; }
+.ops-grid strong { font-size: var(--font-control); }
+.ops-grid code { color: var(--muted); font-size: var(--font-caption); overflow-wrap: anywhere; }
+.domain-map, .https-grid, .ops-grid div, .code-line code, .dns-summary, .record-type { border-radius: var(--radius-sm); }
 .spin { animation: spin .8s linear infinite; }
 @media (max-width: 900px) {
-  .setup-hero { grid-template-columns: 1fr; gap: 30px; }
-  .setup-progress-card { max-width: 480px; }
+  .setup-hero { grid-template-columns: minmax(0, 1fr); }
+  .setup-hero { padding-block: 28px; gap: 20px; }
   .https-grid, .ops-grid, .domain-map { grid-template-columns: 1fr; }
   .domain-map div { border-right: 0; border-bottom: 1px solid var(--line); }
   .domain-map div:last-child { border-bottom: 0; }
   .https-grid div { border-right: 0; border-bottom: 1px solid var(--line); }
-  .record-row { grid-template-columns: 54px 1fr 34px; }
+  .record-row { grid-template-columns: 56px minmax(0, 1fr) 38px; }
   .record-value { grid-column: 2 / 3; }
   .record-row .icon-button { grid-column: 3; grid-row: 1 / 3; }
 }
 @media (max-width: 600px) {
-  .setup-hero { padding-top: 45px; }
+  .setup-progress-card ul { grid-template-columns: 1fr; }
+  .setup-progress-card { padding: 18px; }
   .setup-nav-actions .pill { display: none; }
-  .setup-step { grid-template-columns: 1fr; }
-  .step-number { padding: 8px 15px; border-right: 0; border-bottom: 1px solid var(--line); font-size: 17px; text-align: left; }
-  .step-body { padding: 20px; }
   .setup-gate { align-items: flex-start; flex-wrap: wrap; }
   .setup-gate .btn { margin-left: 0; width: 100%; }
-  .step-title h2 { font-size: 24px; }
+  .step-title h2 { font-size: 18px; }
   .check-item { grid-template-columns: 15px 1fr; }
   .check-item code { grid-column: 2; }
 }
