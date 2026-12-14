@@ -113,7 +113,7 @@ async function send() {
 </script>
 
 <template>
-  <BaseModal :title="title" wide @close="emit('close')">
+  <BaseModal :title="title" :closeable="!busy" wide @close="emit('close')">
     <form id="compose-form" class="compose-form" @submit.prevent="send">
       <div class="compose-topline">
         <label class="field">
@@ -187,16 +187,16 @@ async function send() {
 
 <style scoped>
 .compose-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
-.compose-topline { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 280px); gap: 18px; align-items: end; }
+.compose-topline { border-bottom: 1px solid var(--line-soft); padding-bottom: var(--space-4); display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 280px); gap: 18px; align-items: end; }
 .compose-mode-note { display: grid; gap: 7px; justify-items: end; color: var(--muted); font-size: var(--font-control); line-height: 1.55; text-align: right; }
 .compose-form .field { gap: 7px; font-size: var(--font-label); }
 .compose-form .field > span { font-size: var(--font-label); }
 .compose-form .field small { font-size: var(--font-control); line-height: 1.55; }
-.compose-form .input, .compose-form .textarea { min-height: 44px; padding: 10px 12px; font-size: var(--font-body); font-weight: 400; }
+.compose-form .input, .compose-form .textarea { min-height: var(--control-height); padding: 10px 12px; font-size: var(--font-body); font-weight: 400; }
 .compose-addresses { gap: 14px 16px; }
 .compose-form .compose-body { min-height: clamp(150px, 23vh, 280px); resize: vertical; line-height: 1.72; }
-.text-toggle { min-height: 30px; justify-self: start; padding: 4px 0; border: 0; background: none; color: var(--primary); font-size: var(--font-control); font-weight: 650; }
-.attachment-box { padding: 16px; border: 1px solid var(--line); border-radius: 11px; background: var(--surface-2); }
+.text-toggle { min-height: 36px; justify-self: start; padding: 4px 0; border: 0; background: none; color: var(--primary); font-size: var(--font-control); font-weight: 650; }
+.attachment-box { padding: 16px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-2); }
 .attachment-box .row-between { align-items: flex-start; }
 .attachment-box strong { display: flex; align-items: center; gap: 7px; font-size: var(--font-label); }
 .attachment-box small { display: block; margin-top: 3px; color: var(--muted); font-size: var(--font-control); line-height: 1.5; }
@@ -206,7 +206,7 @@ async function send() {
 .attachment-chip { display: flex; align-items: center; gap: 8px; max-width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); font-size: var(--font-control); }
 .attachment-chip span { min-width: 0; overflow-wrap: anywhere; }
 .attachment-chip small { margin: 0; white-space: nowrap; }
-.attachment-chip button { padding: 2px; border: 0; background: none; color: var(--coral); }
+.attachment-chip button { padding: 6px; display: grid; place-items: center; border: 0; background: none; color: var(--coral); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
 .spin { animation: spin .7s linear infinite; }
 @media (max-width: 650px) {

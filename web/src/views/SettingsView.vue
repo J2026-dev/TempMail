@@ -1,4 +1,5 @@
 <script setup>
+import { vDialogFocus } from '../components/dialogFocus.js';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
@@ -392,7 +393,7 @@ onMounted(refreshAll);
               <div v-for="member in members" :key="member.user_id" class="member-row">
                 <span class="member-avatar">{{ (member.display_name || member.email).slice(0, 1).toUpperCase() }}</span>
                 <div class="member-copy"><strong>{{ member.display_name || member.email }}</strong><small>{{ member.email }} · 加入于 {{ formatDate(member.created_at) }}</small></div>
-                <select class="select permission-select" :value="member.permission" :disabled="saving === `member-${member.user_id}`" @change="updateMemberPermission(member, $event.target.value)">
+                <select class="select permission-select" :aria-label="member.email + ' 的成员权限'" :value="member.permission" :disabled="saving === `member-${member.user_id}`" @change="updateMemberPermission(member, $event.target.value)">
                   <option v-for="option in permissionOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
                 </select>
                 <button class="icon-button danger-hover" type="button" aria-label="移除成员" title="移除成员" @click="memberToRemove = member"><Trash2 :size="14" /></button>
@@ -474,8 +475,8 @@ onMounted(refreshAll);
     <ConfirmDialog v-if="confirmDelete" title="删除这个邮箱？" message="邮箱会被停用并移出工作台，现有登录会话立即失效。邮件数据保留在数据库中，管理员可在备份恢复时找回。" confirm-text="删除邮箱" danger :busy="saving === 'delete'" @close="confirmDelete = false" @confirm="removeMailbox" />
     <ConfirmDialog v-if="memberToRemove" title="移除协作成员？" :message="`${memberToRemove.display_name || memberToRemove.email} 将立即失去这个邮箱的访问权限。`" confirm-text="移除成员" danger :busy="saving === 'member-remove'" @close="memberToRemove = null" @confirm="removeMember" />
     <ConfirmDialog v-if="keyToRevoke" title="撤销这把 API 密钥？" :message="`「${keyToRevoke.name}」将立即失效，撤销后无法恢复。`" confirm-text="撤销密钥" danger :busy="saving === 'revoke-key'" @close="keyToRevoke = null" @confirm="revokeKey(keyToRevoke)" />
-    <div v-if="newKey" class="modal-backdrop" @mousedown.self="newKey = null">
-      <section class="card key-reveal" role="dialog" aria-modal="true" aria-label="API Key 已创建">
+    <div v-if="newKey" class="modal-backdrop" @mousedown.self.prevent>
+      <section v-dialog-focus class="card key-reveal" role="dialog" aria-modal="true" aria-label="API Key 已创建">
         <div class="section-heading"><div><h2>API Key 已创建</h2></div><KeyRound :size="23" /></div>
         <div class="alert danger"><strong>只显示这一次。</strong>关闭窗口后无法再次查看完整密钥。</div>
         <button class="code-block key-code" type="button" @click="copy(newKey.key, 'API Key')">{{ newKey.key }}</button>
@@ -489,9 +490,9 @@ onMounted(refreshAll);
 .settings-nav-note { margin-top: 8px; padding: 12px 10px 5px; display: flex; gap: 7px; border-top: 1px solid var(--line-soft); color: var(--muted); font-size: var(--font-caption); line-height: 1.55; }
 .settings-nav-note svg { flex: 0 0 auto; }
 .settings-main, .settings-section { min-width: 0; }
-.settings-card { padding: var(--space-6); }
+.settings-card { padding: var(--panel-padding); }
 .section-heading > svg { flex: none; }
-.member-form .btn, .alias-form .btn { min-height: 46px; }
+.member-form .btn, .alias-form .btn { min-height: var(--control-height); }
 .api-key-item, .api-key-form, .telegram-hero, .member-row, .mailbox-profile-form { min-width: 0; }
 .settings-card .input, .settings-card .select { max-width: 100%; }
 .settings-card .alert { overflow-wrap: anywhere; }
@@ -500,10 +501,10 @@ onMounted(refreshAll);
 .settings-card .api-form-footer { flex-wrap: wrap; }
 .settings-card .api-form-footer p { min-width: 0; }
 .settings-card .api-form-footer svg { flex: none; }
-.section-heading { margin-bottom: 20px; display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
-.section-heading h2 { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: -.025em; }
+.section-heading { margin-bottom: var(--panel-padding); padding-bottom: 14px; border-bottom: 1px solid var(--line-soft); display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
+.section-heading h2 { margin: 0; font-size: 20px; line-height: 1.5; font-weight: 700; letter-spacing: -.025em; }
 .section-heading p { margin: 5px 0 0; color: var(--muted); font-size: var(--font-control); line-height: 1.6; }
-.section-heading > svg { color: var(--primary); }
+.section-heading > svg { margin-top: 4px; color: var(--primary); }
 .profile-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
 .profile-grid > div { padding: 15px; display: grid; gap: 4px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); background: var(--surface-2); }
 .profile-grid > div:nth-child(2n) { border-right: 0; }
@@ -526,13 +527,14 @@ onMounted(refreshAll);
 .mailbox-profile-form, .mailbox-profile-fields { display: grid; gap: 16px; }
 .mailbox-profile-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
 .mailbox-profile-form .field { min-width: 0; }
-.mailbox-profile-form .field > span, .mailbox-select > span, .expiry-control legend { font-size: 14px; font-weight: 650; }
+.mailbox-profile-form .field > span, .mailbox-select > span:not(.wrapping-select), .expiry-control legend { font-size: var(--font-label); font-weight: 650; }
 .check-line { display: flex; align-items: center; gap: 8px; color: var(--ink-soft); font-size: var(--font-label); }
 .check-line input, .expiry-options input { flex: 0 0 auto; margin: 0; accent-color: var(--primary); }
 .expiry-control { min-width: 0; margin: 0; padding: 8px 14px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-2); }
 .expiry-control legend { padding: 0 5px; }
 .expiry-options, .expiry-presets { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; }
 .expiry-options label { display: inline-flex; align-items: center; gap: 7px; min-height: 32px; font-size: var(--font-label); cursor: pointer; }
+.expiry-options label:has(input:checked) { color: var(--primary); font-weight: 650; }
 .expiry-date { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 9px 14px; margin-top: 9px; }
 .expiry-date .field { flex: 1 1 210px; max-width: 320px; }
 .expiry-date .input { min-width: 0; }
@@ -553,7 +555,6 @@ onMounted(refreshAll);
 .member-owner small, .member-copy small { color: var(--muted); font-size: var(--font-caption); }
 .member-avatar { width: 34px; height: 34px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 50%; color: var(--primary); background: var(--primary-soft); font-size: 16px; }
 .member-form { display: grid; grid-template-columns: minmax(210px, 1fr) minmax(150px, .55fr) auto; gap: 9px; align-items: end; }
-.member-form .btn { min-height: 38px; }
 .permission-note { margin: 9px 0 15px; color: var(--muted); font-size: var(--font-caption); line-height: 1.6; }
 .member-list { border: 1px solid var(--line); border-radius: 9px; overflow: hidden; }
 .member-row { min-height: 58px; padding: 9px 11px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--line-soft); }
@@ -602,7 +603,7 @@ onMounted(refreshAll);
 .api-key-meta dd { margin: 2px 0 0; font-size: var(--font-label); }
 .api-key-pills, .api-key-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 .api-key-actions { grid-area: 1 / 2; }
-.key-reveal { width: min(680px, calc(100vw - 32px)); max-height: calc(100vh - 32px); padding: 24px; overflow: auto; }
+.key-reveal { width: min(680px, 100%); max-height: calc(100dvh - 32px); padding: var(--panel-padding); overflow: auto; }
 .key-code { width: 100%; padding: 16px; border: 1px solid var(--primary); color: var(--primary); font-size: var(--font-label); text-align: left; cursor: copy; }
 .empty-mini { padding: 20px; border: 1px dashed var(--line); color: var(--muted); text-align: center; }
 @media (max-width: 940px) {
@@ -610,7 +611,6 @@ onMounted(refreshAll);
   .bot-command-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 650px) {
-  .settings-card { padding: 17px; }
   .profile-grid { grid-template-columns: 1fr; }
   .profile-grid > div { border-right: 0; }
   .profile-grid > div:nth-last-child(2) { border-bottom: 1px solid var(--line); }

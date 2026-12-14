@@ -45,9 +45,9 @@ async function unlock() {
       <form class="gate-form" @submit.prevent="unlock">
         <label class="field">
           <span>访问密码</span>
-          <input v-model="password" class="input" type="password" autocomplete="current-password" maxlength="256" required autofocus placeholder="输入站点访问密码">
+          <input v-model="password" :aria-describedby="errorText ? 'gate-error' : undefined" :aria-invalid="!!errorText" @input="errorText = ''" class="input" type="password" autocomplete="current-password" maxlength="256" required autofocus placeholder="输入站点访问密码">
         </label>
-        <p v-if="errorText" class="gate-error" role="alert">{{ errorText }}</p>
+        <p v-if="errorText" id="gate-error" class="gate-error form-error" role="alert">{{ errorText }}</p>
         <button class="btn primary" type="submit" :disabled="loading || !password">
           <span>{{ loading ? '正在验证…' : '解锁邮局' }}</span>
           <ArrowRight v-if="!loading" :size="16" />
@@ -63,7 +63,6 @@ async function unlock() {
 
 <style scoped>
 .gate-seal { display: grid; place-items: center; width: 50px; height: 50px; border-radius: var(--radius); background: var(--primary-soft); color: var(--primary); margin-bottom: 20px; }
-.gate-error { margin: 0; color: var(--coral); font-size: var(--font-control); }
 .gate-facts { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; padding-top: 18px; margin-top: 24px; border-top: 1px solid var(--line-soft); }
-.gate-facts span { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: var(--font-caption); }
+.gate-facts span { line-height: 1.6; display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: var(--font-caption); }
 </style>

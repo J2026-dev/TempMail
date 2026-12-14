@@ -65,7 +65,7 @@ watch(() => route.fullPath, () => { open.value = false; });
 </template>
 
 <style scoped>
-.post-header { z-index: 40; position: relative; background: var(--surface); border-bottom: 1px solid var(--line-soft); }
+.post-header { z-index: 40; position: relative; background: var(--surface); border-bottom: 1px solid var(--line); }
 .header-inner, .post-wordmark, nav, nav a, .post-actions, .admin-link { display: flex; align-items: center; }
 .header-inner { width: var(--page-width); min-height: calc(var(--post-header) - 1px); margin: auto; gap: clamp(24px, 4vw, 64px); }
 .post-wordmark { gap: 10px; min-width: 0; color: var(--ink); line-height: 1.1; letter-spacing: -.7px; font-size: 22px; overflow-wrap: anywhere; }
@@ -86,7 +86,7 @@ nav a:hover, .admin-link:hover { color: var(--primary); }
 .identity { font-size: var(--font-control); color: var(--muted); overflow-wrap: anywhere; max-width: min(24vw, 300px); line-height: 1.4; padding-block: 8px; }
 @media (max-width: 940px) {
   .identity { display: none; }
-  .workspace nav a.current-area { box-shadow: none; background: var(--surface-3); }
+  .workspace nav a.current-area { box-shadow: inset 3px 0 var(--primary); background: var(--primary-soft); }
   .workspace .header-inner { gap: 8px; }
   .header-inner { gap: 12px; }
   .post-actions .nav-toggle { display: grid; }

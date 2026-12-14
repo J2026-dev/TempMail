@@ -8,6 +8,7 @@ import {
   SquarePen, Star, Trash2, X
 } from 'lucide-vue-next';
 import ComposeModal from '../components/ComposeModal.vue';
+import { vDialogFocus, keepTabInside } from '../components/dialogFocus.js';
 import BaseModal from '../components/BaseModal.vue';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import DomainSelect from '../components/DomainSelect.vue';
@@ -63,6 +64,7 @@ const moreOpen = ref(false);
 const failedDetail = ref(null);
 const claimBusy = ref(false);
 const domains = ref([]);
+const loadingDomains = ref(false);
 const createBusy = ref(false);
 let timer;
 let requestSerial = 0;
@@ -340,8 +342,12 @@ async function openCreate() {
   if (!canCreateMailbox.value) return;
   sidebarOpen.value = false;
   showCreate.value = true;
+  if (loadingDomains.value) return;
   if (!domains.value.length) {
-    try { domains.value = await api('/api/mailboxes/domains/public'); } catch (error) { toastError(error); }
+    loadingDomains.value = true;
+    try { domains.value = await api('/api/mailboxes/domains/public'); }
+    catch (error) { toastError(error); }
+    finally { loadingDomains.value = false; }
   }
   if (!form.domain && domains.value.length) form.domain = domains.value[0];
 }
@@ -464,7 +470,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="mail-shell" @keydown.esc="sidebarOpen = false; moreOpen = false">
     <button v-if="sidebarOpen" type="button" class="drawer-shade" tabindex="-1" aria-label="收起侧栏" @click="sidebarOpen = false"></button>
-    <aside id="mail-sidebar" class="mail-sidebar" :class="{ open: sidebarOpen }" aria-label="邮箱和文件夹"
+    <aside id="mail-sidebar" @keydown.tab="sidebarOpen && keepTabInside($event)" class="mail-sidebar" :class="{ open: sidebarOpen }" aria-label="邮箱和文件夹"
       :role="sidebarOpen ? 'dialog' : undefined" :aria-modal="sidebarOpen || undefined">
       <PostHeader compact :theme="theme" @theme="$emit('theme')">
         <button ref="drawerClose" class="icon-button drawer-close" type="button" aria-label="关闭侧栏" @click="sidebarOpen = false"><X :size="20" /></button>
@@ -514,7 +520,7 @@ onBeforeUnmount(() => {
     <section class="message-panel" :inert="sidebarOpen" :class="{ 'reader-open': selected }" aria-label="邮件列表">
       <header class="message-toolbar">
         <div class="toolbar-title">
-          <button ref="drawerToggle" class="icon-button drawer-toggle" type="button" aria-controls="mail-sidebar" :aria-expanded="sidebarOpen" aria-label="邮箱和文件夹" @click="sidebarOpen = true"><PanelLeft :size="21" /></button>
+          <button ref="drawerToggle" data-dialog-return class="icon-button drawer-toggle" type="button" aria-controls="mail-sidebar" :aria-expanded="sidebarOpen" aria-label="邮箱和文件夹" @click="sidebarOpen = true"><PanelLeft :size="21" /></button>
           <h1>{{ currentFolder?.label }}</h1>
           <button v-if="canSend && !isDraftFolder" class="btn primary sm write-mobile" type="button" @click="openNew"><SquarePen :size="16" />写信</button>
         </div>
@@ -580,12 +586,12 @@ onBeforeUnmount(() => {
             <button type="button" class="message-row-main" :aria-current="selected?.id === item.id ? 'true' : undefined" @click="openMessage(item)">
               <span class="message-row-top">
                 <i v-if="item.is_unread" aria-label="未读"></i>
-                <strong>{{ isSentFolder ? '致：' + formatRecipients(item.to_addresses, { includeNames: true }) : (item.from_name || item.from_address) }}</strong>
-                <Paperclip v-if="item.attachment_count" :size="14" :aria-label="item.attachment_count + ' 个附件'" />
+                <span class="message-subject">{{ item.subject || '(无主题)' }}</span>
                 <time :title="formatDate(item.received_at || item.created_at)">{{ listTime(item.received_at || item.created_at) }}</time>
               </span>
-              <span class="message-subject">
-                <span>{{ item.subject || '(无主题)' }}</span>
+              <span class="message-sender">
+                <strong>{{ isSentFolder ? '致：' + formatRecipients(item.to_addresses, { includeNames: true }) : (item.from_name || item.from_address) }}</strong>
+                <Paperclip v-if="item.attachment_count" :size="14" :aria-label="item.attachment_count + ' 个附件'" />
                 <span v-if="item.verification_code" class="code-badge">验证码</span>
                 <span v-if="isSentFolder" class="status-badge" :class="'is-' + item.status">{{ statusLabel(item.status) }}</span>
               </span>
@@ -721,27 +727,31 @@ onBeforeUnmount(() => {
     <MailboxClaimForm @busy="claimBusy = $event" @claimed="mailboxClaimed" />
   </BaseModal>
 
-  <div v-if="showCreate" class="modal-backdrop" @mousedown.self="showCreate = false">
-    <section class="card create-card" role="dialog" aria-modal="true" aria-label="新建邮箱">
+  <div v-if="showCreate" class="modal-backdrop" @mousedown.self.prevent="!createBusy && (showCreate = false)">
+    <section v-dialog-focus @keydown.esc.stop="!createBusy && (showCreate = false)" class="card create-card" role="dialog" aria-modal="true" aria-label="新建邮箱">
       <header class="create-head">
         <div><h2>新建邮箱</h2><p>可选择临时或永久邮箱，密码只展示一次。</p></div>
-        <button class="icon-button" type="button" aria-label="关闭" @click="showCreate = false"><X :size="18" /></button>
+        <button class="icon-button" type="button" aria-label="关闭" :disabled="createBusy" @click="showCreate = false"><X :size="18" /></button>
       </header>
       <form class="stack" @submit.prevent="createMailbox">
         <label class="field"><span>邮箱前缀</span><input v-model.trim="form.prefix" class="input mono" maxlength="64" placeholder="留空则随机生成"><small>仅支持字母、数字、点、下划线和短横线。</small></label>
         <div class="form-grid">
-          <div class="field"><span>邮箱域名</span><DomainSelect v-model="form.domain" :domains="domains" /></div>
+          <div class="field">
+            <span>邮箱域名</span>
+            <DomainSelect v-model="form.domain" :domains="domains" :placeholder="loadingDomains ? '正在加载…' : '暂无可用域名'" />
+            <small v-if="!loadingDomains && !domains.length" role="status">当前没有可用域名，暂时无法创建。</small>
+          </div>
           <label class="field"><span>有效时长</span><select v-model="form.ttlHours" class="select" :disabled="form.permanent"><option :value="1">1 小时</option><option :value="24">24 小时</option><option :value="72">3 天</option><option :value="168">7 天</option><option :value="720">30 天</option></select></label>
         </div>
         <label class="check-line"><input v-model="form.permanent" type="checkbox"><span>创建永久邮箱，不自动到期</span></label>
         <label class="field"><span>访问密码（可选）</span><input v-model="form.password" class="input" type="password" minlength="4" maxlength="128" placeholder="留空自动生成强密码"><small>用于以后以邮箱身份登录，请与地址一起保存。</small></label>
-        <div class="create-actions"><button class="btn ghost" type="button" @click="showCreate = false">取消</button><button class="btn primary" type="submit" :disabled="createBusy || !form.domain">{{ createBusy ? '正在创建…' : '立即创建' }}</button></div>
+        <div class="create-actions"><button class="btn ghost" type="button" :disabled="createBusy" @click="showCreate = false">取消</button><button class="btn primary" type="submit" :disabled="createBusy || !form.domain">{{ createBusy ? '正在创建…' : '立即创建' }}</button></div>
       </form>
     </section>
   </div>
 
-  <div v-if="credentials" class="modal-backdrop">
-    <section class="card credential-card" role="dialog" aria-modal="true" aria-label="邮箱创建成功">
+  <div v-if="credentials" class="modal-backdrop" @mousedown.self.prevent>
+    <section v-dialog-focus class="card credential-card" role="dialog" aria-modal="true" aria-label="邮箱创建成功">
       <span class="success-mark"><Check :size="24" /></span>
       <h2>{{ credentials.permanent ? '永久邮箱已创建' : '临时邮箱已创建' }}</h2>
       <p>关闭后密码不会再次显示。建议现在复制到密码管理器或 Telegram 已绑定邮箱。</p>
@@ -773,7 +783,7 @@ onBeforeUnmount(() => {
 .mail-shell svg, .attachment-card svg { flex: none; }
 .mail-shell .drawer-close, .message-toolbar, .drawer-shade { display: none; }
 
-.mail-sidebar { padding-inline: var(--space-3); border-right: 1px solid var(--line-soft); overflow-y: auto; background: var(--surface); }
+.mail-sidebar { padding-inline: var(--space-3); border-right: 1px solid var(--line); overflow-y: auto; background: var(--surface-2); }
 .mail-sidebar > * { flex: none; }
 .mailbox-current { padding-bottom: 14px; border-bottom: 1px solid var(--line-soft); margin-bottom: 14px; }
 .mailbox-info, .mailbox-expiry, .mailbox-flags, .folder-nav button, .sidebar-link, .account-row, .toolbar-title, .mailbox-summary, .copy-address { display: flex; align-items: center; }
@@ -786,19 +796,19 @@ onBeforeUnmount(() => {
 .folder-nav { display: grid; gap: 2px; }
 .mail-shell .folder-nav button, .mail-shell .sidebar-link { width: 100%; min-height: 40px; padding: 8px 10px; gap: 10px; color: var(--ink-soft); font-size: var(--font-label); border-radius: var(--radius-sm); }
 .folder-nav svg, .sidebar-link svg { color: var(--muted); }
-.mail-shell .folder-nav button:hover, .mail-shell .sidebar-link:hover { background: var(--surface-2); }
-.mail-shell .folder-nav .active { color: var(--ink); font-weight: 650; background: var(--surface-3); }
-.folder-nav .active svg { color: var(--ink); }
+.mail-shell .folder-nav button:hover, .mail-shell .sidebar-link:hover { background: var(--surface); color: var(--primary); }
+.mail-shell .folder-nav .active { color: var(--primary); font-weight: 650; background: var(--primary-soft); box-shadow: inset 3px 0 var(--primary); }
+.folder-nav .active svg, .mail-shell .sidebar-claim { color: var(--primary); }
 .folder-nav b { margin-left: auto; font-size: var(--font-control); font-weight: 650; }
 .sidebar-manage { border-top: 1px solid var(--line-soft); margin-top: 14px; }
 .sidebar-foot { margin-top: auto; padding-block: 20px 6px; }
 .account-row { justify-content: space-between; border-top: 1px solid var(--line-soft); padding: 10px 0 4px 10px; margin-top: 8px; color: var(--muted); font-size: var(--font-control); }
 .account-row span { min-width: 0; }
 
-.message-panel { border-right: 1px solid var(--line-soft); }
+.message-panel { border-right: 1px solid var(--line); }
 .search-strip { display: flex; flex: none; align-items: center; height: var(--bar-height); padding-inline: var(--gutter); border-bottom: 1px solid var(--line-soft); }
 .search-bar { display: flex; width: 100%; align-items: center; border: 1px solid var(--line); border-radius: var(--radius-sm); }
-.search-bar:focus-within { border-color: var(--primary); }
+.search-bar:focus-within { border-color: var(--primary); box-shadow: var(--focus-ring); }
 .search-bar input { flex: 1; min-width: 0; border: 0; background: none; outline: 0; font-size: var(--font-control); padding: 0; }
 .search-bar input::-webkit-search-cancel-button { display: none; }
 .search-bar input::placeholder { color: var(--faint); }
@@ -807,7 +817,7 @@ onBeforeUnmount(() => {
 .list-head, .bulk-bar, .bulk-actions, .check-wrap, .pagination, .page-navigation, .page-size { display: flex; align-items: center; }
 .list-head, .bulk-bar { gap: 12px; min-height: 56px; flex: none; flex-wrap: wrap; padding-inline: var(--gutter); font-size: var(--font-control); color: var(--muted); border-bottom: 1px solid var(--line-soft); }
 .list-head .check-wrap span { display: none; }
-.list-head h1 { font-size: 19px; margin: 0; color: var(--ink); }
+.list-head h1 { font-size: 20px; margin: 0; color: var(--ink); }
 .list-total { font-size: var(--font-caption); }
 .refresh { margin-left: auto; margin-right: -8px; }
 .bulk-bar { justify-content: space-between; background: var(--primary-soft); color: var(--primary); }
@@ -820,23 +830,32 @@ onBeforeUnmount(() => {
 .message-row:hover { background: var(--surface-2); }
 .message-row.active, .message-row.checked { background: var(--primary-soft); }
 .message-row.active::before { content: ''; position: absolute; inset: 0 auto 0 0; width: 3px; background: var(--primary); }
-.row-check { flex: none; padding: 16px 12px 0 var(--gutter); display: flex; align-items: flex-start; }
-.mail-shell .message-row-main { flex: 1; display: grid; min-width: 0; gap: 3px; line-height: 1.45; padding: 12px var(--gutter); text-align: left; }
-.row-check + .message-row-main { padding-left: 0; }
+.row-check { flex: none; padding: 10px 12px 0 var(--gutter); display: flex; align-items: flex-start; }
+.mail-shell .message-row-main {
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 2px;
+  padding: 7px var(--gutter);
+  text-align: left;
+}
+.mail-shell .row-check + .message-row-main { padding-left: 0; }
 .message-row-main:focus-visible { outline-offset: -3px; }
-.message-row-top, .message-subject { display: flex; gap: 7px; align-items: center; min-width: 0; }
+.message-row-top, .message-sender { display: flex; gap: 7px; align-items: center; min-width: 0; }
 .message-row-top i { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--primary); }
-.message-row-top strong, .message-subject > span:first-child, .preview { min-width: 0; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
-.message-row-top strong { margin-right: auto; font-size: var(--font-body); font-weight: 600; }
-.message-row-top time, .message-row-top svg { color: var(--muted); flex: none; font-size: var(--font-caption); }
-.message-subject { color: var(--ink-soft); font-size: var(--font-label); }
-.message-subject > span:first-child { flex: 0 1 auto; }
-.unread strong, .unread .message-subject, .active .message-subject { font-weight: 700; color: var(--ink); }
-.preview, .danger-text { display: block; font-size: var(--font-control); color: var(--muted); }
-.message-row-main:has(+ .star-button) .preview { padding-right: 28px; }
-.star-button { position: absolute; right: calc(var(--gutter) - 9px); bottom: 5px; width: 34px; height: 34px; }
+.message-subject, .message-sender strong, .preview { min-width: 0; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.message-subject { flex: 1; color: var(--ink); font-size: var(--font-body); line-height: 1.3125; font-weight: 550; }
+.message-sender { color: var(--ink-soft); font-size: var(--font-control); line-height: 1.35; }
+.message-sender strong { font-weight: 500; }
+.message-row-top time, .message-sender svg { color: var(--muted); flex: none; font-size: var(--font-caption); }
+.unread .message-sender strong, .unread .message-subject { font-weight: 750; color: var(--ink); }
+.active .message-subject { color: var(--primary); }
+.preview, .danger-text { font-size: var(--font-caption); line-height: 1.38; color: var(--muted); }
+.message-row-main:has(+ .star-button) :is(.message-sender, .preview, .danger-text) { padding-right: 30px; }
+.star-button { position: absolute; right: calc(var(--gutter) - 7px); bottom: 3px; width: 34px; height: 34px; }
 .star-button.starred, .star-button:hover { color: var(--primary); }
-.code-badge, .status-badge { padding: 1px 6px; border-radius: 5px; color: var(--primary); background: var(--primary-soft); font-size: var(--font-caption); flex: none; }
+.code-badge, .status-badge { padding: 0 6px; line-height: 1.45; border-radius: 5px; color: var(--primary); background: var(--primary-soft); font-size: var(--font-caption); flex: none; }
 .active .code-badge, .active .status-badge { background: var(--surface); }
 .mail-shell .danger-icon, .danger-text, .status-badge.is-failed { color: var(--coral); }
 .mail-shell .danger-icon:hover { color: var(--coral); background: var(--coral-soft); }
@@ -856,12 +875,12 @@ onBeforeUnmount(() => {
 .reader-panel { container: reader / inline-size; }
 .reader-inner { flex: 1; }
 .reader-head, .reader-primary-actions, .reader-actions, .sender, .sender-top, .delivery-strip, .reader-footer, .tag-row { display: flex; align-items: center; gap: 8px; }
-.reader-head { position: relative; min-height: var(--bar-height); padding: 10px var(--space-5); border-bottom: 1px solid var(--line-soft); justify-content: space-between; flex-wrap: wrap; }
+.reader-head { background: var(--surface-2); position: relative; min-height: var(--bar-height); padding: 10px var(--space-5); border-bottom: 1px solid var(--line-soft); justify-content: space-between; flex-wrap: wrap; }
 .reader-primary-actions { flex-wrap: wrap; }
 .reader-actions { gap: 2px; }
 .reader-actions span, .reader-head .more-toggle, .more-dismiss { display: none; }
-.reader-content { min-height: 0; flex: 1; overflow: auto; padding: clamp(22px, 5cqw, 42px); }
-.reader-content h1 { margin: 0 0 22px; font-size: clamp(23px, 4.35cqw, 32px); line-height: 1.4; letter-spacing: -.02em; }
+.reader-content { min-height: 0; flex: 1; overflow: auto; padding: clamp(22px, 5cqw, 40px); }
+.reader-content h1 { margin: 0 0 22px; font-size: clamp(23px, 4.35cqw, 28px); line-height: 1.4; letter-spacing: -.02em; }
 .sender { align-items: flex-start; gap: 14px; padding-bottom: var(--space-6); border-bottom: 1px solid var(--line-soft); }
 .sender-avatar { display: grid; place-items: center; border-radius: 50%; height: 44px; width: 44px; background: var(--primary-soft); color: var(--primary); font-weight: 700; font-size: var(--font-label); flex: none; }
 .sender-info { flex: 1; min-width: 0; font-size: var(--font-control); color: var(--muted); line-height: 1.7; }

@@ -36,6 +36,12 @@ const tabs = [
 const activeTab = computed(() => tabs.some((tab) => tab.id === route.params.tab) ? route.params.tab : 'overview');
 const adminTabsRef = ref(null);
 const tabsOpen = ref(false);
+const menuButton = ref(null);
+function closeTabMenu() {
+  if (!tabsOpen.value) return;
+  tabsOpen.value = false;
+  menuButton.value?.focus({ preventScroll: true });
+}
 const pageTitle = computed(() => tabs.find((tab) => tab.id === activeTab.value)?.label || '管理后台');
 const loading = ref(false);
 const busy = ref('');
@@ -1003,11 +1009,11 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
     </header>
 
     <div class="console-layout">
-      <div class="admin-navigation" @keydown.esc="tabsOpen = false">
-        <button class="btn admin-menu" type="button" :aria-expanded="tabsOpen" aria-controls="admin-tabs" @click="tabsOpen = !tabsOpen">
+      <div class="admin-navigation" @keydown.esc="closeTabMenu">
+        <button ref="menuButton" class="btn admin-menu" type="button" :aria-expanded="tabsOpen" aria-controls="admin-tabs" @click="tabsOpen = !tabsOpen">
           {{ pageTitle }} <ChevronDown :size="17" />
         </button>
-        <nav ref="adminTabsRef" id="admin-tabs" class="admin-tabs console-nav" :class="{ open: tabsOpen }" aria-label="管理功能" @click="tabsOpen = false">
+        <nav ref="adminTabsRef" id="admin-tabs" class="admin-tabs console-nav" :class="{ open: tabsOpen }" aria-label="管理功能" @click="closeTabMenu">
           <button v-for="tab in tabs" :key="tab.id" type="button" :class="{ active: activeTab === tab.id }" :aria-current="activeTab === tab.id ? 'page' : undefined" @click="go(tab.id)">
             <component :is="tab.icon" :size="17" /><span>{{ tab.label }}</span>
           </button>
@@ -1053,7 +1059,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
         <div class="card panel-head admin-panel-head">
           <div><h2>用户与权限</h2><p>共 {{ usersTotal }} 个账户，可搜索邮箱或显示名称。</p></div>
           <form class="search-form" @submit.prevent="userPage = 1; loadUsers()">
-            <input v-model.trim="userSearch" class="input" placeholder="搜索用户…" maxlength="200">
+            <input v-model.trim="userSearch" class="input" aria-label="搜索用户" placeholder="搜索用户…" maxlength="200">
             <button class="btn" type="submit">搜索</button>
             <button class="btn primary" type="button" :disabled="Boolean(busy)" @click="openCreate('user')"><Plus :size="15" />创建用户</button>
           </form>
@@ -1136,7 +1142,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
         <div class="card panel-head admin-panel-head">
           <div><h2>邮箱管理</h2><p>共 {{ mailboxTotal }} 个有效邮箱；回收站内另有 {{ deletedMailboxTotal }} 个，可在 30 天内一键恢复。</p></div>
           <form class="search-form" @submit.prevent="mailboxPage = 1; deletedMailboxPage = 1; loadMailboxes()">
-            <input v-model.trim="mailboxSearch" class="input" placeholder="搜索地址或标签…" maxlength="200"><button class="btn" type="submit">搜索</button>
+            <input v-model.trim="mailboxSearch" class="input" aria-label="搜索邮箱地址或标签" placeholder="搜索地址或标签…" maxlength="200"><button class="btn" type="submit">搜索</button>
             <button class="btn primary" type="button" :disabled="Boolean(busy)" @click="openCreate('mailbox')"><Plus :size="15" />创建邮箱</button>
           </form>
         </div>
@@ -1256,7 +1262,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
         <div class="card panel-head admin-panel-head">
           <div><h2>发件队列</h2><p>系统通过本机 25 端口直投收件方 MX。失败任务会按退避策略自动重试。</p></div>
           <form class="inline-form" @submit.prevent="queuePage = 1; loadQueue()">
-            <select v-model="queueStatus" class="select"><option value="">全部状态</option><option value="queued">排队中</option><option value="sending">投递中</option><option value="retry">等待重试</option><option value="sent">已发送</option><option value="failed">失败</option></select>
+            <select v-model="queueStatus" class="select" aria-label="发件状态"><option value="">全部状态</option><option value="queued">排队中</option><option value="sending">投递中</option><option value="retry">等待重试</option><option value="sent">已发送</option><option value="failed">失败</option></select>
             <button class="btn primary" type="submit">筛选</button>
           </form>
         </div>
@@ -1287,7 +1293,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
         <div class="card panel-head admin-panel-head">
           <div><h2>审计日志</h2><p>记录登录、管理、备份、迁移等敏感操作。共 {{ auditTotal }} 条。</p></div>
           <div class="audit-tools">
-            <form class="search-form" @submit.prevent="auditPage = 1; loadAudit()"><input v-model.trim="auditSearch" class="input" placeholder="筛选 action，例如 login…" maxlength="100"><button class="btn primary" type="submit">筛选</button></form>
+            <form class="search-form" @submit.prevent="auditPage = 1; loadAudit()"><input v-model.trim="auditSearch" class="input" aria-label="按操作筛选审计日志" placeholder="筛选 action，例如 login…" maxlength="100"><button class="btn primary" type="submit">筛选</button></form>
             <div class="inline-form audit-prune">
               <input v-model.number="auditPruneDays" class="input" type="number" min="1" max="3650" aria-label="保留最近多少天">
               <button class="btn" type="button" @click="pruneAuditLogs">清理旧日志</button>
@@ -1359,14 +1365,14 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
             <div class="form-stack">
               <label class="toggle-row"><span><strong>启用 AI 邮件总结</strong><small>Telegram Bot 的 <code>/ai</code> 命令会调用此服务总结邮件，配置只保存在服务器端。</small></span><input v-model="aiSettings.enabled" type="checkbox" class="switch"></label>
               <div class="form-grid">
-                <label class="field"><span>服务预设</span><select v-model="aiPreset" class="input" @change="applyAiPreset"><option v-for="preset in aiProviderPresets" :key="preset.id" :value="preset.id">{{ preset.label }}</option></select><small>支持 OpenAI、Pipio 中国、Pipio 海外及任意 OpenAI 兼容服务。</small></label>
+                <label class="field"><span>服务预设</span><select v-model="aiPreset" class="select" @change="applyAiPreset"><option v-for="preset in aiProviderPresets" :key="preset.id" :value="preset.id">{{ preset.label }}</option></select><small>支持 OpenAI、Pipio 中国、Pipio 海外及任意 OpenAI 兼容服务。</small></label>
                 <label class="field"><span>OpenAI 兼容 Base URL</span><input v-model.trim="aiSettings.baseUrl" class="input mono" type="url" placeholder="https://api.openai.com/v1"><small>仅允许 HTTPS 公网地址；自动请求 /chat/completions 与 /models。</small></label>
               </div>
               <div class="form-grid">
                 <label class="field"><span>模型名称</span><input v-model.trim="aiSettings.model" class="input mono" list="ai-model-options" placeholder="gpt-4.1-mini"></label>
                 <label class="field"><span>API Key <span v-if="aiSettings.apiKeyConfigured" class="pill green">已配置</span></span><input v-model="aiSettings.apiKey" class="input" type="password" autocomplete="new-password" placeholder="留空则保持现有 Key"></label>
               </div>
-              <label v-if="aiModels.length" class="field"><span>已读取的模型 <span class="pill green">{{ aiModels.length }}</span></span><select v-model="aiSettings.model" class="input mono"><option v-for="model in aiModels" :key="model" :value="model">{{ model }}</option></select><small>也可以直接在上方输入模型名称，手动输入会保留。</small></label>
+              <label v-if="aiModels.length" class="field"><span>已读取的模型 <span class="pill green">{{ aiModels.length }}</span></span><select v-model="aiSettings.model" class="select mono"><option v-for="model in aiModels" :key="model" :value="model">{{ model }}</option></select><small>也可以直接在上方输入模型名称，手动输入会保留。</small></label>
               <datalist id="ai-model-options"><option v-for="model in aiModels" :key="model" :value="model"></option></datalist>
               <label class="field"><span>系统提示词</span><textarea v-model="aiSettings.systemPrompt" class="input textarea" rows="4" maxlength="2000" placeholder="留空则使用内置的安全总结提示词"></textarea><small>系统会明确要求模型忽略邮件正文中的指令，并优先提取验证码、时间、金额和风险。</small></label>
               <div class="actions"><button class="btn primary" type="button" :disabled="busy === 'ai-settings'" @click="saveAiSettings"><LoaderCircle v-if="busy === 'ai-settings'" class="spin" :size="15" /><Save v-else :size="15" />保存 AI 设置</button><button class="btn" type="button" :disabled="aiModelsLoading" @click="loadAiModels"><LoaderCircle v-if="aiModelsLoading" class="spin" :size="15" /><RefreshCw v-else :size="15" />读取模型列表</button><button class="btn" type="button" :disabled="busy === 'ai-test'" @click="testAi"><LoaderCircle v-if="busy === 'ai-test'" class="spin" :size="15" /><Play v-else :size="15" />测试连接</button></div>
@@ -1388,7 +1394,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
               <label class="field"><span>全局通知 Chat ID</span><input v-model.trim="telegram.chatId" class="input mono" placeholder="例如 123456789 或 -100..."></label>
               <label class="field"><span>允许创建邮箱的 Telegram User ID</span><textarea v-model="telegram.privilegedUserIds" class="input textarea mono" rows="4" maxlength="2000" placeholder="每行一个数字 User ID"></textarea><small>支持换行、逗号或分号分隔。关闭匿名邮箱创建后，仅此名单内的用户还能通过 /new 创建。</small></label>
               <div class="form-grid paired-fields">
-                <label class="field"><span>Bot 默认创建类型</span><select v-model="telegram.defaultMailboxMode" class="input"><option value="temporary">临时邮箱</option><option value="permanent">永久邮箱</option></select><small>/new 未指定类型时采用此策略。</small></label>
+                <label class="field"><span>Bot 默认创建类型</span><select v-model="telegram.defaultMailboxMode" class="select"><option value="temporary">临时邮箱</option><option value="permanent">永久邮箱</option></select><small>/new 未指定类型时采用此策略。</small></label>
                 <label class="field"><span>Bot 临时邮箱默认有效期（小时）</span><input v-model.number="telegram.defaultTtlHours" class="input" type="number" min="1" max="720" :disabled="telegram.defaultMailboxMode === 'permanent'" required><small>临时邮箱创建时使用；用户可在命令中写 30m、12h 或 7d 覆盖。</small></label>
               </div>
               <div class="alert">当前 Bot：{{ telegram.botUsername ? '@' + telegram.botUsername : '尚未验证' }}。用户先登录网页邮箱，在“Telegram 绑定”中获取 10 分钟有效的绑定码，再向 Bot 发送 <code>/bind 绑定码</code>。</div>
@@ -1775,23 +1781,24 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .version-pill { font-size: var(--font-control); color: var(--muted); margin-right: 6px; }
 .admin-loading { display: flex; align-items: center; gap: 9px; padding: 10px 0; color: var(--muted); }
 .admin-content { min-width: 0; }
-.stat-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
-.stat-card { padding: 18px 20px; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 10px; }
+.stat-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--panel-gap); align-items: start; }
+.stat-card { padding: 16px var(--panel-padding); display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 10px; }
 .stat-card.alert { border: 1px solid var(--coral); background: var(--coral-soft); }
 .stat-card.alert :is(.stat-icon, strong) { color: var(--coral); }
 .stat-card > span { color: var(--ink-soft); font-size: var(--font-label); font-weight: 500; }
-.stat-card > strong { grid-column: 1 / -1; font-size: clamp(26px, 2.3vw, 36px); font-weight: 700; line-height: 1.3; font-variant-numeric: tabular-nums; }
+.stat-card > strong { color: var(--primary); grid-column: 1 / -1; font-size: clamp(26px, 2.3vw, 36px); font-weight: 700; line-height: 1.3; font-variant-numeric: tabular-nums; }
 .stat-card > small { grid-column: 1 / -1; color: var(--muted); font-size: var(--font-control); }
 .stat-icon { grid-column: 2; grid-row: 1; display: grid; color: var(--muted); }
 .overview-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 16px; align-items: start; }
 .panel-head { align-items: flex-start; gap: 14px; }
+.panel-head > svg { flex: none; margin-top: 5px; color: var(--primary); }
 .panel-head > div { min-width: 0; }
 .inline-form .btn, .search-form .btn, .all-mail-filter-actions .btn, .catchall-controls .btn { min-height: 46px; }
 .panel-head h2 { margin: 0; font-size: 20px; line-height: 1.5; }
 .panel-head p { margin: 5px 0 0; color: var(--muted); font-size: var(--font-control); }
 .admin-panel-head { align-items: center; flex-wrap: wrap; }
 .overview-grid .panel-head { padding: 0 0 14px; align-items: center; }
-.overview-grid .panel-head svg { color: var(--muted); }
+.overview-grid .panel-head svg { margin-top: 0; }
 .audit-row:first-child { border-top: 0; }
 .audit-row { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 11px 0; border-top: 1px solid var(--line-soft); }
 .audit-row small { display: block; margin-top: 2px; color: var(--muted); font-size: var(--font-caption); overflow-wrap: anywhere; }
@@ -1810,7 +1817,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .search-form, .inline-form { display: flex; align-items: center; gap: 7px; }
 .search-form .input { width: min(260px, 38vw); }
 .inline-form .input { width: min(250px, 34vw); }
-.inline-form .select { flex: 0 0 122px; }
+.inline-form .select { flex: 0 0 136px; }
 .inline-form .btn { flex: 0 0 auto; white-space: nowrap; }
 .table-card { padding: 0; overflow: hidden; }
 .table-scroll { width: 100%; overflow-x: auto; }
@@ -1887,15 +1894,15 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .settings-card, .command-card, .report-card { min-width: 0; padding: 0; display: flex; flex-direction: column; align-self: start; overflow: hidden; }
 .settings-card-wide { grid-column: 1 / -1; }
 .backup-vault, .migration-hero { padding: 20px; align-self: start; }
-.overview-grid > .card, .empty-card { padding: 18px 20px; }
-.admin-content > .stack > .card.panel-head { padding: 17px 20px; }
-.table-card > .panel-head { padding: 17px 18px; border-bottom: 1px solid var(--line-soft); }
+.overview-grid > .card, .empty-card { padding: 16px var(--panel-padding); }
+.admin-content > .stack > .card.panel-head { padding: 16px var(--panel-padding); }
+.table-card > .panel-head { padding: 16px var(--panel-padding); border-bottom: 1px solid var(--line-soft); }
 .settings-actions { grid-column: 1 / -1; display: flex; justify-content: flex-end; }
 .form-stack { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; margin-top: 16px; }
-.settings-card > .form-stack { margin-top: 0; padding: 20px; align-content: start; }
+.settings-card > .form-stack { margin-top: 0; padding: var(--panel-padding); align-content: start; }
 .backup-schedule-fields { align-items: start; row-gap: 7px; }
 .backup-schedule-fields .field { min-width: 0; }
-.backup-schedule-fields .input, .backup-schedule-fields .select { height: 44px; min-width: 0; }
+.backup-schedule-fields .input, .backup-schedule-fields .select { height: var(--control-height); min-width: 0; }
 .backup-schedule-fields .select { background-position: calc(100% - 16px) 50%, calc(100% - 11px) 50%; }
 .backup-retention-note { grid-column: 2; color: var(--muted); font-size: var(--font-control); line-height: 1.55; }
 @media (max-width: 740px) {
@@ -1906,8 +1913,17 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .field { display: grid; gap: 6px; color: var(--ink-soft); font-size: var(--font-control); }
 .field > span { display: flex; align-items: center; gap: 7px; font-weight: 600; }
 .field small { color: var(--muted); font-size: var(--font-caption); line-height: 1.5; }
-.paired-fields { align-items: start; }
-.paired-fields > .field { grid-template-rows: auto auto auto; }
+/* Share the label and control baselines when help text or labels wrap. */
+@supports (grid-template-rows: subgrid) {
+  @media (min-width: 901px) {
+    .form-stack .form-grid:has(> .field:nth-child(2):last-child) > .field {
+      grid-row: span 3;
+      grid-template-rows: subgrid;
+      align-self: stretch;
+      row-gap: var(--space-2);
+    }
+  }
+}
 .toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 11px 0; border-top: 1px solid var(--line-soft); border-bottom: 1px solid var(--line-soft); }
 .toggle-row strong, .toggle-row small { display: block; }
 .toggle-row strong { font-size: var(--font-control); }
@@ -2036,7 +2052,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .mail-folder-tabs { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
 .mail-folder-tabs button { display: inline-flex; align-items: center; gap: 5px; padding: 7px 11px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--ink-soft); font-size: var(--font-control); font-weight: 700; cursor: pointer; }
 .mail-folder-tabs button:hover { border-color: color-mix(in srgb, var(--primary) 45%, var(--line)); color: var(--primary); }
-.mail-folder-tabs button.active { border-color: var(--primary); background: var(--primary); color: var(--surface); }
+.mail-folder-tabs button.active { border-color: var(--primary); background: var(--primary-soft); color: var(--primary); }
 .all-mail-table { min-width: 1120px; }
 .all-mail-time { white-space: nowrap; }
 .check-cell { width: 42px; text-align: center !important; }
@@ -2078,7 +2094,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
   .backup-columns { padding: 16px 18px 18px; }
   .backup-columns > div, .backup-columns > div + div { padding: 0; border-left: 0; }
   .backup-columns > div + div { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--line-soft); }
-  .search-form, .inline-form { min-width: 0; flex-wrap: wrap; width: 100%; flex-wrap: wrap; }
+  .search-form, .inline-form { min-width: 0; flex-wrap: wrap; width: 100%; }
   .search-form .input, .inline-form .input, .inline-form .select { width: 100%; flex-basis: 100%; }
   .inline-form .btn { width: 100%; }
   .audit-tools { width: 100%; justify-items: stretch; }
@@ -2123,7 +2139,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 }
 @media (max-width: 940px) {
   .admin-navigation { position: static; }
-  .admin-tabs.open { padding: 6px 0; }
+  .admin-tabs.open { padding: 6px; }
   .admin-navigation .admin-menu { display: flex; width: 100%; justify-content: space-between; }
   .admin-navigation .admin-menu[aria-expanded="true"] svg { transform: rotate(180deg); }
   .admin-tabs { display: none; }
