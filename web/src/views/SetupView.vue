@@ -16,6 +16,8 @@ defineEmits(['theme']);
 const router = useRouter();
 const status = ref(null);
 const loading = ref(true);
+const loadError = ref('');
+const saveError = ref('');
 const saving = ref(false);
 const checking = ref(false);
 const checkResult = ref(null);
@@ -28,22 +30,30 @@ const isAdmin = computed(() => status.value?.isAdmin);
 
 async function loadStatus() {
   loading.value = true;
+  loadError.value = '';
   try {
     status.value = await api('/api/setup/status');
     form.appName = status.value.appName || appState.meta.appName;
     form.webDomain = status.value.webDomain || '';
     form.mailDomain = status.value.defaultDomain || '';
     form.publicIp = status.value.publicIp || '';
-  } catch (error) { toastError(error); }
+  } catch (error) {
+    loadError.value = error.message || '无法读取安装状态';
+    toastError(error);
+  }
   finally { loading.value = false; }
 }
 async function saveSetup() {
   saving.value = true;
+  saveError.value = '';
   try {
     const data = await api('/api/setup', { method: 'POST', body: form });
     toast(data.completed ? '安装信息已保存' : '配置已更新');
     await Promise.all([loadStatus(), loadAppState(true)]);
-  } catch (error) { toastError(error); }
+  } catch (error) {
+    saveError.value = error.message || '保存失败，请重试。';
+    toastError(error);
+  }
   finally { saving.value = false; }
 }
 async function checkDns() {
@@ -73,6 +83,10 @@ onMounted(loadStatus);
 
     <div v-if="loading" class="setup-loading"><span class="loading-orbit"></span><p>正在读取安装状态…</p></div>
 
+    <section v-else-if="loadError && !status" class="setup-gate setup-content card" role="alert">
+      <div><h2>安装状态加载失败</h2><p>{{ loadError }}</p></div>
+      <button class="btn" type="button" @click="loadStatus">重新加载</button>
+    </section>
     <template v-else-if="status">
       <section class="setup-hero">
         <div>
@@ -124,6 +138,7 @@ onMounted(loadStatus);
                 <label class="check-row"><input v-model="form.anonymousEnabled" type="checkbox">允许访客直接创建临时邮箱</label>
                 <label class="check-row"><input v-model="form.registrationEnabled" type="checkbox">开放用户账户注册</label>
               </div>
+              <p v-if="saveError" class="form-error" role="alert">{{ saveError }}</p>
               <div class="btn-row"><button class="btn primary" :disabled="saving" @click="saveSetup">{{ saving ? '正在保存…' : status.completed ? '更新公开设置' : '保存并生成 DNS 记录' }} <ArrowRight v-if="!saving" :size="15" /></button></div>
             </div>
           </section>
@@ -138,7 +153,7 @@ onMounted(loadStatus);
                 <div><span>证书管理</span><strong>{{ status.httpsManaged ? 'Caddy 自动托管' : '等待 WEB_DOMAIN 配置' }}</strong></div>
                 <div><span>预期地址</span><strong class="mono">{{ status.webDomain ? `https://${status.webDomain}` : '—' }}</strong></div>
               </div>
-              <div class="code-line"><code>./scripts/manage.sh domain</code><button class="icon-button" @click="copy('./scripts/manage.sh domain')"><Clipboard :size="14" /></button></div>
+              <div class="code-line"><code>./scripts/manage.sh domain</code><button class="icon-button" aria-label="复制域名管理命令" @click="copy('./scripts/manage.sh domain')"><Clipboard :size="14" /></button></div>
               <div class="port-list"><span><b>80</b> ACME 验证 / HTTP 跳转</span><span><b>443</b> HTTPS</span><span><b>25</b> SMTP 收信</span></div>
               <p class="fine-print">云服务商常默认封锁 25 端口。请先提交解封申请，再设置 PTR/rDNS。若使用外部 CDN，请确认其支持 25 端口或在 DNS 中绕过代理。</p>
             </div>
@@ -208,22 +223,22 @@ onMounted(loadStatus);
 </template>
 
 <style scoped>
-.setup-page { background: var(--surface-2); min-height: 100dvh; overflow-wrap: anywhere; }
+.setup-page { background: var(--bg); min-height: 100dvh; overflow-wrap: anywhere; }
 .setup-nav-actions { display: flex; align-items: center; gap: 10px; }
 .setup-loading { min-height: 65vh; display: grid; place-content: center; justify-items: center; color: var(--muted); }
 .setup-hero, .setup-content { width: var(--page-width); margin: auto; }
-.setup-hero { display: grid; grid-template-columns: 1fr 1.25fr; align-items: center; gap: 6%; padding-block: 40px; }
+.setup-hero { display: grid; grid-template-columns: 1fr 1.25fr; align-items: center; gap: 5%; padding-block: 32px; }
 .setup-hero h1 { margin: 0; font-size: clamp(30px, 3.4vw, 44px); line-height: 1.3; letter-spacing: -.03em; }
 .setup-hero > div > p { margin: 12px 0 0; color: var(--ink-soft); line-height: 1.8; }
-.setup-progress-card { border-radius: var(--radius); background: var(--primary); color: var(--on-primary); padding: 22px 24px; }
-.setup-progress-card > span { font-size: var(--font-control); }
+.setup-progress-card { border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); color: var(--ink); padding: var(--panel-padding); }
+.setup-progress-card > span { color: var(--muted); font-size: var(--font-control); }
 .setup-progress-card > strong { display: block; margin-top: 2px; font-size: 21px; }
-.progress-line { height: 4px; margin: 14px 0 18px; overflow: hidden; background: color-mix(in srgb, currentColor 25%, transparent); border-radius: 4px; }
-.progress-line i { display: block; height: 100%; background: currentColor; }
+.progress-line { height: 4px; margin: 14px 0 18px; overflow: hidden; background: var(--surface-3); border-radius: 4px; }
+.progress-line i { display: block; height: 100%; background: var(--primary); }
 .setup-progress-card ul { margin: 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; list-style: none; }
 .setup-progress-card li { display: flex; align-items: center; gap: 8px; font-size: var(--font-control); }
 .setup-progress-card li span, .setup-progress-card li svg { flex: none; width: 19px; height: 19px; display: grid; place-items: center; border: 1px solid currentColor; border-radius: 50%; font-size: 12px; }
-.setup-progress-card li.done svg { background: var(--on-primary); color: var(--primary); padding: 2px; }
+.setup-progress-card li.done svg { background: var(--primary); color: var(--on-primary); padding: 2px; }
 .setup-content { padding-bottom: 80px; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-5); }
 .setup-gate { padding: 28px; display: flex; align-items: center; gap: 20px; border-left: 3px solid var(--primary); }
 .setup-gate > svg { color: var(--primary); flex-shrink: 0; }

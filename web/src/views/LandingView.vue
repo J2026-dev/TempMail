@@ -175,25 +175,35 @@ async function copyCredentials() {
 </template>
 
 <style scoped>
-.landing-page { color: var(--ink); overflow-wrap: anywhere; }
+.landing-page { background: var(--bg); color: var(--ink); overflow-wrap: anywhere; }
 .landing-hero, .feature-grid, #workflow, footer { width: var(--page-width); margin-inline: auto; }
 .landing-hero {
   display: grid;
-  grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.18fr) minmax(0, 1fr);
   grid-template-areas: "intro art" "form art";
   align-items: center;
-  gap: var(--space-8) clamp(36px, 7vw, 112px);
-  padding-block: clamp(64px, 7vw, 104px) clamp(72px, 8vw, 120px);
+  gap: 24px clamp(36px, 6vw, 88px);
+  padding-block: clamp(36px, 4vw, 56px);
 }
 .intro { grid-area: intro; align-self: end; }
 .intro h1, h2, p { margin: 0; }
-.intro h1 { font-size: clamp(40px, 4vw, 56px); line-height: 1.28; font-weight: 750; letter-spacing: -.04em; }
+.intro h1 { font-size: clamp(36px, 3.5vw, 44px); line-height: 1.28; font-weight: 750; letter-spacing: -.04em; }
 .intro p { text-wrap: balance; margin-top: var(--space-3); font-size: clamp(16px, 1.4vw, 18px); color: var(--ink-soft); }
 .hero-art { grid-area: art; color: var(--primary); width: 100%; display: block; }
-.quick-form { grid-area: form; display: grid; align-self: start; gap: var(--space-6); }
+.quick-form {
+  grid-area: form;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-self: start;
+  gap: var(--space-5);
+  padding: clamp(24px, 2.2vw, 32px);
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
 .quick-form .field > label, .duration legend { font-size: var(--font-body); color: var(--ink); letter-spacing: 0; font-weight: 600; }
 .address-input { display: flex; flex-wrap: wrap; border-radius: var(--radius-sm); border: 1px solid var(--line); overflow: hidden; }
-.address-input:focus-within { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-soft); }
+.address-input:focus-within { border-color: var(--primary); box-shadow: var(--focus-ring); }
 .address-input .input { flex: 1 0 min(100%, 215px); min-height: 52px; padding-left: var(--space-4); border: 0; border-radius: 0; box-shadow: none; }
 .address-input .domain-select { flex: 1 1 max-content; min-width: min(100%, 138px); max-width: 100%; min-height: 52px; border: none; border-radius: 0; padding-inline: var(--space-4); }
 .quick-form output { font-size: var(--font-control); color: var(--muted); font-weight: 400; }
@@ -208,21 +218,21 @@ async function copyCredentials() {
 .periods input:checked + span { background: var(--primary-soft); border-color: var(--primary); box-shadow: inset 0 0 0 .5px var(--primary); color: var(--primary); font-weight: 650; }
 .periods input:focus-visible + span { outline: 2px solid var(--primary); outline-offset: 2px; }
 .quick-form .quick-submit { gap: 12px; min-height: 52px; margin-top: 4px; font-size: 17px; }
-.credentials { display: grid; margin: 0; padding: 4px 20px; border: 1px solid var(--line); border-radius: var(--radius); }
-.credentials div { display: grid; grid-template-columns: 78px minmax(0, 1fr); gap: 12px; padding-block: 14px; }
+.credentials { display: grid; margin: 0; padding: 0; }
+.credentials div { display: grid; grid-template-columns: 68px minmax(0, 1fr); gap: 12px; padding-block: 14px; }
 .credentials div + div { border-top: 1px solid var(--line-soft); }
 .credentials dt { color: var(--muted); }
 .credentials dd { margin: 0; font-weight: 600; user-select: all; }
 .result-actions { display: flex; gap: 12px; flex-wrap: wrap; }
 .result-actions .btn { min-height: 48px; flex: 1 0 auto; }
-#features { background: var(--surface-2); border-block: 1px solid var(--line-soft); }
-.feature-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(24px, 5vw, 80px); padding-block: 46px; }
+#features { background: var(--surface); border-block: 1px solid var(--line-soft); }
+.feature-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(24px, 4vw, 64px); padding-block: 36px; }
 .feature-grid article { display: flex; gap: 16px; }
-.feature-grid svg { color: var(--primary); flex: none; margin-top: 2px; }
+.feature-grid svg { color: var(--primary); background: var(--primary-soft); border-radius: 10px; padding: 10px; width: 44px; height: 44px; flex: none; }
 .feature-grid h2 { font-size: 19px; margin-bottom: 6px; }
 .feature-grid p { text-wrap: pretty; }
 .feature-grid p, .guide p { font-size: var(--font-body); line-height: 1.75; color: var(--muted); }
-#workflow { display: grid; grid-template-columns: 1fr 2fr; gap: 24px; padding-block: 80px; }
+#workflow { display: grid; grid-template-columns: 1fr 2fr; gap: 24px; padding-block: 48px; }
 #workflow h2 { font-size: 30px; }
 #workflow a { display: inline-flex; align-items: center; gap: 8px; margin-top: 14px; color: var(--primary); font-weight: 600; }
 .guide details { border-bottom: 1px solid var(--line-soft); }
@@ -240,9 +250,9 @@ footer a { flex: none; }
   .feature-grid article { flex-direction: column; gap: 10px; }
 }
 @media (max-width: 740px) {
-  .landing-hero { grid-template-columns: 1fr; grid-template-areas: "intro" "form"; position: relative; padding-block: 48px 56px; gap: 28px; }
+  .landing-hero { grid-template-columns: 1fr; grid-template-areas: "intro" "form"; position: relative; padding-block: 36px; gap: 20px; }
   .hero-art { position: absolute; top: 26px; right: 0; width: 106px; }
-  .intro h1 { font-size: clamp(30px, 8.5vw, 40px); padding-right: 90px; }
+  .intro h1 { font-size: clamp(32px, 8.5vw, 40px); padding-right: 90px; }
   .intro p { margin-top: 24px; }
   .feature-grid, #workflow { grid-template-columns: 1fr; padding-block: 36px; }
   .feature-grid article { flex-direction: row; gap: 16px; }
@@ -251,7 +261,16 @@ footer a { flex: none; }
   #workflow h2 { font-size: 24px; }
   #workflow a { margin-top: 6px; }
   .guide summary { font-size: var(--font-body); }
-  .quick-form { gap: 20px; }
+  .quick-form { gap: 18px; padding: 18px 16px; }
+  .address-input { flex-direction: column; flex-wrap: nowrap; }
+  .address-input .input, .address-input .domain-select { flex: none; width: 100%; }
+  .address-input .domain-select { border-top: 1px solid var(--line-soft); }
+  .credentials div { grid-template-columns: 1fr; gap: 4px; }
+  .result-actions .btn { flex-basis: 100%; }
   .address-input .input, .address-input .domain-select { min-height: 48px; }
+}
+@media (max-width: 350px) {
+  .intro h1 { font-size: 29px; padding-right: 72px; }
+  .hero-art { width: 82px; }
 }
 </style>

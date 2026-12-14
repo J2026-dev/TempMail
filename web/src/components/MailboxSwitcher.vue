@@ -55,16 +55,17 @@ function select(id) {
 
 <style scoped>
 .switcher-controls, .switcher-toggle, .mailbox-item { display: flex; align-items: center; gap: 6px; }
-.switcher-toggle, .switcher-controls .copy-mailbox { min-height: 38px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); }
+.switcher-toggle, .switcher-controls .copy-mailbox { min-height: 42px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); }
 .switcher-toggle, .mailbox-item { min-width: 0; text-align: left; font-size: var(--font-control); padding: 8px; line-height: 1.45; }
 .switcher-toggle { gap: 4px; flex: 1; color: var(--ink); }
 .switcher-toggle span, .mailbox-item span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .switcher-toggle svg, .copy-mailbox { color: var(--muted); }
 .switcher-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
 .switcher-toggle:hover, .switcher-toggle[aria-expanded="true"] { border-color: var(--primary); }
-.mailbox-stack { display: grid; margin-top: 6px; max-height: 34dvh; overflow-y: auto; border: 1px solid var(--line-soft); border-radius: var(--radius-sm); }
+.mailbox-stack { display: grid; margin-top: 6px; max-height: 34dvh; overflow-y: auto; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-sm); }
 .mailbox-item { color: var(--ink-soft); background: transparent; border: 0; }
 .mailbox-item + .mailbox-item { border-top: 1px solid var(--line-soft); }
+.mailbox-item:focus-visible { outline-offset: -2px; }
 .mailbox-item:hover { background: var(--surface-2); }
 .mailbox-item[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary); }
 .mailbox-item strong, .mailbox-item small { display: block; }
