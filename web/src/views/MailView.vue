@@ -486,7 +486,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <button v-if="canSend && !isDraftFolder" class="btn primary compose-button" type="button" @click="sidebarOpen = false; openNew()">
+      <button v-if="canSend" class="btn primary compose-button" type="button" @click="sidebarOpen = false; openNew()">
         <SquarePen :size="17" />写信
       </button>
       <h2 class="sidebar-heading">邮件</h2>
@@ -522,7 +522,7 @@ onBeforeUnmount(() => {
         <div class="toolbar-title">
           <button ref="drawerToggle" data-dialog-return class="icon-button drawer-toggle" type="button" aria-controls="mail-sidebar" :aria-expanded="sidebarOpen" aria-label="邮箱和文件夹" @click="sidebarOpen = true"><PanelLeft :size="21" /></button>
           <h1>{{ currentFolder?.label }}</h1>
-          <button v-if="canSend && !isDraftFolder" class="btn primary sm write-mobile" type="button" @click="openNew"><SquarePen :size="16" />写信</button>
+          <button v-if="canSend" class="btn primary sm write-mobile" type="button" @click="openNew"><SquarePen :size="16" />写信</button>
         </div>
         <div v-if="activeMailbox" class="mailbox-summary">
           <button class="copy-address" type="button" title="复制邮箱地址" @click="copy(activeMailbox.address, '邮箱地址')">
@@ -768,9 +768,8 @@ onBeforeUnmount(() => {
 <style scoped>
 .mail-shell {
   --gutter: var(--space-4);
-  --bar-height: 62px;
   display: grid;
-  grid-template-columns: clamp(244px, 18.5vw, 288px) clamp(328px, 29vw, 440px) minmax(0, 1fr);
+  grid-template-columns: var(--sidebar-width) clamp(328px, 29vw, 440px) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   flex: 1;
   min-height: 0;
@@ -783,7 +782,7 @@ onBeforeUnmount(() => {
 .mail-shell svg, .attachment-card svg { flex: none; }
 .mail-shell .drawer-close, .message-toolbar, .drawer-shade { display: none; }
 
-.mail-sidebar { padding-inline: var(--space-3); border-right: 1px solid var(--line); overflow-y: auto; background: var(--surface-2); }
+.mail-sidebar { padding-inline: var(--sidebar-padding); border-right: 1px solid var(--line); overflow-y: auto; background: var(--surface-2); }
 .mail-sidebar > * { flex: none; }
 .mailbox-current { padding-bottom: 14px; border-bottom: 1px solid var(--line-soft); margin-bottom: 14px; }
 .mailbox-info, .mailbox-expiry, .mailbox-flags, .folder-nav button, .sidebar-link, .account-row, .toolbar-title, .mailbox-summary, .copy-address { display: flex; align-items: center; }
@@ -936,11 +935,10 @@ onBeforeUnmount(() => {
 .credential-card .alert { text-align: left; width: 100%; }
 .create-wide { width: 100%; }
 @media (max-width: 1080px) {
-  .mail-shell { --gutter: 14px; grid-template-columns: 236px 306px minmax(0, 1fr); }
-  .mail-sidebar { padding-inline: 10px; }
+  .mail-shell { --gutter: 14px; grid-template-columns: var(--sidebar-width) 306px minmax(0, 1fr); }
 }
 @media (max-width: 900px) {
-  .mail-shell { grid-template-columns: 236px minmax(0, 1fr); }
+  .mail-shell { grid-template-columns: var(--sidebar-width) minmax(0, 1fr); }
   .message-panel { border-right: 0; }
   .message-panel.reader-open, .reader-empty { display: none; }
   .list-empty .empty-art { display: block; }
@@ -951,7 +949,7 @@ onBeforeUnmount(() => {
 }
 @media (max-width: 680px) {
   .mail-shell { grid-template-columns: minmax(0, 1fr); }
-  .mail-sidebar { display: none; position: fixed; inset: 0 auto 0 0; z-index: 60; width: min(304px, 88vw); padding-inline: var(--space-4); }
+  .mail-sidebar { display: none; position: fixed; inset: 0 auto 0 0; z-index: 60; width: min(304px, 88vw); }
   .mail-sidebar.open { display: flex; }
   .mail-sidebar .drawer-close, .toolbar-title .drawer-toggle { display: grid; }
   .drawer-close { margin-left: auto; }

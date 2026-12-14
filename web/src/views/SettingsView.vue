@@ -6,6 +6,7 @@ import {
   AtSign, Bot, Check, Copy, ExternalLink, KeyRound, Link2, Mail,
   Plus, Save, Settings2, ShieldCheck, Trash2, UserRound, Users, X
 } from 'lucide-vue-next';
+import ConsoleFrame from '../components/ConsoleFrame.vue';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import WrappingSelect from '../components/WrappingSelect.vue';
 import DomainSelect from '../components/DomainSelect.vue';
@@ -15,6 +16,9 @@ import { api } from '../lib/api.js';
 import { appState, loadAppState } from '../lib/store.js';
 import { formatDate } from '../lib/format.js';
 import { toast, toastError } from '../lib/toast.js';
+
+defineProps({ theme: String });
+defineEmits(['theme', 'logout']);
 
 const route = useRoute();
 const router = useRouter();
@@ -287,21 +291,17 @@ watch(activeTab, async (tab) => {
 onMounted(refreshAll);
 </script>
 <template>
-  <div class="settings-page console-page">
-    <header class="settings-hero console-head">
-      <div><h1>用户设置</h1><p>管理账户、邮箱权限、通知和 API 密钥。</p></div>
-      <RouterLink to="/mail" class="btn">返回收件箱</RouterLink>
-    </header>
-
-    <div class="settings-layout console-layout">
+  <ConsoleFrame class="settings-page" title="用户设置" :section="tabs.find(tab => tab.id === activeTab)?.label"
+    :theme="theme" @theme="$emit('theme')" @logout="$emit('logout')">
+    <template #navigation>
       <nav class="settings-nav console-nav" aria-label="设置分类">
-        <RouterLink v-for="tab in tabs" :key="tab.id" :to="`/settings/${tab.id}`" :class="{ active: activeTab === tab.id }">
+        <RouterLink v-for="tab in tabs" :key="tab.id" :to="`/settings/${tab.id}`" :class="{ active: activeTab === tab.id }" :aria-current="activeTab === tab.id ? 'page' : undefined">
           <component :is="tab.icon" :size="16" /><span>{{ tab.label }}</span>
         </RouterLink>
         <div class="settings-nav-note"><ShieldCheck :size="15" /><span>所有修改都会写入审计日志。</span></div>
       </nav>
-
-      <div class="settings-main">
+    </template>
+    <div class="settings-main">
         <section v-if="activeTab === 'account'" class="settings-section stack">
           <div class="card settings-card">
             <div class="section-heading"><div><h2>当前账户</h2></div><UserRound :size="22" /></div>
@@ -469,8 +469,8 @@ onMounted(refreshAll);
             </div>
           </template>
         </section>
-      </div>
     </div>
+  </ConsoleFrame>
 
     <ConfirmDialog v-if="confirmDelete" title="删除这个邮箱？" message="邮箱会被停用并移出工作台，现有登录会话立即失效。邮件数据保留在数据库中，管理员可在备份恢复时找回。" confirm-text="删除邮箱" danger :busy="saving === 'delete'" @close="confirmDelete = false" @confirm="removeMailbox" />
     <ConfirmDialog v-if="memberToRemove" title="移除协作成员？" :message="`${memberToRemove.display_name || memberToRemove.email} 将立即失去这个邮箱的访问权限。`" confirm-text="移除成员" danger :busy="saving === 'member-remove'" @close="memberToRemove = null" @confirm="removeMember" />
@@ -483,7 +483,6 @@ onMounted(refreshAll);
         <div class="btn-row"><button class="btn primary" type="button" @click="copy(newKey.key, 'API Key')"><Copy :size="15" />复制密钥</button><button class="btn" type="button" @click="newKey = null"><X :size="15" />我已保存</button></div>
       </section>
     </div>
-  </div>
 </template>
 
 <style scoped>
@@ -606,11 +605,10 @@ onMounted(refreshAll);
 .key-reveal { width: min(680px, 100%); max-height: calc(100dvh - 32px); padding: var(--panel-padding); overflow: auto; }
 .key-code { width: 100%; padding: 16px; border: 1px solid var(--primary); color: var(--primary); font-size: var(--font-label); text-align: left; cursor: copy; }
 .empty-mini { padding: 20px; border: 1px dashed var(--line); color: var(--muted); text-align: center; }
-@media (max-width: 940px) {
-  .settings-nav-note { display: none; }
+@container workspace (max-width: 850px) {
   .bot-command-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-@media (max-width: 650px) {
+@container workspace (max-width: 610px) {
   .profile-grid { grid-template-columns: 1fr; }
   .profile-grid > div { border-right: 0; }
   .profile-grid > div:nth-last-child(2) { border-bottom: 1px solid var(--line); }
