@@ -72,6 +72,7 @@ const allowedStyles = {
     margin: [margin],
     'margin-top': [sideMargin], 'margin-right': [sideMargin], 'margin-bottom': [sideMargin], 'margin-left': [sideMargin],
     width: [/^(?:\d+(?:px|%)|auto|fit-content)$/i],
+    'min-width': [/^\d+(?:px|%)$/],
     'max-width': [/^\d+(?:px|%)$/],
     height: [/^\d+(?:px|%)$/],
     'line-height': [/^(?:\d+(?:\.\d+)?(?:px|em|rem|%)?|normal)$/i],

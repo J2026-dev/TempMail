@@ -12,6 +12,19 @@ import { sanitizeStaticSvg } from '../src/mail/static-svg.js';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jIJcAAAAASUVORK5CYII=', 'base64');
 const invoice = readFileSync(new URL('./fixtures/invoice.html', import.meta.url), 'utf8');
+const tableInvoice = readFileSync(new URL('./fixtures/invoice-table-spacing.html', import.meta.url), 'utf8');
+
+test('nested invoice spacer tables retain full-width white backgrounds', async () => {
+  const raw = `MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n${tableInvoice}`;
+  const legacy = cleanHtml(tableInvoice).replaceAll('min-width:100%', '');
+  const recovered = await recoverMailHtml(legacy, raw, { mailHtmlLayoutVersion: 4 });
+  for (const source of [tableInvoice, cleanHtml(tableInvoice), recovered]) {
+    const rendered = renderMailHtml(source, [], () => '');
+    assert.equal((rendered.match(/min-width:100%/g) || []).length, 4);
+    assert.equal((rendered.match(/height="25" style="background-color:#ffffff/g) || []).length, 2);
+  }
+  assert.doesNotMatch(cleanHtml('<table style="min-width:expression(alert(1))"><tr><td>Text</td></tr></table>'), /min-width|expression/);
+});
 
 test('invoice templates keep a continuous card background, spacing and border after sanitization', () => {
   for (const source of [invoice, cleanHtml(invoice)]) {
@@ -44,7 +57,7 @@ test('previously stored invoice layouts recover embedded CSS from original MIME'
   const stored = '<div><p>Invoice with lost background</p></div>';
   const recovered = await recoverMailHtml(stored, raw, { mailHtmlLayoutVersion: 3 });
   assert.match(renderMailHtml(recovered, [], () => ''), /background-color:#fff;border-top:10px solid #f6821f/);
-  assert.equal(await recoverMailHtml(stored, raw, { mailHtmlLayoutVersion: 4 }), stored);
+  assert.equal(await recoverMailHtml(stored, raw, { mailHtmlLayoutVersion: 5 }), stored);
 });
 
 test('legacy HTTP images remain inert in email HTML and get a session-bound HTTPS-site path', (t) => {
@@ -101,7 +114,7 @@ test('historical newsletters recover card spacing, backgrounds and contrast in t
     }
     assert.doesNotMatch(rendered, /class="btn"|background-image:|images\.example/);
   }
-  assert.equal(await recoverMailHtml(stored, raw, { mailHtmlLayoutVersion: 4 }), stored);
+  assert.equal(await recoverMailHtml(stored, raw, { mailHtmlLayoutVersion: 5 }), stored);
   assert.equal(await recoverMailHtml(stored, 'x'.repeat(8 * 1024 * 1024 + 1), {}), stored);
   const unsigned = renderMailHtml(original, [], () => '');
   assert.match(unsigned, /data-blocked-background="unavailable"/);

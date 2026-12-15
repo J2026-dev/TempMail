@@ -1,4 +1,5 @@
 <script setup>
+import ThemedSelect from '../components/ThemedSelect.vue';
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
@@ -1024,6 +1025,7 @@ onMounted(loadCurrent);
             </div>
             <EmptyState v-else title="还没有管理记录" text="完成首次配置后，关键操作会显示在这里。" />
           </section>
+          <div class="overview-side">
           <section class="card quick-panel">
             <div class="panel-head"><div><h2>邮局快捷操作</h2></div><ShieldCheck :size="19" /></div>
             <div class="quick-grid">
@@ -1034,6 +1036,14 @@ onMounted(loadCurrent);
             </div>
             <div class="admin-note"><CheckCircle2 :size="16" /><p>HTTPS 由 Caddy 自动申请和续期。网页或邮箱域名变更后，请同时检查 DNS、防火墙与反向代理配置。</p></div>
           </section>
+          <section class="card attention-panel">
+            <div class="panel-head"><h2>运行关注</h2><Activity :size="19" /></div>
+            <p class="attention-hint">查看域名、待投递邮件和最近备份任务。</p>
+            <button class="attention-row" type="button" @click="go('domains')"><span><Globe2 :size="18" />启用的邮件域名</span><strong>{{ overview?.stats?.active_domains ?? '—' }} 个</strong></button>
+            <button class="attention-row" type="button" @click="go('queue')"><span><Send :size="18" />待投递邮件</span><strong>{{ overview?.stats?.queued_outbound ?? '—' }} 封</strong></button>
+            <button class="attention-row" type="button" @click="go('backup')"><span><DatabaseBackup :size="18" />最近备份任务</span><strong :class="{ 'attention-warning': overview?.stats?.failed_backups }">{{ !overview ? '—' : overview.stats?.failed_backups == null ? '尚无记录' : overview.stats.failed_backups ? '执行失败' : '未报告失败' }}</strong></button>
+          </section>
+          </div>
         </div>
       </section>
 
@@ -1073,7 +1083,7 @@ onMounted(loadCurrent);
           <div><h2>域名与 DNS</h2><p>每个邮件域名都有独立 DKIM 密钥。创建后，请逐条配置下方 DNS 记录。</p></div>
           <form class="inline-form" @submit.prevent="createDomain">
             <input v-model.trim="domainForm.name" class="input" placeholder="example.com" maxlength="253" aria-label="邮箱域名" required :disabled="busy === 'domain'">
-            <select v-model="domainForm.status" class="select" aria-label="域名初始状态" :disabled="busy === 'domain'"><option value="pending">待配置</option><option value="active">启用</option></select>
+            <ThemedSelect v-model="domainForm.status" class="select" aria-label="域名初始状态" :disabled="busy === 'domain'"><option value="pending">待配置</option><option value="active">启用</option></ThemedSelect>
             <button class="btn primary" type="submit" :disabled="busy === 'domain'"><LoaderCircle v-if="busy === 'domain'" class="spin" :size="15" /><Globe2 v-else :size="15" />{{ busy === 'domain' ? '正在添加…' : '添加域名' }}</button>
           </form>
         </div>
@@ -1097,10 +1107,10 @@ onMounted(loadCurrent);
               <div v-if="domainMailboxLoading === domain.id" class="catchall-loading"><LoaderCircle class="spin" :size="15" />正在加载可用邮箱…</div>
               <div v-else class="catchall-controls">
                 <WrappingSelect class="catchall-picker" :text="domainMailboxes[domain.id]?.find(box => box.id === catchAllDrafts[domain.id])?.address || '关闭 Catch-all'">
-                  <select v-model="catchAllDrafts[domain.id]" class="select" aria-label="Catch-all 目标邮箱">
+                  <ThemedSelect v-model="catchAllDrafts[domain.id]" class="select" aria-label="Catch-all 目标邮箱">
                     <option value="">关闭 Catch-all</option>
                     <option v-for="mailbox in (domainMailboxes[domain.id] || [])" :key="mailbox.id" :value="mailbox.id">{{ mailbox.address }}</option>
-                  </select>
+                  </ThemedSelect>
                 </WrappingSelect>
                 <button class="btn primary sm" type="button" :disabled="busy === `catchall-${domain.id}`" @click="saveCatchAll(domain)"><Save :size="14" />{{ busy === `catchall-${domain.id}` ? '正在保存…' : '保存路由' }}</button>
               </div>
@@ -1192,7 +1202,7 @@ onMounted(loadCurrent);
             <label class="field"><span>起始日期</span><input v-model="allMailFilters.from" class="input" type="date"></label>
             <label class="field"><span>结束日期</span><input v-model="allMailFilters.to" class="input" type="date"></label>
             <label class="field all-mail-keyword"><span>关键字</span><input v-model.trim="allMailFilters.keyword" class="input" maxlength="300" placeholder="主题、正文、验证码…"></label>
-            <label class="field"><span>文件夹</span><select v-model="allMailFilters.folder" class="select"><option value="all">全部文件夹</option><option value="inbox">收件箱</option><option value="spam">垃圾邮件</option><option value="trash">回收站</option><option value="starred">已星标</option></select></label>
+            <label class="field"><span>文件夹</span><ThemedSelect v-model="allMailFilters.folder" class="select"><option value="all">全部文件夹</option><option value="inbox">收件箱</option><option value="spam">垃圾邮件</option><option value="trash">回收站</option><option value="starred">已星标</option></ThemedSelect></label>
             <div class="all-mail-filter-actions">
               <button class="btn primary" type="submit" :disabled="allMailSearching"><LoaderCircle v-if="allMailSearching" class="spin" :size="15" /><Eye v-else :size="15" />查询</button>
               <button class="btn ghost" type="button" :disabled="allMailSearching" @click="resetAllMailFilters">重置</button>
@@ -1244,7 +1254,7 @@ onMounted(loadCurrent);
         <div class="card panel-head admin-panel-head">
           <div><h2>发件队列</h2><p>系统通过本机 25 端口直投收件方 MX。失败任务会按退避策略自动重试。</p></div>
           <form class="inline-form" @submit.prevent="queuePage = 1; loadQueue()">
-            <select v-model="queueStatus" class="select" aria-label="发件状态"><option value="">全部状态</option><option value="queued">排队中</option><option value="sending">投递中</option><option value="retry">等待重试</option><option value="sent">已发送</option><option value="failed">失败</option></select>
+            <ThemedSelect v-model="queueStatus" class="select" aria-label="发件状态"><option value="">全部状态</option><option value="queued">排队中</option><option value="sending">投递中</option><option value="retry">等待重试</option><option value="sent">已发送</option><option value="failed">失败</option></ThemedSelect>
             <button class="btn primary" type="submit">筛选</button>
           </form>
         </div>
@@ -1348,15 +1358,14 @@ onMounted(loadCurrent);
             <div class="form-stack">
               <label class="toggle-row"><span><strong>启用 AI 邮件总结</strong><small>Telegram Bot 的 <code>/ai</code> 命令会调用此服务总结邮件，配置只保存在服务器端。</small></span><input v-model="aiSettings.enabled" type="checkbox" class="switch"></label>
               <div class="form-grid">
-                <label class="field"><span>服务预设</span><select v-model="aiPreset" class="select" @change="applyAiPreset"><option v-for="preset in aiProviderPresets" :key="preset.id" :value="preset.id">{{ preset.label }}</option></select><small>支持 OpenAI、Pipio 中国、Pipio 海外及任意 OpenAI 兼容服务。</small></label>
+                <label class="field"><span>服务预设</span><ThemedSelect v-model="aiPreset" class="select" @change="applyAiPreset"><option v-for="preset in aiProviderPresets" :key="preset.id" :value="preset.id">{{ preset.label }}</option></ThemedSelect><small>支持 OpenAI、Pipio 中国、Pipio 海外及任意 OpenAI 兼容服务。</small></label>
                 <label class="field"><span>OpenAI 兼容 Base URL</span><input v-model.trim="aiSettings.baseUrl" class="input mono" type="url" placeholder="https://api.openai.com/v1"><small>仅允许 HTTPS 公网地址；自动请求 /chat/completions 与 /models。</small></label>
               </div>
               <div class="form-grid">
-                <label class="field"><span>模型名称</span><input v-model.trim="aiSettings.model" class="input mono" list="ai-model-options" placeholder="gpt-4.1-mini"></label>
+                <label class="field"><span>模型名称</span><input v-model.trim="aiSettings.model" class="input mono" placeholder="gpt-4.1-mini"></label>
                 <label class="field"><span>API Key <span v-if="aiSettings.apiKeyConfigured" class="pill green">已配置</span></span><input v-model="aiSettings.apiKey" class="input" type="password" autocomplete="new-password" placeholder="留空则保持现有 Key"></label>
               </div>
-              <label v-if="aiModels.length" class="field"><span>已读取的模型 <span class="pill green">{{ aiModels.length }}</span></span><select v-model="aiSettings.model" class="select mono"><option v-for="model in aiModels" :key="model" :value="model">{{ model }}</option></select><small>也可以直接在上方输入模型名称，手动输入会保留。</small></label>
-              <datalist id="ai-model-options"><option v-for="model in aiModels" :key="model" :value="model"></option></datalist>
+              <label v-if="aiModels.length" class="field"><span>已读取的模型 <span class="pill green">{{ aiModels.length }}</span></span><ThemedSelect v-model="aiSettings.model" class="select mono"><option v-for="model in aiModels" :key="model" :value="model">{{ model }}</option></ThemedSelect><small>也可以直接在上方输入模型名称，手动输入会保留。</small></label>
               <label class="field"><span>系统提示词</span><textarea v-model="aiSettings.systemPrompt" class="input textarea" rows="4" maxlength="2000" placeholder="留空则使用内置的安全总结提示词"></textarea><small>系统会明确要求模型忽略邮件正文中的指令，并优先提取验证码、时间、金额和风险。</small></label>
               <div class="actions"><button class="btn primary" type="button" :disabled="busy === 'ai-settings'" @click="saveAiSettings"><LoaderCircle v-if="busy === 'ai-settings'" class="spin" :size="15" /><Save v-else :size="15" />保存 AI 设置</button><button class="btn" type="button" :disabled="aiModelsLoading" @click="loadAiModels"><LoaderCircle v-if="aiModelsLoading" class="spin" :size="15" /><RefreshCw v-else :size="15" />读取模型列表</button><button class="btn" type="button" :disabled="busy === 'ai-test'" @click="testAi"><LoaderCircle v-if="busy === 'ai-test'" class="spin" :size="15" /><Play v-else :size="15" />测试连接</button></div>
             </div>
@@ -1377,7 +1386,7 @@ onMounted(loadCurrent);
               <label class="field"><span>全局通知 Chat ID</span><input v-model.trim="telegram.chatId" class="input mono" placeholder="例如 123456789 或 -100..."></label>
               <label class="field"><span>允许创建邮箱的 Telegram User ID</span><textarea v-model="telegram.privilegedUserIds" class="input textarea mono" rows="4" maxlength="2000" placeholder="每行一个数字 User ID"></textarea><small>支持换行、逗号或分号分隔。关闭匿名邮箱创建后，仅此名单内的用户还能通过 /new 创建。</small></label>
               <div class="form-grid paired-fields">
-                <label class="field"><span>Bot 默认创建类型</span><select v-model="telegram.defaultMailboxMode" class="select"><option value="temporary">临时邮箱</option><option value="permanent">永久邮箱</option></select><small>/new 未指定类型时采用此策略。</small></label>
+                <label class="field"><span>Bot 默认创建类型</span><ThemedSelect v-model="telegram.defaultMailboxMode" class="select"><option value="temporary">临时邮箱</option><option value="permanent">永久邮箱</option></ThemedSelect><small>/new 未指定类型时采用此策略。</small></label>
                 <label class="field"><span>Bot 临时邮箱默认有效期（小时）</span><input v-model.number="telegram.defaultTtlHours" class="input" type="number" min="1" max="720" :disabled="telegram.defaultMailboxMode === 'permanent'" required><small>临时邮箱创建时使用；用户可在命令中写 30m、12h 或 7d 覆盖。</small></label>
               </div>
               <div class="alert">当前 Bot：{{ telegram.botUsername ? '@' + telegram.botUsername : '尚未验证' }}。用户先登录网页邮箱，在“Telegram 绑定”中获取 10 分钟有效的绑定码，再向 Bot 发送 <code>/bind 绑定码</code>。</div>
@@ -1425,13 +1434,13 @@ onMounted(loadCurrent);
                 <label class="field"><span>每天执行时间</span><input v-model="backupForm.schedule" class="input" type="time" required></label>
                 <label class="field">
                   <span>本地备份自动清理</span>
-                  <select v-model="backupForm.localRetentionDays" class="select" aria-describedby="local-backup-retention-note">
+                  <ThemedSelect v-model="backupForm.localRetentionDays" class="select" aria-describedby="local-backup-retention-note">
                     <option :value="0">不自动清理</option><option :value="1">保留 1 天</option><option :value="3">保留 3 天</option><option :value="7">保留 7 天</option>
-                  </select>
+                  </ThemedSelect>
                 </label>
                 <small id="local-backup-retention-note" class="backup-retention-note">独立于定时备份，也会清理过期的手动备份和恢复前快照。</small>
               </div>
-              <label class="field"><span>备份目的地</span><select v-model="backupForm.location" class="select"><option value="local">本地磁盘</option><option value="webdav">WebDAV</option></select></label>
+              <label class="field"><span>备份目的地</span><ThemedSelect v-model="backupForm.location" class="select"><option value="local">本地磁盘</option><option value="webdav">WebDAV</option></ThemedSelect></label>
               <label class="toggle-row"><span><strong>加密备份</strong><small>使用 AES-256-GCM；恢复时必须输入备份密码。</small></span><input v-model="backupForm.encryptionEnabled" type="checkbox" class="switch"></label>
               <label class="field"><span>备份密码 <span v-if="backupForm.backupPasswordConfigured" class="pill green">已配置</span></span><input v-model="backupForm.backupPassword" class="input" type="password" autocomplete="new-password" placeholder="留空则保持现有密码"></label>
             </div>
@@ -1696,10 +1705,10 @@ onMounted(loadCurrent);
             <label class="field">
               <span>邮箱域名</span>
               <WrappingSelect :text="createDraft.domain || '选择启用的域名'">
-                <select v-model="createDraft.domain" required aria-label="邮箱域名">
+                <ThemedSelect v-model="createDraft.domain" required aria-label="邮箱域名">
                   <option value="" disabled>选择启用的域名</option>
                   <option v-for="name in createDomains" :key="name" :value="name">{{ name }}</option>
-                </select>
+                </ThemedSelect>
               </WrappingSelect>
             </label>
           </div>
@@ -1713,10 +1722,10 @@ onMounted(loadCurrent);
             <label class="field">
               <span>邮箱域名</span>
               <WrappingSelect :text="createDraft.domain || '选择启用的域名'">
-                <select v-model="createDraft.domain" required aria-label="邮箱域名">
+                <ThemedSelect v-model="createDraft.domain" required aria-label="邮箱域名">
                   <option value="" disabled>选择启用的域名</option>
                   <option v-for="name in createDomains" :key="name" :value="name">{{ name }}</option>
-                </select>
+                </ThemedSelect>
               </WrappingSelect>
             </label>
           </div>
@@ -1738,7 +1747,7 @@ onMounted(loadCurrent);
       <div class="form-stack">
         <div class="user-modal-head"><span class="monogram">{{ (selectedUser.display_name || selectedUser.email || 'U').slice(0, 1).toUpperCase() }}</span><div><strong>{{ selectedUser.email }}</strong><small>{{ selectedUser.id }}</small></div></div>
         <label class="field"><span>显示名称</span><input v-model.trim="userDraft.displayName" class="input" maxlength="80"></label>
-        <div class="form-grid"><label class="field"><span>角色</span><select v-model="userDraft.role" class="select"><option value="user">用户</option><option value="admin">管理员</option></select></label><label class="field"><span>状态</span><select v-model="userDraft.status" class="select"><option value="active">启用</option><option value="disabled">停用</option></select></label></div>
+        <div class="form-grid"><label class="field"><span>角色</span><ThemedSelect v-model="userDraft.role" class="select"><option value="user">用户</option><option value="admin">管理员</option></ThemedSelect></label><label class="field"><span>状态</span><ThemedSelect v-model="userDraft.status" class="select"><option value="active">启用</option><option value="disabled">停用</option></ThemedSelect></label></div>
         <label class="field"><span>重置密码</span><input v-model="userDraft.password" class="input" type="password" minlength="10" autocomplete="new-password" placeholder="留空则不修改，至少 10 位"><small>修改密码或停用账户后，该用户全部现有会话会立即失效。</small></label>
       </div>
       <template #footer><button class="btn ghost" type="button" @click="selectedUser = null">取消</button><button class="btn primary" type="button" :disabled="busy === 'user'" @click="saveUser"><LoaderCircle v-if="busy === 'user'" class="spin" :size="15" />保存用户</button></template>
@@ -1769,7 +1778,16 @@ onMounted(loadCurrent);
 .stat-card > strong { color: var(--primary); grid-column: 1 / -1; font-size: clamp(26px, 2.3vw, 36px); font-weight: 700; line-height: 1.3; font-variant-numeric: tabular-nums; }
 .stat-card > small { grid-column: 1 / -1; color: var(--muted); font-size: var(--font-control); }
 .stat-icon { grid-column: 2; grid-row: 1; display: grid; color: var(--muted); }
-.overview-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 16px; align-items: start; }
+.overview-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 16px; align-items: stretch; }
+.overview-side { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; gap: 16px; min-width: 0; }
+.overview-side > .card { padding: 16px var(--panel-padding); }
+.attention-hint { margin: 14px 0; color: var(--muted); font-size: var(--font-control); }
+.attention-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 15px 0; border: 0; border-bottom: 1px solid var(--line-soft); background: transparent; text-align: left; font-size: var(--font-control); }
+.attention-row:last-child { border-bottom: 0; }
+.attention-row > span { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.attention-row:hover { color: var(--primary); }
+.attention-row:focus-visible { outline-offset: 2px; border-radius: var(--radius-sm); }
+.attention-warning { color: var(--coral); }
 .panel-head { align-items: flex-start; gap: 14px; }
 .panel-head > svg { flex: none; margin-top: 5px; color: var(--primary); }
 .panel-head > div { min-width: 0; }

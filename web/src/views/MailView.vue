@@ -1,4 +1,5 @@
 <script setup>
+import ThemedSelect from '../components/ThemedSelect.vue';
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
@@ -609,9 +610,9 @@ onBeforeUnmount(() => {
       <footer v-if="activeMailbox" class="pagination">
         <label class="page-size">
           <span>每页封数</span>
-          <select class="select" :value="pageSize" @change="changePageSize(Number($event.target.value))">
+          <ThemedSelect class="select" :value="pageSize" @change="changePageSize(Number($event.target.value))">
             <option v-for="size in pageSizes" :key="size" :value="size">{{ size }} / 页</option>
-          </select>
+          </ThemedSelect>
         </label>
         <nav class="page-navigation" aria-label="邮件列表分页">
           <button class="icon-button" type="button" aria-label="上一页" :disabled="loading || page <= 1" @click="changePage(page - 1)"><ChevronLeft :size="16" /></button>
@@ -741,7 +742,7 @@ onBeforeUnmount(() => {
             <DomainSelect v-model="form.domain" :domains="domains" :placeholder="loadingDomains ? '正在加载…' : '暂无可用域名'" />
             <small v-if="!loadingDomains && !domains.length" role="status">当前没有可用域名，暂时无法创建。</small>
           </div>
-          <label class="field"><span>有效时长</span><select v-model="form.ttlHours" class="select" :disabled="form.permanent"><option :value="1">1 小时</option><option :value="24">24 小时</option><option :value="72">3 天</option><option :value="168">7 天</option><option :value="720">30 天</option></select></label>
+          <label class="field"><span>有效时长</span><ThemedSelect v-model="form.ttlHours" class="select" :disabled="form.permanent"><option :value="1">1 小时</option><option :value="24">24 小时</option><option :value="72">3 天</option><option :value="168">7 天</option><option :value="720">30 天</option></ThemedSelect></label>
         </div>
         <label class="check-line"><input v-model="form.permanent" type="checkbox"><span>创建永久邮箱，不自动到期</span></label>
         <label class="field"><span>访问密码（可选）</span><input v-model="form.password" class="input" type="password" minlength="4" maxlength="128" placeholder="留空自动生成强密码"><small>用于以后以邮箱身份登录，请与地址一起保存。</small></label>
@@ -859,8 +860,9 @@ onBeforeUnmount(() => {
 .mail-shell .danger-icon, .danger-text, .status-badge.is-failed { color: var(--coral); }
 .mail-shell .danger-icon:hover { color: var(--coral); background: var(--coral-soft); }
 .pagination { flex: none; justify-content: space-between; flex-wrap: wrap; gap: 4px; padding: 10px 12px 10px var(--gutter); border-top: 1px solid var(--line-soft); font-size: var(--font-control); color: var(--ink-soft); }
-.page-size span { position: absolute; width: 1px; clip-path: inset(50%); }
-.pagination .select { min-height: 34px; padding: 4px 28px 4px 10px; background-position-y: 14px; font-size: var(--font-control); }
+.page-size > span:not(.themed-select) { position: absolute; width: 1px; clip-path: inset(50%); }
+.pagination .themed-select { min-height: 34px; padding: 0; font-size: var(--font-control); }
+.pagination :deep(.themed-select-trigger) { min-height: 32px; padding: 4px 10px; }
 .page-navigation { gap: 4px; font-variant-numeric: tabular-nums; }
 .list-status, .reader-empty-inner { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 10px; }
 .list-status { padding: var(--space-10) var(--gutter); font-size: var(--font-label); color: var(--muted); }

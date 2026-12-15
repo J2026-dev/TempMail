@@ -7,7 +7,7 @@ import { originalSize, originalData } from './original.js';
 
 const MAX_TEXT = 2_000_000;
 const MAX_PREVIEW_RECOVERY_BYTES = 8 * 1024 * 1024;
-const MAIL_HTML_LAYOUT_VERSION = 4;
+const MAIL_HTML_LAYOUT_VERSION = 5;
 // PostgreSQL text/JSONB cannot store NUL. Clean only derived fields, never the MIME.
 const pgText = (value) => String(value ?? '').replaceAll('\0', '');
 

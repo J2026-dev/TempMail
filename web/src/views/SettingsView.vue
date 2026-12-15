@@ -1,4 +1,5 @@
 <script setup>
+import ThemedSelect from '../components/ThemedSelect.vue';
 import { vDialogFocus } from '../components/dialogFocus.js';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
@@ -333,7 +334,7 @@ onMounted(refreshAll);
             <div class="section-heading"><div><h2>邮箱属性</h2></div><Mail :size="22" /></div>
             <label v-if="mailboxes.length" class="field mailbox-select"><span>当前邮箱</span>
               <WrappingSelect :text="activeMailbox?.address">
-                <select aria-label="当前邮箱" v-model="activeMailboxId" class="select mono"><option v-for="box in mailboxes" :key="box.id" :value="box.id">{{ box.address }}</option></select>
+                <ThemedSelect aria-label="当前邮箱" v-model="activeMailboxId" class="select mono"><option v-for="box in mailboxes" :key="box.id" :value="box.id">{{ box.address }}</option></ThemedSelect>
               </WrappingSelect>
             </label>
             <div v-else class="empty-mini">还没有邮箱。<RouterLink to="/mail">去创建一个</RouterLink></div>
@@ -385,7 +386,7 @@ onMounted(refreshAll);
             <div v-if="memberOwner" class="member-owner"><span class="member-avatar">{{ (memberOwner.display_name || memberOwner.email).slice(0, 1).toUpperCase() }}</span><div><span>邮箱所有者</span><strong>{{ memberOwner.display_name || memberOwner.email }}</strong><small>{{ memberOwner.email }}</small></div><span class="pill green">所有者</span></div>
             <form class="member-form" @submit.prevent="addMember">
               <label class="field"><span>邀请账户邮箱</span><input v-model.trim="memberForm.email" class="input" type="email" maxlength="320" placeholder="user@example.com" required></label>
-              <label class="field"><span>成员权限</span><select v-model="memberForm.permission" class="select"><option v-for="option in permissionOptions" :key="option.value" :value="option.value">{{ option.label }}</option></select></label>
+              <label class="field"><span>成员权限</span><ThemedSelect v-model="memberForm.permission" class="select"><option v-for="option in permissionOptions" :key="option.value" :value="option.value">{{ option.label }}</option></ThemedSelect></label>
               <button class="btn primary" type="submit" :disabled="saving === 'member-add'"><Plus :size="14" />{{ saving === 'member-add' ? '正在添加…' : '添加成员' }}</button>
             </form>
             <p class="permission-note">read 只能阅读和下载；write 还可整理邮件与发信；manage 可修改邮箱、别名和成员。</p>
@@ -393,9 +394,9 @@ onMounted(refreshAll);
               <div v-for="member in members" :key="member.user_id" class="member-row">
                 <span class="member-avatar">{{ (member.display_name || member.email).slice(0, 1).toUpperCase() }}</span>
                 <div class="member-copy"><strong>{{ member.display_name || member.email }}</strong><small>{{ member.email }} · 加入于 {{ formatDate(member.created_at) }}</small></div>
-                <select class="select permission-select" :aria-label="member.email + ' 的成员权限'" :value="member.permission" :disabled="saving === `member-${member.user_id}`" @change="updateMemberPermission(member, $event.target.value)">
+                <ThemedSelect class="select permission-select" :aria-label="member.email + ' 的成员权限'" :value="member.permission" :disabled="saving === `member-${member.user_id}`" @change="updateMemberPermission(member, $event.target.value)">
                   <option v-for="option in permissionOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
-                </select>
+                </ThemedSelect>
                 <button class="icon-button danger-hover" type="button" aria-label="移除成员" title="移除成员" @click="memberToRemove = member"><Trash2 :size="14" /></button>
               </div>
             </div>
@@ -431,7 +432,7 @@ onMounted(refreshAll);
                   <label class="field"><span>密钥名称</span><input v-model.trim="keyForm.name" class="input" maxlength="80" placeholder="例如：监控脚本" required></label>
                   <label class="field"><span>限定邮箱</span>
               <WrappingSelect :text="mailboxes.find(box => box.id === keyForm.mailboxId)?.address || '不限定邮箱'">
-                <select aria-label="限定邮箱" v-model="keyForm.mailboxId" class="select"><option value="">不限定邮箱</option><option v-for="box in mailboxes" :key="box.id" :value="box.id">{{ box.address }}</option></select>
+                <ThemedSelect aria-label="限定邮箱" v-model="keyForm.mailboxId" class="select"><option value="">不限定邮箱</option><option v-for="box in mailboxes" :key="box.id" :value="box.id">{{ box.address }}</option></ThemedSelect>
               </WrappingSelect>
             </label>
                   <label class="field"><span>有效期（天）</span><input v-model.number="keyForm.expiresInDays" class="input" type="number" min="1" max="3650" required></label>

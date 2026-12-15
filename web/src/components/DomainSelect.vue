@@ -1,4 +1,5 @@
 <script setup>
+import ThemedSelect from './ThemedSelect.vue';
 import WrappingSelect from './WrappingSelect.vue';
 
 defineProps({
@@ -11,11 +12,11 @@ defineEmits(['update:modelValue']);
 
 <template>
   <WrappingSelect class="domain-select" :text="modelValue ? '@' + modelValue : placeholder">
-    <select :value="modelValue" :disabled="!domains.length" required aria-label="邮箱域名"
+    <ThemedSelect :value="modelValue" :disabled="!domains.length" required aria-label="邮箱域名"
       @change="$emit('update:modelValue', $event.target.value)">
       <option v-if="!domains.length" value="">{{ placeholder }}</option>
       <option v-for="item in domains" :key="item" :value="item">@{{ item }}</option>
-    </select>
+    </ThemedSelect>
   </WrappingSelect>
 </template>
 
