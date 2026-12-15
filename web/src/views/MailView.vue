@@ -19,7 +19,7 @@ import MailboxClaimForm from '../components/MailboxClaimForm.vue';
 import MailHtmlBody from '../components/MailHtmlBody.vue';
 import MailSecurityBanner from '../components/MailSecurityBanner.vue';
 import { api, downloadBlob } from '../lib/api.js';
-import { appState, loadAppState } from '../lib/store.js';
+import { appState, loadAppState, loadMailWorkspaceState, leaveMailWorkspace } from '../lib/store.js';
 import { toast, toastError } from '../lib/toast.js';
 import { bytes, formatDate, formatRecipients, initials } from '../lib/format.js';
 
@@ -75,6 +75,11 @@ const createBusy = ref(false);
 let timer;
 let requestSerial = 0;
 let detailSerial = 0;
+let listController;
+let detailController;
+let disposed = false;
+const todayTimeFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
+const olderDateFormat = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit' });
 
 const form = reactive({ prefix: '', domain: '', ttlHours: 24, permanent: false, password: '', label: '' });
 const session = computed(() => appState.session);
@@ -114,9 +119,7 @@ function listTime(value) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '';
   const today = date.toDateString() === new Date().toDateString();
-  return new Intl.DateTimeFormat('zh-CN', today
-    ? { hour: '2-digit', minute: '2-digit' }
-    : { month: '2-digit', day: '2-digit' }).format(date);
+  return (today ? todayTimeFormat : olderDateFormat).format(date);
 }
 async function copy(value, label = '内容') {
   if (!value) return;
@@ -131,6 +134,8 @@ async function loadMailboxes() {
   if (!route.params.mailboxId) await router.replace(`/mail/${activeMailbox.value.id}`);
 }
 async function loadMessages({ silent = false, autoOpen = false, resetScroll = false } = {}) {
+  listController?.abort();
+  const controller = listController = new AbortController();
   const mailboxId = activeMailbox.value?.id;
   const folder = activeFolder.value;
   const size = pageSize.value;
@@ -153,7 +158,7 @@ async function loadMessages({ silent = false, autoOpen = false, resetScroll = fa
     const fetchPage = (number) => {
       const params = new URLSearchParams({ folder, page: String(number), limit: String(size) });
       if (keyword) params.set('search', keyword);
-      return api(`/api/${mailboxId}/${collection}?${params}`);
+      return api(`/api/${mailboxId}/${collection}?${params}`, { signal: controller.signal });
     };
     let requestedPage = page.value;
     let data = await fetchPage(requestedPage);
@@ -175,7 +180,7 @@ async function loadMessages({ silent = false, autoOpen = false, resetScroll = fa
     if (resetScroll && messageList.value) messageList.value.scrollTop = 0;
     loaded = true;
   } catch (error) {
-    if (isCurrent()) {
+    if (isCurrent() && error.name !== 'AbortError') {
       errorText.value = error.message;
     }
   } finally {
@@ -204,6 +209,8 @@ async function switchMailbox(id) {
 async function openMessage(item) {
   const box = activeMailbox.value;
   if (!box) return;
+  detailController?.abort();
+  const controller = detailController = new AbortController();
   moreOpen.value = false;
   failedDetail.value = null;
   const serial = ++detailSerial;
@@ -212,7 +219,7 @@ async function openMessage(item) {
   const path = `/api/${box.id}/${kind === 'sent' ? 'sent' : 'messages'}/${item.id}`;
   const isCurrent = () => serial === detailSerial && activeMailbox.value?.id === box.id && activeFolder.value === folder;
   try {
-    const detail = await api(path);
+    const detail = await api(path, { signal: controller.signal });
     if (!isCurrent()) return;
     selectedKind.value = kind;
     selected.value = detail;
@@ -226,7 +233,7 @@ async function openMessage(item) {
       }
     }
   } catch (error) {
-    if (isCurrent()) {
+    if (isCurrent() && error.name !== 'AbortError') {
       if (selected.value?.id !== item.id) failedDetail.value = { item, message: error.message };
       else toastError(error);
     }
@@ -234,6 +241,7 @@ async function openMessage(item) {
 }
 function closeDetail() {
   detailSerial++;
+  detailController?.abort();
   failedDetail.value = null;
   moreOpen.value = false;
   selected.value = null;
@@ -487,18 +495,31 @@ watch(() => route.params.mailboxId, async () => {
 watch(search, () => { if (!search.value && appliedSearch.value) searchNow(); });
 onMounted(async () => {
   mobileLayout.addEventListener('change', closeSidebar);
-  await loadMailboxes();
-  await loadMessages({ autoOpen: true });
+  // App has already loaded these before mounting workspace routes. Mutations
+  // still refresh explicitly, but opening the inbox needs no second bootstrap.
+  await loadMailWorkspaceState();
+  if (disposed) return;
+  if (!route.params.mailboxId && activeMailbox.value) {
+    // The route watcher loads the normalized mailbox exactly once.
+    await router.replace(`/mail/${activeMailbox.value.id}`);
+  } else {
+    await loadMessages({ autoOpen: true });
+  }
+  if (disposed) return;
   timer = window.setInterval(() => {
     if (page.value === 1 && !loading.value && !refreshing.value && !selectedIds.value.length && !document.hidden
       && ['inbox', 'starred', 'spam', 'trash'].includes(activeFolder.value)) loadMessages({ silent: true });
   }, 30000);
 });
 onBeforeUnmount(() => {
+  disposed = true;
+  leaveMailWorkspace();
   mobileLayout.removeEventListener('change', closeSidebar);
   window.clearInterval(timer);
   requestSerial++;
   detailSerial++;
+  listController?.abort();
+  detailController?.abort();
 });
 </script>
 <template>

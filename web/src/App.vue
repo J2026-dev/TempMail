@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router';
 import PostHeader from './components/PostHeader.vue';
-import { appState, clearAppState, loadAppState } from './lib/store.js';
+import { appState, clearAppState, loadAppState, leaveMailWorkspace } from './lib/store.js';
 import { api } from './lib/api.js';
 import { toastError, toasts } from './lib/toast.js';
 
@@ -14,6 +14,11 @@ const isSetup = computed(() => route.path === '/setup');
 const session = computed(() => appState.session);
 const needsLogin = computed(() => appState.loaded && !session.value && !standalone.value);
 const siteGate = computed(() => appState.site?.enabled && appState.site?.locked);
+const stopNavigationRefresh = router.afterEach((_to, from, failure) => {
+  // The first async route may resolve after bootstrap; it is not a reentry.
+  if (!failure && appState.loaded && from.matched.length
+      && !(from.path === '/mail' || from.path.startsWith('/mail/'))) leaveMailWorkspace();
+});
 
 function applyTheme(value) {
   document.documentElement.dataset.theme = value;
@@ -48,7 +53,7 @@ onMounted(async () => {
   }
   window.addEventListener('tm:site-locked', onSiteLocked);
 });
-onBeforeUnmount(() => window.removeEventListener('tm:site-locked', onSiteLocked));
+onBeforeUnmount(() => { window.removeEventListener('tm:site-locked', onSiteLocked); stopNavigationRefresh(); });
 watch(theme, applyTheme);
 watch(() => route.fullPath, () => {
   if (!appState.loaded) return;

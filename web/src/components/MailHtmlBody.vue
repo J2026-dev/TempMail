@@ -2,6 +2,18 @@
 import { computed, ref, watch } from 'vue';
 import { Image as ImageIcon } from 'lucide-vue-next';
 import { appState } from '../lib/store.js';
+import { repairMailContrast } from '../lib/mail-contrast.js';
+const contrastObservers = new WeakMap();
+const vMailContrast = {
+  mounted(element) {
+    repairMailContrast(element);
+    const observer = new MutationObserver(() => repairMailContrast(element));
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    contrastObservers.set(element, observer);
+  },
+  updated: repairMailContrast,
+  unmounted(element) { contrastObservers.get(element)?.disconnect(); }
+};
 
 const props = defineProps({
   html: { type: String, required: true },
@@ -105,7 +117,7 @@ function onImageError(event) {
       </template>
     </div>
     <pre v-if="showText && plainText" class="mail-plain-content">{{ plainText }}</pre>
-    <div v-else class="mail-html-content" @error.capture="onImageError" v-html="rendered.body"></div>
+    <div v-else v-mail-contrast class="mail-html-content" @error.capture="onImageError" v-html="rendered.body"></div>
   </div>
 </template>
 

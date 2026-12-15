@@ -109,9 +109,9 @@ router.get('/:mailboxId/messages', asyncRoute(async (req, res) => {
   if (input.search) { params.push(`%${input.search}%`); where.push(`(m.subject ILIKE $${params.length} OR m.from_address ILIKE $${params.length} OR m.preview ILIKE $${params.length})`); }
   params.push(input.limit, (input.page - 1) * input.limit);
   const { rows } = await query(
-    `SELECT m.id,m.message_id,m.from_address,m.from_name,m.subject,m.preview,m.verification_code,m.is_unread,m.is_starred,m.folder,m.spam_score,m.security_tags,m.auth_summary,m.received_at,m.size_bytes,
+    `SELECT m.id,m.message_id,m.from_address,m.from_name,m.subject,m.preview,m.verification_code,m.is_unread,m.is_starred,m.folder,m.spam_score,m.security_tags,m.received_at,m.size_bytes,
       (SELECT count(*)::int FROM attachments a WHERE a.message_id=m.id) AS attachment_count,
-      count(*) OVER()::int AS total
+      (SELECT count(*)::int FROM messages m WHERE ${where.join(' AND ')}) AS total
       FROM messages m WHERE ${where.join(' AND ')} ORDER BY m.received_at DESC, m.id DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
     params
   );
@@ -285,7 +285,7 @@ router.get('/:mailboxId/sent', asyncRoute(async (req, res) => {
   const { rows } = await query(
     `SELECT sm.id,sm.from_address,sm.to_addresses,sm.subject,sm.status,sm.error,sm.created_at,sm.sent_at,
        (SELECT count(*)::int FROM attachments a WHERE a.sent_message_id=sm.id) AS attachment_count
-       ${paginated ? ', count(*) OVER()::int AS total' : ''}
+       ${paginated ? `, (SELECT count(*)::int FROM sent_messages sm WHERE ${where.join(' AND ')}) AS total` : ''}
        FROM sent_messages sm WHERE ${where.join(' AND ')}
        ORDER BY sm.created_at DESC, sm.id DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
     params

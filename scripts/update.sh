@@ -66,7 +66,7 @@ resolve_snapshot() {
       candidate="rollback-$requested"
       ;;
   esac
-  [[ -n "$candidate" && -d "$SNAPSHOT_ROOT/$candidate" ]] || die "找不到回滚快照：$requested"
+  [[ "$candidate" != */* && "$candidate" != *..* && -n "$candidate" && -d "$SNAPSHOT_ROOT/$candidate" ]] || die "找不到回滚快照：$requested"
   printf '%s' "$SNAPSHOT_ROOT/$candidate"
 }
 
@@ -81,10 +81,11 @@ verify_snapshot() {
 write_checksums() {
   local snapshot="$1"
   (
-    cd "$snapshot"
-    sha256sum source.tar.gz database.dump metadata.env > SHA256SUMS
-  )
-  chmod 600 "$snapshot"/*
+    cd "$snapshot" || exit 1
+    sha256sum source.tar.gz database.dump metadata.env > SHA256SUMS || exit 1
+    if [[ -f app-image ]]; then sha256sum app-image >> SHA256SUMS || exit 1; fi
+  ) || return 1
+  chmod 600 "$snapshot"/* || return 1
 }
 
 create_snapshot() {
@@ -98,6 +99,15 @@ create_snapshot() {
   health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' tempmail-app 2>/dev/null || true)"
   [[ "$health" == "healthy" || "$TEST_MODE" == "1" ]] \
     || die "更新前 tempmail-app 未处于 healthy 状态（当前：${health:-未运行}），已中止"
+
+  if [[ "$TEST_MODE" != "1" ]]; then
+    # Retain the running image before the installer replaces its shared tag.
+    local image image_tag
+    image="$(docker inspect -f '{{.Image}}' tempmail-app)" || die "无法读取当前应用镜像，已中止更新"
+    image_tag="tempmail-rollback:$(basename "$snapshot")"
+    docker tag "$image" "$image_tag" || die "无法保留更新前应用镜像，已中止更新"
+    printf '%s\n' "$image_tag" > "$snapshot/app-image"
+  fi
 
   log "创建源码与配置快照"
   tar -C "$ROOT_DIR" \
@@ -135,54 +145,185 @@ META
   done
 }
 
-restore_snapshot() {
-  local snapshot="$1" failed_dir stamp health
-  verify_snapshot "$snapshot"
-  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-  failed_dir="$SNAPSHOT_ROOT/failed-$stamp-$$"
-  mkdir -p "$failed_dir"
-  chmod 700 "$failed_dir"
-
-  warn "正在回滚到：$(basename "$snapshot")"
-  if [[ "$TEST_MODE" != "1" ]]; then
-    "${COMPOSE[@]}" stop tempmail-app tempmail-caddy >/dev/null 2>&1 || true
-    "${COMPOSE[@]}" up -d tempmail-db >/dev/null
-  fi
-
+move_source() {
+  local source="$1" destination="$2" entry name
+  mkdir -p "$destination" || return 1
   shopt -s dotglob nullglob
-  local entry name
-  for entry in "$ROOT_DIR"/*; do
+  for entry in "$source"/*; do
     name="$(basename "$entry")"
     case "$name" in
       backups|uploads|.updates) continue ;;
     esac
-    mv -- "$entry" "$failed_dir/"
+    if ! mv -- "$entry" "$destination/"; then
+      shopt -u dotglob nullglob
+      return 1
+    fi
   done
   shopt -u dotglob nullglob
-  tar -xzf "$snapshot/source.tar.gz" -C "$ROOT_DIR"
-  chmod 600 "$ROOT_DIR/.env" 2>/dev/null || true
-  chmod +x "$ROOT_DIR"/scripts/*.sh "$ROOT_DIR"/docker/postgres-init/*.sh 2>/dev/null || true
+}
 
+wait_for_app() {
+  local attempt state
+  for ((attempt=0; attempt<90; attempt++)); do
+    state="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' tempmail-app 2>/dev/null || true)"
+    [[ "$state" != "healthy" ]] || return 0
+    if [[ "$state" == unhealthy || "$state" == exited || "$state" == dead ]]; then
+      warn "应用启动失败，当前状态：$state"
+      return 1
+    fi
+    sleep 3
+  done
+  warn "应用未恢复健康，当前状态：${state:-未运行}"
+  return 1
+}
+
+prepare_restore_list() {
+  local dump="$1" list="$2"
+  docker exec -i tempmail-db pg_restore --list < "$dump" > "$list.raw" || return 1
+  # pgcrypto belongs to postgres-init; do not drop it under the app role.
+  awk '
+    /^[0-9]+;[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+EXTENSION[[:space:]]+-[[:space:]]+pgcrypto([[:space:]]|$)/ { print ";" $0; next }
+    /^[0-9]+;[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+COMMENT[[:space:]]+-[[:space:]]+EXTENSION[[:space:]]+pgcrypto([[:space:]]|$)/ { print ";" $0; next }
+    /^[0-9]+;[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+SCHEMA[[:space:]]+-[[:space:]]+public([[:space:]]|$)/ { print ";" $0; next }
+    /^[0-9]+;[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+COMMENT[[:space:]]+-[[:space:]]+SCHEMA[[:space:]]+public([[:space:]]|$)/ { print ";" $0; next }
+    { print }
+  ' "$list.raw" > "$list" || return 1
+}
+
+restore_database() {
+  local dump="$1" list="$2" remote_list="/tmp/tempmail-rollback-$$.list" status=0 sql="$2.sql"
+  docker cp "$list" "tempmail-db:$remote_list" || return 1
+  # Generate before opening the transaction. --clean alone cannot remove tables
+  # introduced by newer versions, whose foreign keys can block old-table drops.
+  docker exec -i tempmail-db pg_restore \
+    --no-owner --no-privileges --use-list "$remote_list" --file - < "$dump" > "$sql" || status=$?
+  docker exec tempmail-db rm -f "$remote_list" >/dev/null 2>&1 || true
+  [[ "$status" == "0" && -s "$sql" ]] || return 1
+  # Reset only the application's public schema. DROP, extension recreation and
+  # all restored data share one transaction, so an error leaves the DB intact.
+  # --no-owner plus SET ROLE ensures restored objects belong to the app role.
+  {
+    printf '%s\n' 'BEGIN;' 'DROP SCHEMA public CASCADE;' 'CREATE SCHEMA public AUTHORIZATION postgres;' \
+      'CREATE EXTENSION pgcrypto WITH SCHEMA public;' \
+      'REVOKE CREATE ON SCHEMA public FROM PUBLIC;' 'GRANT USAGE, CREATE ON SCHEMA public TO tempmail;' 'SET ROLE tempmail;'
+    # A truncated/unreadable stream must never commit just the schema reset.
+    if cat "$sql"; then printf '\nCOMMIT;\n'; else return 1; fi
+  } | docker exec -i tempmail-db psql --username postgres --dbname tempmail \
+    -X --set ON_ERROR_STOP=1 || return 1
+}
+
+image_override() {
+  printf 'services:\n  tempmail-app:\n    image: %s\n' "$2" > "$1"
+}
+
+start_saved_version() {
+  local image="$1" override="$2" configured_image
+  # Service-filtered config also includes dependencies. Read only the app's
+  # image from canonical YAML; --images would return database/scanner images too.
+  configured_image="$("${COMPOSE[@]}" -f "$ROOT_DIR/docker-compose.yml" config --format yaml tempmail-app | awk '
+    /^  tempmail-app:$/ { app=1; next }
+    app && /^  [^ ]/ { app=0 }
+    app && /^    image: / { sub(/^    image: /, ""); print }
+  ')" || return 1
+  [[ -n "$configured_image" && "$configured_image" != *$'\n'* ]] || return 1
+  # Future plain `compose up` must also select the restored application image.
+  docker tag "$image" "$configured_image" || return 1
+  image_override "$override" "$image" || return 1
+  "${COMPOSE[@]}" -f "$ROOT_DIR/docker-compose.yml" -f "$override" up -d --no-build --pull never || return 1
+  wait_for_app || return 1
+  [[ "$(docker inspect -f '{{.State.Running}}' tempmail-caddy 2>/dev/null)" == "true" ]] || return 1
+}
+
+perform_restore() {
+  # Bash suppresses errexit in if-call trees. Check each required command.
   if [[ "$TEST_MODE" != "1" ]]; then
-    log "恢复更新前数据库"
-    docker exec -i tempmail-db pg_restore \
-      --username postgres --dbname tempmail \
-      --clean --if-exists --no-owner --no-privileges \
-      --single-transaction --exit-on-error < "$snapshot/database.dump" \
-      || die "数据库回滚失败；源码快照和失败文件仍保留在 $SNAPSHOT_ROOT"
-    log "重建并启动回滚后的版本"
-    "${COMPOSE[@]}" up -d --build
-    for ((health=0; health<90; health++)); do
-      local state
-      state="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' tempmail-app 2>/dev/null || true)"
-      [[ "$state" == "healthy" ]] && break
-      sleep 3
-    done
-    [[ "${state:-}" == "healthy" ]] || die "源码与数据库已回滚，但应用健康检查失败；失败文件保留在 $failed_dir"
+    services_stopped=1
+    "${COMPOSE[@]}" stop tempmail-app tempmail-caddy || return 1
+    docker exec tempmail-db pg_dump --username postgres --dbname tempmail \
+      --format=custom --no-owner --no-privileges > "$failed_dir/database.dump" || return 1
+    [[ -s "$failed_dir/database.dump" ]] || return 1
+    prepare_restore_list "$failed_dir/database.dump" "$failed_dir/recovery.list" || return 1
+  fi
+  source_changed=1
+  move_source "$ROOT_DIR" "$failed_dir/source" || return 1
+  source_cleared=1
+  cp -a "$staged"/. "$ROOT_DIR"/ || return 1
+  chmod 600 "$ROOT_DIR/.env" || return 1
+  chmod +x "$ROOT_DIR"/scripts/*.sh 2>/dev/null || true
+  chmod +x "$ROOT_DIR"/docker/postgres-init/*.sh 2>/dev/null || true
+  if [[ "$TEST_MODE" != "1" ]]; then
+    log "恢复快照数据库（应用角色 tempmail）"
+    database_attempted=1
+    restore_database "$snapshot/database.dump" "$failed_dir/target.list" || return 1
+    log "使用保留的镜像启动回滚版本"
+    start_saved_version "$target_image" "$failed_dir/target-image.yml" || return 1
+  fi
+}
+
+recover_failed_rollback() {
+  warn "回滚未完成，正在恢复回滚操作前的源码、数据库与服务"
+  if [[ "$TEST_MODE" != "1" && "$services_stopped" == "1" ]]; then
+    "${COMPOSE[@]}" stop tempmail-app tempmail-caddy || return 1
+  fi
+  if [[ "$source_changed" == "1" ]]; then
+    if [[ "$source_cleared" == "1" ]]; then
+      move_source "$ROOT_DIR" "$failed_dir/rollback-attempt" || return 1
+    fi
+    move_source "$failed_dir/source" "$ROOT_DIR" || return 1
+  fi
+  if [[ "$TEST_MODE" != "1" && "$services_stopped" == "1" ]]; then
+    if [[ "$database_attempted" == "1" ]]; then
+      restore_database "$failed_dir/database.dump" "$failed_dir/recovery.list" || return 1
+    fi
+    start_saved_version "$current_image" "$failed_dir/recovery-image.yml" || return 1
+  fi
+}
+
+restore_snapshot() {
+  local snapshot="$1" failed_dir stamp staged target_image="" current_image=""
+  local source_changed=0 source_cleared=0 services_stopped=0 database_attempted=0
+  verify_snapshot "$snapshot"
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  failed_dir="$SNAPSHOT_ROOT/failed-$stamp-$$"
+  mkdir -p "$failed_dir/staged" || return 1
+  chmod 700 "$failed_dir" || return 1
+  staged="$failed_dir/staged"
+  # Validate and unpack before stopping mail or changing live source files.
+  tar -xzf "$snapshot/source.tar.gz" -C "$staged" || return 1
+  [[ -f "$staged/.env" && -f "$staged/docker-compose.yml" ]] || { warn "回滚源码缺少配置文件"; return 1; }
+  warn "正在回滚到：$(basename "$snapshot")"
+  if [[ "$TEST_MODE" != "1" ]]; then
+    local image
+    local stage_compose=(docker compose --project-directory "$staged" --env-file "$staged/.env")
+    "${stage_compose[@]}" -f "$staged/docker-compose.yml" config --quiet || return 1
+    image="$(docker inspect -f '{{.Image}}' tempmail-app)" || return 1
+    current_image="tempmail-rollback:recovery-$stamp-$$"
+    docker tag "$image" "$current_image" || return 1
+    printf '%s\n' "$current_image" > "$failed_dir/app-image" || return 1
+    "${COMPOSE[@]}" up -d tempmail-db || return 1
+    prepare_restore_list "$snapshot/database.dump" "$failed_dir/target.list" || return 1
+    if [[ -f "$snapshot/app-image" ]]; then
+      IFS= read -r target_image < "$snapshot/app-image" || return 1
+      [[ "$target_image" == tempmail-rollback:rollback-* ]] || return 1
+      docker image inspect "$target_image" >/dev/null || return 1
+    else
+      # Legacy snapshots have no pinned image: build before the outage starts.
+      target_image="tempmail-rollback:legacy-$stamp-$$"
+      image_override "$failed_dir/build-image.yml" "$target_image" || return 1
+      "${stage_compose[@]}" -f "$staged/docker-compose.yml" -f "$failed_dir/build-image.yml" build tempmail-app || return 1
+    fi
+  fi
+  if ! perform_restore; then
+    if recover_failed_rollback; then
+      warn "回滚失败，已恢复操作前服务。失败现场：$failed_dir"
+    else
+      warn "回滚与补偿恢复均未完成；为避免使用不匹配的数据继续写入，请检查 $failed_dir 并运行 tempmail diagnose"
+    fi
+    return 1
   fi
 
-  printf 'state=rolled_back\nrolled_back_at=%s\n' "$stamp" >> "$snapshot/metadata.env"
-  write_checksums "$snapshot"
+  printf 'state=rolled_back\nrolled_back_at=%s\n' "$stamp" >> "$snapshot/metadata.env" || return 1
+  write_checksums "$snapshot" || return 1
   log "回滚完成。更新失败时的文件保存在：$failed_dir"
 }
 
@@ -213,7 +354,7 @@ case "$MODE" in
       [[ "$answer" == "ROLLBACK" ]] || die "已取消"
     fi
     snapshot="$(resolve_snapshot "$target")"
-    restore_snapshot "$snapshot"
+    restore_snapshot "$snapshot" || die "回滚未完成，请检查上方恢复状态"
     exit 0
     ;;
   update|--update) ;;

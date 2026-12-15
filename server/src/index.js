@@ -7,7 +7,7 @@ import { config, validateConfig } from './config.js';
 import { query, migrate, closeDb } from './db.js';
 import { loadSession } from './auth.js';
 import { asyncRoute, clientIp, originGuard, csrfGuard } from './http.js';
-import { getSetting } from './settings.js';
+import { getSettings } from './settings.js';
 import { bootstrap } from './bootstrap.js';
 import { registerRemoteImageRoute } from './mail/remote-images.js';
 import { createSmtpServer } from './mail/smtp.js';
@@ -23,6 +23,7 @@ import adminRoutes from './routes/admin.js';
 import keyRoutes from './routes/keys.js';
 import agentRoutes from './routes/agent.js';
 import siteRoutes, { siteAccessGuard } from './routes/site.js';
+import { registerWebAssets } from './web-assets.js';
 
 function parseCookies(header) {
   const cookies = {};
@@ -88,21 +89,15 @@ app.get('/health', asyncRoute(async (req, res) => {
 }));
 
 app.get('/api/meta', asyncRoute(async (req, res) => {
-  const [appName, setupCompleted, registrationEnabled, anonymousEnabled, autoLoadRemoteImages] = await Promise.all([
-    getSetting('app_name', config.appName),
-    getSetting('setup_completed', false),
-    getSetting('registration_enabled', false),
-    getSetting('anonymous_mailbox_enabled', true),
-    getSetting('mail_auto_load_remote_images', false)
-  ]);
+  const settings = await getSettings(['app_name', 'setup_completed', 'registration_enabled', 'anonymous_mailbox_enabled', 'mail_auto_load_remote_images']);
   res.json({
     ok: true,
     data: {
-      appName,
-      setupCompleted: Boolean(setupCompleted),
-      registrationEnabled: Boolean(registrationEnabled),
-      anonymousEnabled: Boolean(anonymousEnabled),
-      autoLoadRemoteImages: autoLoadRemoteImages === true,
+      appName: settings.app_name ?? config.appName,
+      setupCompleted: Boolean(settings.setup_completed),
+      registrationEnabled: Boolean(settings.registration_enabled),
+      anonymousEnabled: settings.anonymous_mailbox_enabled === undefined ? true : Boolean(settings.anonymous_mailbox_enabled),
+      autoLoadRemoteImages: settings.mail_auto_load_remote_images === true,
       maxUploadMb: config.maxUploadMb,
       version: config.version,
       publicUrl: config.publicUrl
@@ -110,7 +105,8 @@ app.get('/api/meta', asyncRoute(async (req, res) => {
   });
 }));
 
-app.use(loadSession);
+// Static assets never need account data or a database connection.
+app.use('/api', loadSession);
 app.use('/api/site', siteRoutes);
 app.use('/api', siteAccessGuard);
 registerRemoteImageRoute(app);
@@ -127,12 +123,7 @@ app.use('/api/keys', keyRoutes);
 app.use('/api', (req, res) => res.status(404).json({ ok: false, error: { code: 'not_found', message: 'API 路由不存在' } }));
 
 const webRoot = path.resolve(config.webRoot);
-if (fs.existsSync(path.join(webRoot, 'index.html'))) {
-  app.use(express.static(webRoot, { index: false, maxAge: config.isProduction ? '1h' : 0 }));
-  app.get('*', (req, res) => res.sendFile(path.join(webRoot, 'index.html')));
-} else {
-  app.get('/', (req, res) => res.status(503).json({ ok: false, error: { code: 'web_not_built', message: '前端尚未构建，请运行 npm run build' } }));
-}
+registerWebAssets(app, webRoot, { isProduction: config.isProduction });
 
 app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);

@@ -10,6 +10,7 @@ export const appState = reactive({
 });
 
 let bootPromise;
+let mailboxBootstrapAvailable = false;
 export async function loadAppState(force = false) {
   if (bootPromise && !force) return bootPromise;
   bootPromise = (async () => {
@@ -45,13 +46,28 @@ export async function loadAppState(force = false) {
     } finally {
       appState.loading = false;
       appState.loaded = true;
+      mailboxBootstrapAvailable = true;
       bootPromise = null;
     }
   })();
   return bootPromise;
 }
 
+// Reuse the bootstrap that just opened the app (or followed login/mutations)
+// once. Returning from another workspace refreshes mailbox permissions again.
+export async function loadMailWorkspaceState() {
+  if (bootPromise) await bootPromise;
+  if (!appState.loaded || !mailboxBootstrapAvailable) await loadAppState();
+  mailboxBootstrapAvailable = false;
+  return appState;
+}
+
+export function leaveMailWorkspace() {
+  mailboxBootstrapAvailable = false;
+}
+
 export function clearAppState() {
+  mailboxBootstrapAvailable = false;
   appState.session = null;
   appState.mailboxes = [];
   appState.site = { enabled: false, locked: false };

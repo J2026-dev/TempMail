@@ -13,7 +13,7 @@ test('mailbox pagination scopes every query and preserves the total when a later
     assert.equal(args[0], boxId);
     if (sql.startsWith('SELECT count(*)')) return { rows: [{ total: 11 }] };
     if (args.at(-1) > 100) return { rows: [] };
-    return { rows: [sql.includes('OVER()') ? { ...item, total: 105 } : item] };
+    return { rows: [sql.includes(' AS total') ? { ...item, total: 105 } : item] };
   });
   const app = express();
   app.use((req, res, next) => { req.mailbox = { id: boxId, address: 'mailbox@example.com' }; next(); });
@@ -41,7 +41,9 @@ test('mailbox pagination scopes every query and preserves the total when a later
   await data('messages');
   assert.deepEqual(calls.at(-1).args, [boxId, 'inbox', 40, 0]);
   assert.match(calls.at(-1).sql, /m\.folder=\$2/);
-  assert.match(calls.at(-1).sql, /m\.spam_score,m\.security_tags,m\.auth_summary/);
+  assert.match(calls.at(-1).sql, /m\.spam_score,m\.security_tags/);
+  assert.doesNotMatch(calls.at(-1).sql, /auth_summary|OVER\(\)/);
+  assert.match(calls.at(-1).sql, /SELECT count\(\*\)::int FROM messages m WHERE m\.mailbox_id=\$1 AND m\.folder=\$2/);
   await data('messages?folder=spam');
   assert.deepEqual(calls.at(-1).args, [boxId, 'spam', 40, 0]);
 

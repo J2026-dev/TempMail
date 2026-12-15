@@ -1,5 +1,5 @@
-async function request(path, { method = 'GET', body, headers = {}, accept = 'application/json' } = {}) {
-  const options = { method, credentials: 'include', headers: { Accept: accept, ...headers } };
+async function request(path, { method = 'GET', body, headers = {}, accept = 'application/json', signal } = {}) {
+  const options = { method, credentials: 'include', headers: { Accept: accept, ...headers }, signal };
   if (body instanceof FormData) options.body = body;
   else if (body !== undefined) {
     options.headers['Content-Type'] = 'application/json';

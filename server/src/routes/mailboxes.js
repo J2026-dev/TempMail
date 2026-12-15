@@ -19,11 +19,11 @@ router.get('/domains/public', asyncRoute(async (req, res) => {
 router.get('/', asyncRoute(async (req, res) => {
   if (!req.session) throw new ApiError(401, '请先登录', 'unauthorized');
   const { rows } = await query(
-    `SELECT DISTINCT m.id,m.address,m.label,m.expires_at,m.disabled,m.can_send,m.can_receive,m.created_at,d.name AS domain,
+    `SELECT m.id,m.address,m.label,m.expires_at,m.disabled,m.can_send,m.can_receive,m.created_at,d.name AS domain,
        CASE WHEN m.owner_user_id=$2 THEN 'manage' WHEN m.id=$1 THEN 'manage' ELSE mm.permission END AS permission,
        (SELECT count(*)::int FROM messages x WHERE x.mailbox_id=m.id AND x.folder='inbox' AND x.is_unread=true) AS unread
        FROM mailboxes m JOIN domains d ON d.id=m.domain_id
-       LEFT JOIN mailbox_members mm ON mm.mailbox_id=m.id
+       LEFT JOIN mailbox_members mm ON mm.mailbox_id=m.id AND mm.user_id=$2
       WHERE m.deleted_at IS NULL AND (m.id=$1 OR m.owner_user_id=$2 OR mm.user_id=$2)
       ORDER BY m.created_at DESC`,
     [req.session.mailboxId, req.session.userId]

@@ -1,11 +1,13 @@
 import { createRouter, createWebHistory } from 'vue-router';
-import LandingView from './views/LandingView.vue';
-import AuthView from './views/AuthView.vue';
-import MailView from './views/MailView.vue';
-import SettingsView from './views/SettingsView.vue';
-import AdminView from './views/AdminView.vue';
-import SetupView from './views/SetupView.vue';
-import SiteGateView from './views/SiteGateView.vue';
+
+// Keep admin tools and the mail reader out of unrelated pages' first download.
+const LandingView = () => import('./views/LandingView.vue');
+const AuthView = () => import('./views/AuthView.vue');
+const MailView = () => import('./views/MailView.vue');
+const SettingsView = () => import('./views/SettingsView.vue');
+const AdminView = () => import('./views/AdminView.vue');
+const SetupView = () => import('./views/SetupView.vue');
+const SiteGateView = () => import('./views/SiteGateView.vue');
 
 const router = createRouter({
   history: createWebHistory(),
