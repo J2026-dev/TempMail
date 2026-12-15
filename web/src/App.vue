@@ -11,7 +11,6 @@ const router = useRouter();
 const theme = ref(localStorage.getItem('tm_theme') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
 const standalone = computed(() => Boolean(route.meta.standalone));
 const isSetup = computed(() => route.path === '/setup');
-const isMail = computed(() => /^\/mail(?:\/|$)/.test(route.path));
 const session = computed(() => appState.session);
 const needsLogin = computed(() => appState.loaded && !session.value && !standalone.value);
 const siteGate = computed(() => appState.site?.enabled && appState.site?.locked);
@@ -59,8 +58,8 @@ watch(() => route.fullPath, () => {
 </script>
 
 <template>
-  <div class="app-root post-ui" :class="{ 'mail-page': isMail }">
-    <PostHeader v-if="!isMail && !isSetup" :workspace="!standalone" :simple="standalone && route.path !== '/'"
+  <div class="app-root post-ui" :class="{ 'workspace-page': !standalone }">
+    <PostHeader v-if="standalone && !isSetup" :simple="route.path !== '/'"
       :theme="theme" @theme="toggleTheme" @logout="logout">
       <RouterLink v-if="route.path === '/login'" to="/" class="btn ghost">返回首页</RouterLink>
     </PostHeader>
@@ -71,7 +70,7 @@ watch(() => route.fullPath, () => {
         <p>正在连接邮局…</p>
       </div>
       <RouterView v-else-if="isSetup" :theme="theme" @theme="toggleTheme" />
-      <RouterView v-else-if="isMail" :theme="theme" @theme="toggleTheme" @logout="logout" />
+      <RouterView v-else-if="!standalone" :theme="theme" @theme="toggleTheme" @logout="logout" />
       <RouterView v-else />
     </main>
 

@@ -1,6 +1,7 @@
 <script setup>
 import { computed, reactive, ref } from 'vue';
 import { FilePlus2, LoaderCircle, Paperclip, Send, Trash2 } from 'lucide-vue-next';
+import MailHtmlBody from './MailHtmlBody.vue';
 import BaseModal from './BaseModal.vue';
 import { api } from '../lib/api.js';
 import { toast, toastError } from '../lib/toast.js';
@@ -19,6 +20,13 @@ const files = ref([]);
 const existing = ref([...(props.draft?.attachments || [])]);
 const removeIds = ref([]);
 const forwarding = computed(() => props.mode === 'forward' || props.draft?.is_forward_draft);
+const originalFiles = computed(() => props.mode === 'forward' ? props.source?.attachments || [] : []);
+// The server builds the outgoing quote from the message or draft snapshot.
+// Reader HTML may contain private image proxy URLs and is for display only.
+const forwardPreview = computed(() => {
+  if (!forwarding.value) return null;
+  return props.mode === 'forward' ? props.source : props.draft;
+});
 const showHtml = ref(Boolean(props.draft?.html_body) && !forwarding.value);
 const maxUploadMb = computed(() => Number(appState.meta.maxUploadMb) || 30);
 const maxUploadBytes = computed(() => maxUploadMb.value * 1024 * 1024);
@@ -44,7 +52,7 @@ const canSend = computed(() => form.to.trim().length > 0 && !busy.value);
 
 function pickFiles(event) {
   const picked = [...files.value, ...(event.target.files || [])];
-  const kept = props.mode === 'forward' ? props.source?.attachments || [] : existing.value;
+  const kept = props.mode === 'forward' ? originalFiles.value : existing.value;
   const total = picked.reduce((sum, item) => sum + item.size, 0) + kept.reduce((sum, item) => sum + Number(item.size_bytes || 0), 0);
   event.target.value = '';
   if (picked.length + kept.length > 10 || total > maxUploadBytes.value) {
@@ -65,7 +73,7 @@ function payload() {
   data.append('bcc', form.bcc);
   data.append('subject', form.subject);
   data.append(props.mode === 'forward' ? 'forwardNote' : 'text', form.text);
-  data.append('html', showHtml.value ? form.html : '');
+  if (!forwarding.value) data.append('html', showHtml.value ? form.html : '');
   if (props.mode === 'reply' && props.source) data.append('replyToMessageId', props.source.id);
   if (removeIds.value.length) data.append('removeAttachmentIds', JSON.stringify(removeIds.value));
   for (const file of files.value) data.append('attachments', file, file.name);
@@ -146,7 +154,7 @@ async function send() {
       <label class="field">
         <span>{{ forwarding ? '转发附言（可选）' : '正文' }}</span>
         <textarea v-model="form.text" class="textarea compose-body" maxlength="200000" placeholder="写下邮件内容…"></textarea>
-        <small v-if="forwarding">原邮件正文和可用附件会随邮件附上，保留可安全转发的排版与图片。</small>
+        <small v-if="forwarding">附言会放在原文上方。切换预览方式不会改变发送格式。</small>
       </label>
       <button v-if="!forwarding" type="button" class="text-toggle" :aria-expanded="showHtml" @click="showHtml = !showHtml">{{ showHtml ? '收起 HTML 正文' : '添加 HTML 正文（可选）' }}</button>
       <label v-if="showHtml" class="field">
@@ -160,7 +168,10 @@ async function send() {
           <div><strong><Paperclip :size="14" />附件</strong><small>最多 10 个，总计 {{ maxUploadMb }}MB</small></div>
           <label class="btn sm"><FilePlus2 :size="14" />选择文件<input class="sr-only" type="file" multiple @change="pickFiles"></label>
         </div>
-        <div v-if="existing.length || files.length" class="attachment-list">
+        <div v-if="originalFiles.length || existing.length || files.length" class="attachment-list">
+          <div v-for="item in originalFiles" :key="item.id" class="attachment-chip">
+            <span>{{ item.filename }}</span><small>随原文转发 · {{ bytes(item.size_bytes) }}</small>
+          </div>
           <div v-for="item in existing" :key="item.id" class="attachment-chip">
             <span>{{ item.filename }}</span><small>{{ bytes(item.size_bytes) }}</small>
             <button type="button" aria-label="移除附件" @click="removeExisting(item)"><Trash2 :size="13" /></button>
@@ -173,6 +184,17 @@ async function send() {
         <p v-else class="muted small">还没有添加附件。</p>
       </section>
     </form>
+
+    <details v-if="forwardPreview" class="forward-preview" open>
+      <summary>{{ mode === 'forward' ? '转发原文' : '上次保存的转发内容' }}</summary>
+      <div class="forward-content">
+        <p v-if="mode === 'forward'" class="forward-meta">{{ forwardPreview.from_address }} · {{ forwardPreview.subject || '(无主题)' }}</p>
+        <p v-else class="forward-meta">此处包含上次保存的附言。发送时以上方编辑的附言为准。</p>
+        <MailHtmlBody v-if="forwardPreview.html_body" :html="forwardPreview.html_body" :text="forwardPreview.text_body || ''" />
+        <pre v-else-if="forwardPreview.text_body">{{ forwardPreview.text_body }}</pre>
+        <p v-else class="muted">原邮件没有可预览的正文。</p>
+      </div>
+    </details>
     <template #footer>
       <button class="btn ghost" type="button" :disabled="Boolean(busy)" @click="emit('close')">取消</button>
       <button class="btn" type="button" :disabled="Boolean(busy)" @click="saveDraft">
@@ -186,6 +208,11 @@ async function send() {
 </template>
 
 <style scoped>
+.forward-preview { margin-top: 18px; min-width: 0; border: 1px solid var(--line); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
+.forward-preview summary { padding: 12px 16px; color: var(--primary); font-weight: 650; cursor: pointer; }
+.forward-content { padding: 0 16px 16px; line-height: 1.7; }
+.forward-meta { margin: 0 0 12px; padding-bottom: 10px; border-bottom: 1px solid var(--line-soft); color: var(--muted); font-size: var(--font-control); }
+.forward-content pre { margin: 0; white-space: pre-wrap; font: inherit; }
 .compose-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
 .compose-topline { border-bottom: 1px solid var(--line-soft); padding-bottom: var(--space-4); display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 280px); gap: 18px; align-items: end; }
 .compose-mode-note { display: grid; gap: 7px; justify-items: end; color: var(--muted); font-size: var(--font-control); line-height: 1.55; text-align: right; }

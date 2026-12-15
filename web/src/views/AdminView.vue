@@ -1,13 +1,14 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
-  Activity, ArrowLeftRight, AtSign, Bot, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight,
+  Activity, ArrowLeftRight, AtSign, Bot, CheckCircle2, ChevronLeft, ChevronRight,
   CircleAlert, Cloud, Copy, DatabaseBackup, Download, ExternalLink, Eye, Globe2, Inbox,
   KeyRound, LoaderCircle, LockKeyhole, Mail, MailOpen, Play, Plus, Power, RefreshCw, RotateCcw, Save,
   ScrollText, Send, ShieldCheck, SlidersHorizontal, Sparkles, Trash2, Upload, UserRound,
   Users, X
 } from 'lucide-vue-next';
+import ConsoleFrame from '../components/ConsoleFrame.vue';
 import WrappingSelect from '../components/WrappingSelect.vue';
 import BaseModal from '../components/BaseModal.vue';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
@@ -17,6 +18,9 @@ import { api, downloadBlob, saveDownload } from '../lib/api.js';
 import { appState } from '../lib/store.js';
 import { bytes, formatDate, formatRecipients } from '../lib/format.js';
 import { toast, toastError } from '../lib/toast.js';
+
+defineProps({ theme: String });
+defineEmits(['theme', 'logout']);
 
 const route = useRoute();
 const router = useRouter();
@@ -34,14 +38,6 @@ const tabs = [
   { id: 'migration', label: 'Cloudflare 迁移', icon: ArrowLeftRight }
 ];
 const activeTab = computed(() => tabs.some((tab) => tab.id === route.params.tab) ? route.params.tab : 'overview');
-const adminTabsRef = ref(null);
-const tabsOpen = ref(false);
-const menuButton = ref(null);
-function closeTabMenu() {
-  if (!tabsOpen.value) return;
-  tabsOpen.value = false;
-  menuButton.value?.focus({ preventScroll: true });
-}
 const pageTitle = computed(() => tabs.find((tab) => tab.id === activeTab.value)?.label || '管理后台');
 const loading = ref(false);
 const busy = ref('');
@@ -479,10 +475,6 @@ async function loadCurrent() {
   finally { loading.value = false; }
 }
 function go(tab) { router.push(`/admin/${tab}`); }
-async function revealActiveTab() {
-  await nextTick();
-  adminTabsRef.value?.querySelector('button.active')?.scrollIntoView({ block: 'nearest', inline: 'center', behavior: 'smooth' });
-}
 function openUser(user) {
   selectedUser.value = user;
   Object.assign(userDraft, { role: user.role, status: user.status, displayName: user.display_name || '', password: '' });
@@ -977,7 +969,6 @@ function migrationSummary(report) {
     });
 }
 watch(() => route.params.tab, loadCurrent);
-watch(activeTab, revealActiveTab);
 watch(userPage, loadUsers); watch(mailboxPage, loadMailboxes); watch(deletedMailboxPage, loadMailboxes); watch(queuePage, loadQueue); watch(auditPage, loadAudit);
 watch(() => selectedMailbox.value?.id, clearAdminBindCode);
 function stopAllMailRefresh() {
@@ -989,38 +980,29 @@ watch([activeTab, allMailAutoRefresh], ([tab, enabled]) => {
   if (tab === 'messages' && enabled) allMailTimer = setInterval(() => loadAllMail({ background: true }), 15_000);
 }, { immediate: true });
 onBeforeUnmount(() => { ++allMailRequest; stopAllMailRefresh(); clearAdminBindCode(); });
-onMounted(() => { loadCurrent(); revealActiveTab(); });
+onMounted(loadCurrent);
 </script>
 
 <template>
-  <div class="admin-shell console-page">
-    <header class="admin-hero console-head">
-      <div>
-
-        <h1>管理后台</h1>
-        <p>管理用户、域名、邮件投递与系统配置。</p>
-      </div>
+  <ConsoleFrame class="admin-shell" title="管理后台" :section="pageTitle"
+    :theme="theme" @theme="$emit('theme')" @logout="$emit('logout')">
+    <template #navigation>
+      <nav class="admin-tabs console-nav" aria-label="管理功能">
+        <button v-for="tab in tabs" :key="tab.id" type="button" :class="{ active: activeTab === tab.id }" :aria-current="activeTab === tab.id ? 'page' : undefined" @click="go(tab.id)">
+          <component :is="tab.icon" :size="17" /><span>{{ tab.label }}</span>
+        </button>
+      </nav>
+    </template>
+    <template #actions>
       <div class="hero-actions">
         <span class="version-pill">v{{ overview?.version || appState.meta.version || '1.0.0' }}</span>
-        <button class="btn" type="button" :disabled="loading" @click="loadCurrent">
+        <button class="btn sm" type="button" :disabled="loading" @click="loadCurrent">
           <RefreshCw :size="15" :class="{ spin: loading }" />刷新数据
         </button>
       </div>
-    </header>
-
-    <div class="console-layout">
-      <div class="admin-navigation" @keydown.esc="closeTabMenu">
-        <button ref="menuButton" class="btn admin-menu" type="button" :aria-expanded="tabsOpen" aria-controls="admin-tabs" @click="tabsOpen = !tabsOpen">
-          {{ pageTitle }} <ChevronDown :size="17" />
-        </button>
-        <nav ref="adminTabsRef" id="admin-tabs" class="admin-tabs console-nav" :class="{ open: tabsOpen }" aria-label="管理功能" @click="closeTabMenu">
-          <button v-for="tab in tabs" :key="tab.id" type="button" :class="{ active: activeTab === tab.id }" :aria-current="activeTab === tab.id ? 'page' : undefined" @click="go(tab.id)">
-            <component :is="tab.icon" :size="17" /><span>{{ tab.label }}</span>
-          </button>
-        </nav>
-      </div>
-      <div class="admin-content">
-        <div v-if="loading" class="admin-loading"><LoaderCircle class="spin" :size="18" />正在读取{{ pageTitle }}…</div>
+    </template>
+    <div class="admin-content">
+      <div v-if="loading" class="admin-loading"><LoaderCircle class="spin" :size="18" />正在读取{{ pageTitle }}…</div>
       <section v-if="activeTab === 'overview'" class="stack">
         <div class="stat-grid">
           <article v-for="card in statCards" :key="card.label" class="card stat-card" :class="{ alert: card.alert }">
@@ -1316,50 +1298,51 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 
       <section v-else-if="activeTab === 'settings'" class="stack">
         <form class="settings-grid" @submit.prevent="saveSystem">
-          <div class="stack">
-            <section class="card settings-card">
-              <div class="panel-head"><div><h2>基础与注册</h2></div><SlidersHorizontal :size="19" /></div>
-              <div class="form-stack">
-                <label class="field"><span>站点名称</span><input v-model.trim="system.app_name" class="input" maxlength="80" required></label>
-                <label class="toggle-row"><span><strong>开放用户注册</strong><small>允许访客创建账户并使用工作台。</small></span><input v-model="system.registration_enabled" type="checkbox" class="switch"></label>
-                <label class="toggle-row"><span><strong>允许匿名临时邮箱</strong><small>访客无需账户即可创建短时邮箱。</small></span><input v-model="system.anonymous_mailbox_enabled" type="checkbox" class="switch"></label>
-                <label class="toggle-row"><span><strong>默认加载远程图片</strong><small>适用于普通邮箱和管理后台。加载远程图片可能让发件方知道邮件已被打开。</small></span><input v-model="system.mail_auto_load_remote_images" type="checkbox" class="switch"></label>
-                <div class="form-grid">
-                  <label class="field"><span>临时邮箱有效期（小时）</span><input v-model.number="system.temp_mailbox_ttl_hours" class="input" type="number" min="1" max="720" required></label>
-                  <label class="field"><span>单用户邮箱上限</span><input v-model.number="system.max_mailbox_per_user" class="input" type="number" min="1" max="100" required></label>
-                </div>
+          <section class="card settings-card">
+            <div class="panel-head"><div><h2>基础与注册</h2></div><SlidersHorizontal :size="19" /></div>
+            <div class="form-stack">
+              <label class="field"><span>站点名称</span><input v-model.trim="system.app_name" class="input" maxlength="80" required></label>
+              <label class="toggle-row"><span><strong>开放用户注册</strong><small>允许访客创建账户并使用工作台。</small></span><input v-model="system.registration_enabled" type="checkbox" class="switch"></label>
+              <label class="toggle-row"><span><strong>允许匿名临时邮箱</strong><small>访客无需账户即可创建短时邮箱。</small></span><input v-model="system.anonymous_mailbox_enabled" type="checkbox" class="switch"></label>
+            </div>
+          </section>
+          <section class="card settings-card">
+            <div class="panel-head"><div><h2>发信策略</h2></div><Send :size="19" /></div>
+            <div class="form-stack">
+              <label class="toggle-row"><span><strong>启用外发邮件</strong><small>关闭后用户只能收信，无法创建新的发送任务。</small></span><input v-model="system.outbound_enabled" type="checkbox" class="switch"></label>
+              <label class="field"><span>每个邮箱每日发信额度</span><input v-model.number="system.outbound_daily_limit" class="input" type="number" min="1" max="10000" required><small>建议新域名从低额度开始预热，并先完成 SPF、DKIM、DMARC 和 PTR。</small></label>
+              <div class="alert warn"><strong>VPS 发信要求：</strong>服务器 25 端口必须允许出站，公网 IP 需要设置与 SMTP 主机名一致的 PTR。部分云厂商默认封锁 25 端口。</div>
+            </div>
+          </section>
+          <section class="card settings-card">
+            <div class="panel-head"><div><h2>邮箱权限与图片</h2></div><ShieldCheck :size="19" /></div>
+            <div class="form-stack">
+              <label class="toggle-row"><span><strong>默认允许收信</strong><small>新建的临时邮箱、永久邮箱和 Telegram 邮箱会自动接收来信。</small></span><input v-model="system.default_mailbox_can_receive" type="checkbox" class="switch"></label>
+              <label class="toggle-row"><span><strong>默认允许发信</strong><small>新建邮箱默认获得发件权限，仍受站点每日发信额度限制。</small></span><input v-model="system.default_mailbox_can_send" type="checkbox" class="switch"></label>
+              <div class="alert">这些选项只影响之后创建的邮箱，不会覆盖现有邮箱权限。创建后仍可在“邮箱”页单独调整。</div>
+              <label class="toggle-row"><span><strong>默认加载远程图片</strong><small>适用于普通邮箱和管理后台。加载远程图片可能让发件方知道邮件已被打开。</small></span><input v-model="system.mail_auto_load_remote_images" type="checkbox" class="switch"></label>
+            </div>
+          </section>
+          <section class="card settings-card">
+            <div class="panel-head"><div><h2>站点访问保护</h2></div><LockKeyhole :size="19" /></div>
+            <div class="form-stack">
+              <label class="toggle-row"><span><strong>启用私密站点</strong><small>访客会先进入独立密码页，通过后才能访问站点和登录页。不会使用浏览器原生弹窗。</small></span><input v-model="privateSite.enabled" type="checkbox" class="switch"></label>
+              <label class="field"><span>站点访问密码 <span v-if="privateSite.configured" class="pill green">已配置</span></span><input v-model="privateSite.password" class="input" type="password" minlength="8" maxlength="256" autocomplete="new-password" placeholder="留空则保持现有密码"><small>至少 8 位。修改密码会立即注销所有已通过站点密码验证的访问者。</small></label>
+              <div class="alert"><ShieldCheck :size="16" /><span>站点密码只保护页面入口，不替代账户登录。管理员和邮箱账户仍需使用各自密码。</span></div>
+              <small class="muted">无法进入后台时，可在 VPS 运维菜单中重设站点密码或关闭访问保护。</small>
+              <div class="actions"><button class="btn primary" type="button" :disabled="busy === 'private-site'" @click="savePrivateSite"><LoaderCircle v-if="busy === 'private-site'" class="spin" :size="15" /><Save v-else :size="15" />保存访问保护</button></div>
+            </div>
+          </section>
+          <section class="card settings-card settings-card-wide">
+            <div class="panel-head"><div><h2>邮箱与邮件限制</h2></div><Mail :size="19" /></div>
+            <div class="form-stack">
+              <div class="form-grid quota-fields">
+                <label class="field"><span>临时邮箱有效期（小时）</span><input v-model.number="system.temp_mailbox_ttl_hours" class="input" type="number" min="1" max="720" required></label>
+                <label class="field"><span>单用户邮箱上限</span><input v-model.number="system.max_mailbox_per_user" class="input" type="number" min="1" max="100" required></label>
                 <label class="field"><span>单封邮件大小上限（MB）</span><input v-model.number="system.max_message_size_mb" class="input" type="number" min="1" max="100" required></label>
               </div>
-            </section>
-            <section class="card settings-card">
-              <div class="panel-head"><div><h2>新建邮箱默认权限</h2></div><ShieldCheck :size="19" /></div>
-              <div class="form-stack">
-                <label class="toggle-row"><span><strong>默认允许收信</strong><small>新建的临时邮箱、永久邮箱和 Telegram 邮箱会自动接收来信。</small></span><input v-model="system.default_mailbox_can_receive" type="checkbox" class="switch"></label>
-                <label class="toggle-row"><span><strong>默认允许发信</strong><small>新建邮箱默认获得发件权限，仍受站点每日发信额度限制。</small></span><input v-model="system.default_mailbox_can_send" type="checkbox" class="switch"></label>
-                <div class="alert">这些选项只影响之后创建的邮箱，不会覆盖现有邮箱权限。创建后仍可在“邮箱”页单独调整。</div>
-              </div>
-            </section>
-          </div>
-          <div class="stack">
-            <section class="card settings-card">
-              <div class="panel-head"><div><h2>发信策略</h2></div><Send :size="19" /></div>
-              <div class="form-stack">
-                <label class="toggle-row"><span><strong>启用外发邮件</strong><small>关闭后用户只能收信，无法创建新的发送任务。</small></span><input v-model="system.outbound_enabled" type="checkbox" class="switch"></label>
-                <label class="field"><span>每个邮箱每日发信额度</span><input v-model.number="system.outbound_daily_limit" class="input" type="number" min="1" max="10000" required><small>建议新域名从低额度开始预热，并先完成 SPF、DKIM、DMARC 和 PTR。</small></label>
-                <div class="alert warn"><strong>VPS 发信要求：</strong>服务器 25 端口必须允许出站，公网 IP 需要设置与 SMTP 主机名一致的 PTR。部分云厂商默认封锁 25 端口。</div>
-              </div>
-            </section>
-            <section class="card settings-card">
-              <div class="panel-head"><div><h2>站点访问保护</h2></div><LockKeyhole :size="19" /></div>
-              <div class="form-stack">
-                <label class="toggle-row"><span><strong>启用私密站点</strong><small>访客会先进入独立密码页，通过后才能访问站点和登录页。不会使用浏览器原生弹窗。</small></span><input v-model="privateSite.enabled" type="checkbox" class="switch"></label>
-                <label class="field"><span>站点访问密码 <span v-if="privateSite.configured" class="pill green">已配置</span></span><input v-model="privateSite.password" class="input" type="password" minlength="8" maxlength="256" autocomplete="new-password" placeholder="留空则保持现有密码"><small>至少 8 位。修改密码会立即注销所有已通过站点密码验证的访问者。</small></label>
-                <div class="alert"><ShieldCheck :size="16" /><span>站点密码只保护页面入口，不替代账户登录。管理员和邮箱账户仍需使用各自密码。</span></div>
-                <small class="muted">无法进入后台时，可在 VPS 运维菜单中重设站点密码或关闭访问保护。</small>
-                <div class="actions"><button class="btn primary" type="button" :disabled="busy === 'private-site'" @click="savePrivateSite"><LoaderCircle v-if="busy === 'private-site'" class="spin" :size="15" /><Save v-else :size="15" />保存访问保护</button></div>
-              </div>
-            </section>
-          </div>
+            </div>
+          </section>
           <section class="card settings-card settings-card-wide">
             <div class="panel-head"><div><h2>OpenAI 兼容助手</h2></div><Sparkles :size="19" /></div>
             <div class="form-stack">
@@ -1458,8 +1441,8 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
             <div class="form-stack">
               <label class="field"><span>WebDAV 目录 URL</span><input v-model.trim="backupForm.webdavUrl" class="input mono" type="url" placeholder="https://dav.example.com/tempmail/"><small>仅允许公网地址；默认要求 HTTPS，且不允许重定向。</small></label>
               <div class="form-grid"><label class="field"><span>用户名</span><input v-model.trim="backupForm.webdavUsername" class="input" autocomplete="username"></label><label class="field"><span>密码 <span v-if="backupForm.webdavPasswordConfigured" class="pill green">已配置</span></span><input v-model="backupForm.webdavPassword" class="input" type="password" autocomplete="new-password" placeholder="留空则保持现有密码"></label></div>
-              <label class="toggle-row"><span><strong>兼容明文 HTTP（不推荐）</strong><small>需要部署环境同时开启 WEBDAV_ALLOW_INSECURE_HTTP=1。HTTP 不保护账号密码或备份传输，请优先使用 HTTPS。</small></span><input v-model="backupForm.webdavAllowHttp" type="checkbox" class="switch"></label>
               <label class="field"><span>WebDAV 保留天数</span><input v-model.number="backupForm.retentionDays" class="input" type="number" min="1" max="365" required><small>定时备份目标设为 WebDAV 时，在成功备份后清理过期远端副本。</small></label>
+              <label class="toggle-row"><span><strong>兼容明文 HTTP（不推荐）</strong><small>需要部署环境同时开启 WEBDAV_ALLOW_INSECURE_HTTP=1。HTTP 不保护账号密码或备份传输，请优先使用 HTTPS。</small></span><input v-model="backupForm.webdavAllowHttp" type="checkbox" class="switch"></label>
               <div class="actions"><button class="btn primary" type="submit" :disabled="busy === 'backup-settings'"><LoaderCircle v-if="busy === 'backup-settings'" class="spin" :size="15" /><ShieldCheck v-else :size="15" />保存备份设置</button><button class="btn" type="button" :disabled="busy === 'webdav-test'" @click="testWebdav"><LoaderCircle v-if="busy === 'webdav-test'" class="spin" :size="15" /><Cloud v-else :size="15" />测试 WebDAV</button></div>
             </div>
           </section>
@@ -1546,8 +1529,8 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
           <EmptyState v-if="!migrationJobs.length && !loading" title="还没有迁移记录" text="完成一次预检或导入后，记录会显示在这里。" />
         </section>
       </section>
-      </div>
     </div>
+  </ConsoleFrame>
 
     <BaseModal v-if="selectedAllMessage" wide title="邮件详情" @close="selectedAllMessage = null">
       <div class="admin-message-detail">
@@ -1771,12 +1754,9 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
     </BaseModal>
 
     <ConfirmDialog v-if="confirmAction" :title="confirmAction.title" :message="confirmAction.message" :confirm-text="confirmAction.confirmText" danger :busy="busy === 'confirm'" @close="confirmAction = null" @confirm="executeConfirm" />
-  </div>
 </template>
 
 <style scoped>
-.admin-navigation { position: sticky; top: calc(var(--post-header) + 16px); min-width: 0; }
-.admin-navigation .admin-menu { display: none; }
 .hero-actions, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .version-pill { font-size: var(--font-control); color: var(--muted); margin-right: 6px; }
 .admin-loading { display: flex; align-items: center; gap: 9px; padding: 10px 0; color: var(--muted); }
@@ -1830,7 +1810,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .action-cell .actions .btn { white-space: nowrap; }
 .data-table .stack-tight { min-width: 172px; }
 .data-table .attempts, .data-table td .pill { white-space: nowrap; }
-@media (min-width: 801px) {
+@container workspace (width > 740px) {
   .data-table { border-collapse: separate; border-spacing: 0; }
   .data-table td.action-cell { width: 1%; }
   .data-table:has(.action-cell) th:last-child, .data-table td.action-cell { position: sticky; right: 0; z-index: 1; }
@@ -1893,6 +1873,28 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .settings-grid, .backup-layout, .telegram-layout, .migration-layout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
 .settings-card, .command-card, .report-card { min-width: 0; padding: 0; display: flex; flex-direction: column; align-self: start; overflow: hidden; }
 .settings-card-wide { grid-column: 1 / -1; }
+.quota-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+/* The two backup groups share a heading and five rows. Let wrapped hints size
+   the corresponding row on both sides, without fixing the height of a card. */
+@supports (grid-template-rows: subgrid) {
+  @container workspace (min-width: 880px) {
+    .backup-layout > .settings-card {
+      display: grid;
+      grid-row: span 6;
+      grid-template-rows: subgrid;
+      grid-template-columns: minmax(0, 1fr);
+      row-gap: 0;
+      align-self: stretch;
+    }
+    .backup-layout .settings-card > .form-stack {
+      grid-row: span 5;
+      grid-template-rows: subgrid;
+      align-items: start;
+    }
+    .backup-layout .form-stack > .toggle-row { align-self: stretch; }
+    .backup-layout .form-stack > .actions { align-self: end; }
+  }
+}
 .backup-vault, .migration-hero { padding: 20px; align-self: start; }
 .overview-grid > .card, .empty-card { padding: 16px var(--panel-padding); }
 .admin-content > .stack > .card.panel-head { padding: 16px var(--panel-padding); }
@@ -1904,7 +1906,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .backup-schedule-fields .field { min-width: 0; }
 .backup-schedule-fields .input, .backup-schedule-fields .select { height: var(--control-height); min-width: 0; }
 .backup-schedule-fields .select { background-position: calc(100% - 16px) 50%, calc(100% - 11px) 50%; }
-.backup-retention-note { grid-column: 2; color: var(--muted); font-size: var(--font-control); line-height: 1.55; }
+.backup-retention-note { grid-column: 1 / -1; color: var(--muted); font-size: var(--font-control); line-height: 1.55; }
 @media (max-width: 740px) {
   .backup-schedule-fields { grid-template-columns: minmax(0, 1fr); }
   .backup-schedule-fields .field + .field { margin-top: 7px; }
@@ -1916,7 +1918,8 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 /* Share the label and control baselines when help text or labels wrap. */
 @supports (grid-template-rows: subgrid) {
   @media (min-width: 901px) {
-    .form-stack .form-grid:has(> .field:nth-child(2):last-child) > .field {
+    .form-stack .form-grid:has(> .field:nth-child(2):last-child) > .field,
+    .form-stack .quota-fields > .field {
       grid-row: span 3;
       grid-template-rows: subgrid;
       align-self: stretch;
@@ -2082,13 +2085,19 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
 .user-modal-head strong, .user-modal-head small { display: block; overflow-wrap: anywhere; }
 .user-modal-head small { margin-top: 3px; color: var(--muted); font: 9px/1.4 "Cascadia Code", Consolas, monospace; }
 .spin { animation: spin .75s linear infinite; }
-@media (max-width: 1160px) {
+@container workspace (width < 880px) {
   .settings-grid, .backup-layout, .telegram-layout, .migration-layout { grid-template-columns: 1fr; }
   .all-mail-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .all-mail-keyword { grid-column: auto; }
   .all-mail-filter-actions { grid-column: 1 / -1; justify-content: flex-end; }
 }
-@media (max-width: 800px) {
+@media (max-width: 485px) {
+  .version-pill { display: none; }
+  .hero-actions .btn { padding-inline: 9px; }
+}
+@container workspace (max-width: 740px) {
+  .quota-fields { grid-template-columns: minmax(0, 1fr); }
+  .panel-head { flex-wrap: wrap; }
   .domain-summary, .admin-panel-head, .migration-hero { align-items: flex-start; flex-direction: column; }
   .overview-grid, .backup-columns { grid-template-columns: 1fr; }
   .backup-columns { padding: 16px 18px 18px; }
@@ -2102,13 +2111,15 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
   .dns-row { grid-template-columns: 65px 1fr 36px; }
   .dns-value { grid-column: 2 / 3; }
   .dns-row > .icon-button { grid-column: 3; grid-row: 1 / span 2; }
+}
+@media (max-width: 800px) {
   .mailbox-admin-hero { flex-direction: column; }
   .mailbox-admin-badges { justify-content: flex-start; }
   .mailbox-policy-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .mailbox-browser { grid-template-columns: 1fr; }
   .mailbox-browser-detail, .browser-placeholder { min-height: 320px; }
 }
-@media (max-width: 560px) {
+@container workspace (max-width: 560px) {
   .backup-vault, .migration-hero, .overview-grid > .card, .empty-card, .admin-content > .stack > .card.panel-head, .all-mail-filter-card { padding: 16px; }
   .settings-card > .form-stack { padding: 16px; }
   .command-list { padding: 0 16px; }
@@ -2119,12 +2130,17 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
   .all-mail-filter-actions { justify-content: stretch; }
   .all-mail-filter-actions .btn { flex: 1; justify-content: center; }
   .table-card > .panel-head { padding: 15px 16px; }
-  .quick-grid, .form-grid, .report-summary, .migration-counts { grid-template-columns: 1fr; }
+  .quick-grid, .report-summary, .migration-counts { grid-template-columns: 1fr; }
+}
+@media (max-width: 560px) {
   .mailbox-admin-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .mailbox-policy-grid { grid-template-columns: 1fr; }
   .mailbox-admin-identity { align-items: flex-start; }
   .mailbox-admin-identity h3 { font-size: 21px; }
   .admin-message-meta > div { grid-template-columns: 1fr; gap: 3px; }
+  .form-grid { grid-template-columns: 1fr; }
+}
+@container workspace (max-width: 560px) {
   .domain-details { padding: 13px; }
   .catchall-controls { align-items: stretch; flex-direction: column; }
   .catchall-controls .catchall-picker { width: 100%; }
@@ -2137,16 +2153,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
   .backup-item { grid-template-columns: 20px minmax(0, 1fr); }
   .backup-item > .actions { grid-column: 2; }
 }
-@media (max-width: 940px) {
-  .admin-navigation { position: static; }
-  .admin-tabs.open { padding: 6px; }
-  .admin-navigation .admin-menu { display: flex; width: 100%; justify-content: space-between; }
-  .admin-navigation .admin-menu[aria-expanded="true"] svg { transform: rotate(180deg); }
-  .admin-tabs { display: none; }
-  .admin-tabs.open { display: grid; margin-top: 8px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .admin-tabs > button { justify-content: flex-start; }
-}
-@media (max-width: 800px) {
+@container workspace (max-width: 740px) {
   .data-table, .data-table tbody, .data-table tr { display: block; }
   .table-scroll .data-table { min-width: 0; }
   .data-table thead { display: none; }
@@ -2167,8 +2174,7 @@ onMounted(() => { loadCurrent(); revealActiveTab(); });
   .data-table .identity-cell .monogram { display: none; }
   .admin-panel-head .actions, .admin-panel-head .btn-row { flex-wrap: wrap; }
 }
-@media (max-width: 560px) {
-  .admin-tabs.open { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@container workspace (max-width: 560px) {
   .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   .stat-card { padding: 14px; gap: 4px; }
   .stat-card > small { font-size: var(--font-caption); }
