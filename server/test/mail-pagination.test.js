@@ -38,6 +38,13 @@ test('mailbox pagination scopes every query and preserves the total when a later
     assert.match(calls.at(-1).sql, /ORDER BY m\.received_at DESC, m\.id DESC/);
   }
 
+  await data('messages');
+  assert.deepEqual(calls.at(-1).args, [boxId, 'inbox', 40, 0]);
+  assert.match(calls.at(-1).sql, /m\.folder=\$2/);
+  assert.match(calls.at(-1).sql, /m\.spam_score,m\.security_tags,m\.auth_summary/);
+  await data('messages?folder=spam');
+  assert.deepEqual(calls.at(-1).args, [boxId, 'spam', 40, 0]);
+
   const vanished = await data('messages?folder=starred&page=15&limit=10');
   assert.deepEqual(vanished.items, []);
   assert.equal(vanished.total, 11);

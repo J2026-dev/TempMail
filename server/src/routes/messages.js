@@ -17,6 +17,7 @@ import { extractStoredVerificationCode, previewOriginal, recoverMailHtml } from 
 import { receivedDetailFields } from '../mail/original.js';
 import { emlFilename, loadEml, sendMailDownload, withMailExport } from '../mail/export.js';
 import { composeForward, legacyForwardNote, legacyReplyNote, snapshotForward, snapshotReply } from '../mail/forward.js';
+import { normalizeWhitelistSender } from '../mail/inbound-security.js';
 
 const router = express.Router();
 const MAX_ATTACHMENTS = 10;
@@ -108,7 +109,7 @@ router.get('/:mailboxId/messages', asyncRoute(async (req, res) => {
   if (input.search) { params.push(`%${input.search}%`); where.push(`(m.subject ILIKE $${params.length} OR m.from_address ILIKE $${params.length} OR m.preview ILIKE $${params.length})`); }
   params.push(input.limit, (input.page - 1) * input.limit);
   const { rows } = await query(
-    `SELECT m.id,m.message_id,m.from_address,m.from_name,m.subject,m.preview,m.verification_code,m.is_unread,m.is_starred,m.folder,m.received_at,m.size_bytes,
+    `SELECT m.id,m.message_id,m.from_address,m.from_name,m.subject,m.preview,m.verification_code,m.is_unread,m.is_starred,m.folder,m.spam_score,m.security_tags,m.auth_summary,m.received_at,m.size_bytes,
       (SELECT count(*)::int FROM attachments a WHERE a.message_id=m.id) AS attachment_count,
       count(*) OVER()::int AS total
       FROM messages m WHERE ${where.join(' AND ')} ORDER BY m.received_at DESC, m.id DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
@@ -151,6 +152,44 @@ router.get('/:mailboxId/messages/:messageId', asyncRoute(async (req, res) => {
     await query('UPDATE messages SET verification_code=$1 WHERE id=$2', [parsedCode, mail.id]);
   }
   sendData(res, { ...mail, html_body: renderMailHtml(html, mail.attachments, (id) => `/api/${mailbox.id}/attachments/${id}?inline=1`, (url) => remoteImagePath(url, req.session?.id)), tags: tags.rows.map((x) => x.tag) });
+}));
+
+router.get('/:mailboxId/sender-whitelist', asyncRoute(async (req, res) => {
+  const mailbox = await mailboxForRequest(req);
+  const { rows } = await query('SELECT sender,created_at FROM sender_whitelist WHERE mailbox_id=$1 ORDER BY created_at DESC LIMIT 500', [mailbox.id]);
+  sendData(res, rows);
+}));
+
+router.post('/:mailboxId/sender-whitelist', asyncRoute(async (req, res) => {
+  const mailbox = await mailboxForRequest(req, 'write');
+  const sender = normalizeWhitelistSender(z.string().max(320).parse(req.body?.sender));
+  if (!sender) throw new ApiError(400, '请输入完整邮箱地址或 @example.com 域名', 'invalid_sender');
+  await query('INSERT INTO sender_whitelist(mailbox_id,sender) VALUES($1,$2) ON CONFLICT DO NOTHING', [mailbox.id, sender]);
+  await audit(req, 'mail.whitelist.add', { targetType: 'mailbox', targetId: mailbox.id, metadata: { sender } });
+  sendData(res, { sender }, 201);
+}));
+
+router.delete('/:mailboxId/sender-whitelist', asyncRoute(async (req, res) => {
+  const mailbox = await mailboxForRequest(req, 'write');
+  const sender = z.string().max(320).parse(req.body?.sender);
+  await query('DELETE FROM sender_whitelist WHERE mailbox_id=$1 AND sender=$2', [mailbox.id, sender]);
+  await audit(req, 'mail.whitelist.remove', { targetType: 'mailbox', targetId: mailbox.id, metadata: { sender } });
+  sendData(res, { removed: true });
+}));
+
+router.post('/:mailboxId/messages/:messageId/not-spam', asyncRoute(async (req, res) => {
+  const mailbox = await mailboxForRequest(req, 'write');
+  const { rememberSender } = z.object({ rememberSender: z.boolean().default(true) }).parse(req.body || {});
+  await transaction(async client => {
+    const { rows: [mail] } = await client.query('SELECT from_address,folder FROM messages WHERE id=$1 AND mailbox_id=$2 FOR UPDATE', [req.params.messageId, mailbox.id]);
+    if (!mail) throw new ApiError(404, '邮件不存在', 'not_found');
+    if (mail.folder !== 'spam') throw new ApiError(409, '该邮件已经不在垃圾箱', 'not_in_spam');
+    await client.query("UPDATE messages SET folder='inbox' WHERE id=$1 AND mailbox_id=$2", [req.params.messageId, mailbox.id]);
+    const sender = normalizeWhitelistSender(mail.from_address);
+    if (rememberSender && sender) await client.query('INSERT INTO sender_whitelist(mailbox_id,sender) VALUES($1,$2) ON CONFLICT DO NOTHING', [mailbox.id, sender]);
+  });
+  await audit(req, 'mail.not_spam', { targetType: 'message', targetId: req.params.messageId, metadata: { rememberSender } });
+  sendData(res, { folder: 'inbox' });
 }));
 
 router.patch('/:mailboxId/messages/:messageId', asyncRoute(async (req, res) => {

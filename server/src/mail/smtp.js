@@ -80,7 +80,9 @@ export function createSmtpServer() {
           if (buffer.length * session.envelope.rcptTo.length > 128 * 1024 * 1024) {
             throw Object.assign(new Error('单封邮件的大小与收件人数量组合超限，请拆分投递'), { responseCode: 552 });
           }
-          return deliverReceivedMail(buffer, session.envelope.rcptTo.map((x) => x.address), session.envelope);
+          return deliverReceivedMail(buffer, session.envelope.rcptTo.map((x) => x.address), {
+            ...session.envelope, remoteAddress: connectionIp(session), helo: session.hostNameAppearsAs || ''
+          });
         })
         .then(({ missing }) => {
           if (missing.length) return callback(Object.assign(new Error('收件地址状态已变化，请重试'), { responseCode: 451 }));

@@ -19,6 +19,8 @@ export const config = {
   smtpPort: int(process.env.SMTP_PORT, 2525),
   smtpHost: process.env.SMTP_HOST || '0.0.0.0',
   smtpBanner: process.env.SMTP_BANNER || 'Temp Mail ESMTP ready',
+  rspamdUrl: process.env.RSPAMD_URL || '',
+  rspamdTimeoutMs: Math.max(100, Math.min(int(process.env.RSPAMD_TIMEOUT_MS, 15000), 30000)),
   databaseUrl: process.env.DATABASE_URL || 'postgres://tempmail:tempmail@localhost:5432/tempmail',
   publicUrl: (process.env.PUBLIC_URL || 'http://localhost:3000').replace(/\/$/, ''),
   appName: process.env.APP_NAME || 'Temp Mail',

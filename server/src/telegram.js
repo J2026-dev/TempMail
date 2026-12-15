@@ -188,6 +188,9 @@ function telegramMailHeader(item = {}) {
     ? `${String(item.fromName).slice(0, 160)} <${String(item.fromAddress || '未知').slice(0, 320)}>`
     : String(item.fromAddress || '未知').slice(0, 480);
   const lines = [
+    item.folder === 'spam' ? '⚠️ <b>垃圾邮件</b> · 已接收并归入垃圾箱，请谨慎处理' : '',
+    Array.isArray(item.security_tags) && item.security_tags.length
+      ? '风险标签：' + escapeHtml(item.security_tags.slice(0, 6).join(' · ').slice(0, 400)) : '',
     `<b>新邮件</b> · <code>${escapeHtml(address)}</code>`,
     item.code ? `🔐 验证码：<code>${escapeHtml(telegramMailTextWithin(String(item.code).slice(0, 80), 160).text)}</code>` : '',
     `<b>${escapeHtml(subject)}</b>`,
@@ -398,7 +401,7 @@ export class TelegramService {
 
     const { rows: messageRows } = await query(
       `SELECT msg.id,msg.subject,msg.from_address,msg.from_name,msg.text_body,msg.html_body,
-              msg.verification_code,msg.received_at,m.address
+              msg.verification_code,msg.received_at,msg.folder,msg.security_tags,msg.spam_score,m.address
          FROM messages msg JOIN mailboxes m ON m.id=msg.mailbox_id
         WHERE msg.id=$1 AND msg.mailbox_id=$2 LIMIT 1`,
       [item.id, item.mailboxId]
@@ -410,6 +413,7 @@ export class TelegramService {
       || '';
     const mail = {
       ...message,
+      folder: message.folder || item.folder,
       address: message.address || item.address,
       code,
       fromAddress: message.from_address || item.fromAddress,

@@ -1,6 +1,19 @@
 name: tempmail
 
 services:
+  rspamd:
+    image: rspamd/rspamd:latest
+    restart: unless-stopped
+    expose:
+      - "11333"
+    volumes:
+      - ./docker/rspamd/local.d:/etc/rspamd/local.d:ro
+      - tempmail_rspamd_data:/var/lib/rspamd
+    networks:
+      - tempmail-scan
+    security_opt:
+      - no-new-privileges:true
+
   tempmail-db:
     image: postgres:15-alpine@sha256:d8b7ec839863b06e7767043b78fe457abac4a467d515669f33db72fa6a232f0d
     container_name: tempmail-db
@@ -43,9 +56,13 @@ services:
       UPLOAD_DIR: /app/uploads
       SMTP_TLS_KEY_PATH: /run/tempmail-tls/tls.key
       SMTP_TLS_CERT_PATH: /run/tempmail-tls/tls.crt
+      RSPAMD_URL: http://rspamd:11333
+      RSPAMD_TIMEOUT_MS: ${RSPAMD_TIMEOUT_MS:-15000}
     depends_on:
       tempmail-db:
         condition: service_healthy
+      rspamd:
+        condition: service_started
     ports:
       - "${SMTP_HOST_PORT:-25}:2525"
     volumes:
@@ -54,6 +71,7 @@ services:
       - tempmail_smtp_tls:/run/tempmail-tls:ro
     networks:
       - tempmail-net
+      - tempmail-scan
     read_only: true
     tmpfs:
       - /tmp:size=128m,mode=1777
@@ -134,11 +152,16 @@ services:
     stop_grace_period: 10s
 
 networks:
+  # Only the application and scanner share this network. No host ports are published.
+  # Egress remains available for SPF/DKIM/DMARC DNS and reputation lookups.
+  tempmail-scan:
+    driver: bridge
   tempmail-net:
     name: tempmail-net
     driver: bridge
 
 volumes:
+  tempmail_rspamd_data:
   tempmail_pgdata:
     name: tempmail_pgdata
   tempmail_backups:

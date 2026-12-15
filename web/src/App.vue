@@ -58,7 +58,7 @@ watch(() => route.fullPath, () => {
 </script>
 
 <template>
-  <div class="app-root post-ui" :class="{ 'workspace-page': !standalone }">
+  <div class="app-root post-ui" :class="{ 'workspace-page': !standalone, 'mail-page': route.path === '/mail' || route.path.startsWith('/mail/') }">
     <PostHeader v-if="standalone && !isSetup" :simple="route.path !== '/'"
       :theme="theme" @theme="toggleTheme" @logout="logout">
       <RouterLink v-if="route.path === '/login'" to="/" class="btn ghost">返回首页</RouterLink>

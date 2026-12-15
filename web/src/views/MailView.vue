@@ -17,6 +17,7 @@ import MailboxSwitcher from '../components/MailboxSwitcher.vue';
 import PostHeader from '../components/PostHeader.vue';
 import MailboxClaimForm from '../components/MailboxClaimForm.vue';
 import MailHtmlBody from '../components/MailHtmlBody.vue';
+import MailSecurityBanner from '../components/MailSecurityBanner.vue';
 import { api, downloadBlob } from '../lib/api.js';
 import { appState, loadAppState } from '../lib/store.js';
 import { toast, toastError } from '../lib/toast.js';
@@ -57,6 +58,10 @@ const credentials = ref(null);
 const confirmAction = ref(null);
 const showCreate = ref(false);
 const showClaim = ref(false);
+const showWhitelist = ref(false);
+const whitelist = ref([]);
+const whitelistSender = ref('');
+const whitelistBusy = ref(false);
 const sidebarOpen = ref(false);
 const drawerToggle = ref(null);
 const drawerClose = ref(null);
@@ -263,6 +268,34 @@ async function moveMessage(folder) {
     closeDetail();
     await loadMessages({ silent: true });
   } catch (error) { toastError(error); }
+}
+async function restoreNotSpam() {
+  if (!canModify.value || !selected.value || busy.value) return;
+  busy.value = 'restore';
+  try {
+    await api('/api/' + activeMailbox.value.id + '/messages/' + selected.value.id + '/not-spam', { method: 'POST', body: { rememberSender: true } });
+    closeDetail();
+    await loadMessages({ silent: true });
+    await loadMailboxes();
+    toast('已恢复到收件箱，并记住发件人；未来身份校验通过时按白名单放行');
+  } catch (error) { toastError(error); }
+  finally { busy.value = ''; }
+}
+async function openWhitelist() {
+  showWhitelist.value = true;
+  whitelistBusy.value = true;
+  try { whitelist.value = await api('/api/' + activeMailbox.value.id + '/sender-whitelist'); }
+  catch (error) { toastError(error); }
+  finally { whitelistBusy.value = false; }
+}
+async function changeWhitelist(sender, remove = false) {
+  whitelistBusy.value = true;
+  try {
+    await api('/api/' + activeMailbox.value.id + '/sender-whitelist', { method: remove ? 'DELETE' : 'POST', body: { sender } });
+    whitelistSender.value = '';
+    whitelist.value = await api('/api/' + activeMailbox.value.id + '/sender-whitelist');
+  } catch (error) { toastError(error); }
+  finally { whitelistBusy.value = false; }
 }
 function askDelete() {
   if (!canModify.value || !selected.value) return;
@@ -506,6 +539,7 @@ onBeforeUnmount(() => {
         <button v-if="canClaimMailbox" class="sidebar-link sidebar-claim" type="button" @click="openClaim"><Link2 :size="18" />绑定邮箱</button>
       </div>
 
+      <button v-if="canModify" class="sidebar-link" type="button" @click="openWhitelist"><ShieldCheck :size="18" />发件人白名单</button>
       <div v-if="session" class="sidebar-foot">
         <template v-if="session.role === 'admin'">
           <RouterLink class="sidebar-link" to="/admin"><ShieldCheck :size="18" />管理后台</RouterLink>
@@ -596,6 +630,7 @@ onBeforeUnmount(() => {
                 <span v-if="item.verification_code" class="code-badge">验证码</span>
                 <span v-if="isSentFolder" class="status-badge" :class="'is-' + item.status">{{ statusLabel(item.status) }}</span>
               </span>
+              <MailSecurityBanner v-if="!isSentFolder" :mail="item" compact />
               <span v-if="!isSentFolder" class="preview">{{ item.preview || '无正文预览' }}</span>
               <span v-else class="preview">{{ formatDate(item.sent_at || item.created_at) }}</span>
               <span v-if="item.error" class="danger-text">{{ item.error }}</span>
@@ -642,13 +677,16 @@ onBeforeUnmount(() => {
             </template>
             <button class="icon-button" type="button" title="下载邮件（.eml）" :disabled="downloadingMail" @click="downloadSelectedMail"><LoaderCircle v-if="downloadingMail" :size="18" class="spin" /><Download v-else :size="18" /><span>下载邮件</span></button>
             <template v-if="canModify && selectedKind === 'mail'">
-              <button class="icon-button" type="button" title="移入垃圾邮件" @click="moveMessage('spam')"><ShieldAlert :size="18" /><span>移入垃圾邮件</span></button>
+              <button v-if="selected.folder === 'spam'" class="btn sm" type="button" :disabled="Boolean(busy)" @click="restoreNotSpam"><ShieldCheck :size="18" />这不是垃圾邮件</button>
+              <button v-else class="icon-button" type="button" title="移入垃圾邮件" @click="moveMessage('spam')"><ShieldAlert :size="18" /><span>移入垃圾邮件</span></button>
               <button class="icon-button danger-icon" type="button" title="删除" @click="askDelete"><Trash2 :size="18" /><span>删除</span></button>
             </template>
           </div>
         </header>
 
         <div :key="`${activeMailbox?.id}:${selectedKind}:${selected.id}`" class="reader-content">
+          <MailSecurityBanner v-if="selectedKind === 'mail'" :mail="selected" />
+          <button v-if="canModify && selectedKind === 'mail' && selected.folder === 'spam'" class="btn sm restore-spam" type="button" :disabled="Boolean(busy)" @click="restoreNotSpam"><ShieldCheck :size="16" />这不是垃圾邮件</button>
           <h1>{{ selected.subject || '(无主题)' }}</h1>
           <div class="sender">
             <span class="sender-avatar" aria-hidden="true">{{ initials(selected.from_name || selected.from_address) }}</span>
@@ -724,6 +762,17 @@ onBeforeUnmount(() => {
     </section>
   </div>
 
+  <BaseModal v-if="showWhitelist && activeMailbox" title="发件人白名单" :closeable="!whitelistBusy" @close="showWhitelist = false">
+    <p>仅对当前邮箱生效。发件人域名身份校验通过后，白名单邮件进入收件箱并保留风险记录。</p>
+    <form class="sender-whitelist" @submit.prevent="changeWhitelist(whitelistSender)">
+      <label class="field"><span>邮箱地址或域名</span><input v-model.trim="whitelistSender" class="input" required maxlength="320" placeholder="boss@example.com 或 @partner.com"></label>
+      <button class="btn primary" type="submit" :disabled="whitelistBusy || !whitelistSender">添加白名单</button>
+    </form>
+    <ul class="sender-whitelist">
+      <li v-for="entry in whitelist" :key="entry.sender"><span>{{ entry.sender }}</span><button class="btn sm" type="button" :disabled="whitelistBusy" @click="changeWhitelist(entry.sender, true)">移除</button></li>
+    </ul>
+    <p v-if="!whitelist.length && !whitelistBusy" class="muted">暂无白名单。</p>
+  </BaseModal>
   <BaseModal v-if="showClaim && canClaimMailbox" title="绑定已有邮箱" :closeable="!claimBusy" @close="showClaim = false">
     <MailboxClaimForm @busy="claimBusy = $event" @claimed="mailboxClaimed" />
   </BaseModal>
@@ -777,7 +826,12 @@ onBeforeUnmount(() => {
   min-width: 0;
   background: var(--surface);
   overflow-wrap: anywhere;
+  overflow: hidden;
 }
+.mail-sidebar, .message-list, .reader-content { overscroll-behavior: contain; }
+.restore-spam { margin-bottom: 18px; }
+.sender-whitelist { display: grid; gap: 12px; margin-top: 18px; }
+.sender-whitelist li { display: flex; justify-content: space-between; align-items: center; gap: 12px; overflow-wrap: anywhere; }
 .mail-sidebar, .message-panel, .reader-panel, .reader-inner { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 :where(.mail-shell) :where(button:not(.btn, .icon-button)) { background: transparent; padding: 0; border: 0; }
 .mail-shell svg, .attachment-card svg { flex: none; }
@@ -976,7 +1030,7 @@ onBeforeUnmount(() => {
   .create-card, .credential-card { padding: var(--space-5); }
 }
 @media (max-height: 510px) {
-  .mail-shell { min-height: 420px; }
+  .mail-shell { min-height: 0; }
   .list-status { padding-block: 16px; }
 }
 </style>

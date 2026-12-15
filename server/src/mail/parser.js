@@ -4,12 +4,19 @@ import { query, transaction } from '../db.js';
 import { eventBus } from '../events.js';
 import { sanitizeMailHtml, htmlToText } from './html.js';
 import { originalSize, originalData } from './original.js';
+import { scanInboundMail, uncheckedSecurity, canTrustWhitelistedSender } from './inbound-security.js';
 
 const MAX_TEXT = 2_000_000;
 const MAX_PREVIEW_RECOVERY_BYTES = 8 * 1024 * 1024;
 const MAIL_HTML_LAYOUT_VERSION = 5;
 // PostgreSQL text/JSONB cannot store NUL. Clean only derived fields, never the MIME.
 const pgText = (value) => String(value ?? '').replaceAll('\0', '');
+function pgJsonValue(value) {
+  if (typeof value === 'string') return pgText(value);
+  if (Array.isArray(value)) return value.map(pgJsonValue);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [pgText(key), pgJsonValue(item)]));
+  return value;
+}
 
 // Only older HTML layouts need to fetch the original MIME for preview recovery.
 export const previewOriginal = `CASE WHEN m.html_body <> ''
@@ -211,15 +218,21 @@ function prepareReceivedMail(parsed, envelope, fallbackMessageId = '') {
     headerObj, spam, toAddresses, ccAddresses: addressList(parsed.cc), attachments: parsed.attachments, date: parsed.date };
 }
 
-async function insertReceivedMail(rawBuffer, mail, mailbox, address, archive = null) {
+async function insertReceivedMail(rawBuffer, mail, mailbox, address, archive = null, security = null) {
   const id = crypto.randomUUID();
   const from = mail.fromAddress;
+  let verdict = security || { ...uncheckedSecurity('not_scanned', archive ? 'historical_import' : 'local_delivery'), folder: mail.spam ? 'spam' : 'inbox' };
+  if (canTrustWhitelistedSender(verdict)) {
+    const domain = '@' + from.split('@').at(-1);
+    const { rows } = await query('SELECT sender FROM sender_whitelist WHERE mailbox_id=$1 AND sender=ANY($2::text[]) LIMIT 1', [mailbox.id, [from, domain]]);
+    if (rows.length) verdict = { ...verdict, folder: 'inbox', authSummary: { ...verdict.authSummary, whitelist: rows[0].sender } };
+  }
   const inserted = await transaction(async (client) => {
     const result = await client.query(
-      `INSERT INTO messages (id, mailbox_id, message_id, thread_id, from_address, from_name, to_addresses, cc_addresses, subject, preview, text_body, html_body, raw_bytes, headers, verification_code, magic_link, folder, is_unread, size_bytes, received_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11,$12,$13,$14::jsonb,$15,$16,$17,$18,$19,$20)
+      `INSERT INTO messages (id, mailbox_id, message_id, thread_id, from_address, from_name, to_addresses, cc_addresses, subject, preview, text_body, html_body, raw_bytes, headers, verification_code, magic_link, folder, is_unread, size_bytes, received_at, spam_score, security_tags, auth_summary)
+       VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11,$12,$13,$14::jsonb,$15,$16,$17,$18,$19,$20,$21,$22::jsonb,$23::jsonb)
        ON CONFLICT (mailbox_id, message_id) WHERE message_id IS NOT NULL DO NOTHING RETURNING id`,
-      [id, mailbox.id, mail.messageId, mail.threadId, from, mail.fromName, JSON.stringify(mail.toAddresses), JSON.stringify(mail.ccAddresses), mail.subject, mail.preview, mail.text, mail.html, rawBuffer, JSON.stringify({ ...mail.headerObj, deliveredTo: address, mailHtmlLayoutVersion: MAIL_HTML_LAYOUT_VERSION, ...archive?.headers }), mail.code, mail.magicLink, mail.spam ? 'spam' : 'inbox', archive?.isUnread ?? true, rawBuffer.length, archive?.receivedAt || mail.date || new Date()]
+      [id, mailbox.id, mail.messageId, mail.threadId, from, mail.fromName, JSON.stringify(mail.toAddresses), JSON.stringify(mail.ccAddresses), mail.subject, mail.preview, mail.text, mail.html, rawBuffer, JSON.stringify({ ...mail.headerObj, deliveredTo: address, mailHtmlLayoutVersion: MAIL_HTML_LAYOUT_VERSION, ...archive?.headers }), mail.code, mail.magicLink, verdict.folder, archive?.isUnread ?? true, rawBuffer.length, archive?.receivedAt || mail.date || new Date(), verdict.spamScore, JSON.stringify(verdict.securityTags), JSON.stringify(pgJsonValue(verdict.authSummary))]
     );
     if (!result.rows.length) return false;
     for (const attachment of mail.attachments || []) {
@@ -231,7 +244,7 @@ async function insertReceivedMail(rawBuffer, mail, mailbox, address, archive = n
     }
     return true;
   });
-  return inserted ? { id, mailboxId: mailbox.id, address: mailbox.address, subject: mail.subject, fromAddress: from, preview: mail.preview, code: mail.code, magicLink: mail.magicLink } : null;
+  return inserted ? { id, mailboxId: mailbox.id, address: mailbox.address, subject: mail.subject, fromAddress: from, preview: mail.preview, code: mail.code, magicLink: mail.magicLink, folder: verdict.folder } : null;
 }
 
 // The admin importer supplies the exact destination mailbox. Historical mail must
@@ -245,6 +258,10 @@ export async function parseAndStoreMail(rawBuffer, recipients, envelope = {}) {
 }
 
 export async function deliverReceivedMail(rawBuffer, recipients, envelope = {}, onAccepted = null) {
+  // Scan once per SMTP DATA transaction, before persistence. Historical imports
+  // and internal delivery have no external SMTP peer to authenticate again.
+  const security = envelope.remoteAddress ? await scanInboundMail(rawBuffer, { ...envelope,
+    rcptTo: envelope.rcptTo || recipients.map(address => ({ address })) }) : null;
   const mail = prepareReceivedMail(await parseMailMime(rawBuffer), envelope);
   const stored = [];
   const seen = new Set();
@@ -253,7 +270,7 @@ export async function deliverReceivedMail(rawBuffer, recipients, envelope = {}, 
     const resolved = await resolveMailbox(recipient);
     if (!resolved) { missing.push(recipient); continue; }
     if (!seen.has(resolved.mailbox.id)) {
-      const item = await insertReceivedMail(rawBuffer, mail, resolved.mailbox, resolved.originalAddress);
+      const item = await insertReceivedMail(rawBuffer, mail, resolved.mailbox, resolved.originalAddress, null, security);
       seen.add(resolved.mailbox.id);
       if (item) {
         stored.push(item);

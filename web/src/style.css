@@ -14,6 +14,8 @@ img { max-width: 100%; }
 .icon-button { width: 34px; height: 34px; padding: 0; display: inline-grid; place-items: center; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); color: var(--ink-soft); transition: .16s ease; }
 .icon-button:hover { color: var(--primary); border-color: var(--primary); background: var(--primary-soft); }
 .workspace-main { flex: 1; min-height: 0; }
+.app-root.mail-page { position: fixed; inset: 0; height: 100dvh; min-height: 0; overflow: hidden; }
+.mail-page .workspace-main { overflow: hidden; }
 .standalone-main { flex: 1; }
 .app-loading { min-height: 50vh; display: grid; place-content: center; justify-items: center; color: var(--muted); }
 .loading-orbit { width: 32px; height: 32px; border: 2px solid var(--line); border-top-color: var(--primary); border-radius: 50%; animation: spin .7s linear infinite; }
