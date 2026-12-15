@@ -205,7 +205,9 @@ async function copyCredentials() {
 .address-input { display: flex; flex-wrap: wrap; border-radius: var(--radius-sm); border: 1px solid var(--line); overflow: hidden; }
 .address-input:focus-within { border-color: var(--primary); box-shadow: var(--focus-ring); }
 .address-input .input { flex: 1 0 min(100%, 215px); min-height: 52px; padding-left: var(--space-4); border: 0; border-radius: 0; box-shadow: none; }
-.address-input .domain-select { flex: 1 1 max-content; min-width: min(100%, 138px); max-width: 100%; min-height: 52px; border: none; border-radius: 0; padding-inline: var(--space-4); }
+.address-input .domain-select { flex: 1 1 max-content; min-width: min(100%, 138px); max-width: 100%; min-height: 52px; padding: 0; border: 0; border-left: 1px solid var(--line-soft); border-radius: 0; }
+.address-input .domain-select :deep(.themed-select) { min-height: inherit; border: 0; border-radius: 0; box-shadow: none; }
+.address-input .domain-select :deep(.themed-select-trigger) { min-height: inherit; padding-inline: var(--space-4); }
 .quick-form output { font-size: var(--font-control); color: var(--muted); font-weight: 400; }
 .domain-error { display: flex; align-items: center; gap: 12px; color: var(--coral); font-size: var(--font-control); }
 .domain-error .btn { flex: none; }
@@ -264,7 +266,7 @@ footer a { flex: none; }
   .quick-form { gap: 18px; padding: 18px 16px; }
   .address-input { flex-direction: column; flex-wrap: nowrap; }
   .address-input .input, .address-input .domain-select { flex: none; width: 100%; }
-  .address-input .domain-select { border-top: 1px solid var(--line-soft); }
+  .address-input .domain-select { border-left: 0; border-top: 1px solid var(--line-soft); }
   .credentials div { grid-template-columns: 1fr; gap: 4px; }
   .result-actions .btn { flex-basis: 100%; }
   .address-input .input, .address-input .domain-select { min-height: 48px; }
