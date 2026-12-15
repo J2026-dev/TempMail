@@ -33,7 +33,10 @@ export const agentAuth = asyncRoute(async (req, res, next) => {
     role: row.user_role,
     userEmail: row.user_email
   };
-  await query('UPDATE api_keys SET last_used_at=now() WHERE id=$1', [row.id]).catch(() => {});
+  // Polling still authenticates against current permissions on every request,
+  // but usage telemetry needs at most one row rewrite per key per minute.
+  await query(`UPDATE api_keys SET last_used_at=now() WHERE id=$1
+    AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')`, [row.id]).catch(() => {});
   next();
 });
 

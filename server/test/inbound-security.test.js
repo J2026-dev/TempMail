@@ -193,8 +193,9 @@ test('whitelist and not-spam enforce mailbox write permission and foreign messag
   const write = (path, method = 'POST') => fetch(url + '/' + box + path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sender: '@example.com' }) });
   assert.equal((await write('/sender-whitelist')).status, 403);
   assert.equal((await write('/sender-whitelist', 'DELETE')).status, 403);
-  assert.equal((await write('/messages/foreign/not-spam')).status, 403);
+  const foreignPath = '/messages/20000000-0000-4000-8000-000000000002/not-spam';
+  assert.equal((await write(foreignPath)).status, 403);
   permission = 'write';
-  assert.equal((await write('/messages/foreign/not-spam')).status, 404);
+  assert.equal((await write(foreignPath)).status, 404);
   assert.equal(mutations, 0);
 });

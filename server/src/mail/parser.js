@@ -9,6 +9,9 @@ import { scanInboundMail, uncheckedSecurity, canTrustWhitelistedSender } from '.
 const MAX_TEXT = 2_000_000;
 const MAX_PREVIEW_RECOVERY_BYTES = 8 * 1024 * 1024;
 const MAIL_HTML_LAYOUT_VERSION = 5;
+const MAX_STORED_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+const ATTACHMENT_BATCH_ROWS = 100;
+const ATTACHMENT_BATCH_BYTES = 4 * 1024 * 1024;
 // PostgreSQL text/JSONB cannot store NUL. Clean only derived fields, never the MIME.
 const pgText = (value) => String(value ?? '').replaceAll('\0', '');
 function pgJsonValue(value) {
@@ -218,6 +221,36 @@ function prepareReceivedMail(parsed, envelope, fallbackMessageId = '') {
     headerObj, spam, toAddresses, ccAddresses: addressList(parsed.cc), attachments: parsed.attachments, date: parsed.date };
 }
 
+async function insertReceivedAttachments(client, messageId, attachments) {
+  let values = [];
+  let rows = [];
+  let bytes = 0;
+  const flush = async () => {
+    if (!rows.length) return;
+    await client.query(`INSERT INTO attachments (message_id, filename, content_type, content_id, size_bytes, data) VALUES ${rows.join(',')}`, values);
+    values = [];
+    rows = [];
+    bytes = 0;
+  };
+  for (const attachment of attachments || []) {
+    if (!attachment.content || attachment.content.length > MAX_STORED_ATTACHMENT_BYTES) continue;
+    const filename = (pgText(attachment.filename) || 'attachment.bin').slice(0, 255);
+    const contentType = pgText(attachment.contentType) || 'application/octet-stream';
+    const contentId = pgText(attachment.cid) || null;
+    const itemBytes = attachment.content.length + Buffer.byteLength(filename)
+      + Buffer.byteLength(contentType) + Buffer.byteLength(contentId || '');
+    if (rows.length && (rows.length >= ATTACHMENT_BATCH_ROWS || bytes + itemBytes > ATTACHMENT_BATCH_BYTES)) await flush();
+    const offset = values.length;
+    rows.push(`($${offset + 1},$${offset + 2},$${offset + 3},$${offset + 4},$${offset + 5},$${offset + 6})`);
+    values.push(messageId, filename, contentType, contentId, attachment.content.length, attachment.content);
+    bytes += itemBytes;
+    // A previously accepted attachment larger than the batch target is written
+    // alone (up to 20 MiB); batching must never discard existing mail content.
+    if (rows.length >= ATTACHMENT_BATCH_ROWS || bytes >= ATTACHMENT_BATCH_BYTES) await flush();
+  }
+  await flush();
+}
+
 async function insertReceivedMail(rawBuffer, mail, mailbox, address, archive = null, security = null) {
   const id = crypto.randomUUID();
   const from = mail.fromAddress;
@@ -235,13 +268,7 @@ async function insertReceivedMail(rawBuffer, mail, mailbox, address, archive = n
       [id, mailbox.id, mail.messageId, mail.threadId, from, mail.fromName, JSON.stringify(mail.toAddresses), JSON.stringify(mail.ccAddresses), mail.subject, mail.preview, mail.text, mail.html, rawBuffer, JSON.stringify({ ...mail.headerObj, deliveredTo: address, mailHtmlLayoutVersion: MAIL_HTML_LAYOUT_VERSION, ...archive?.headers }), mail.code, mail.magicLink, verdict.folder, archive?.isUnread ?? true, rawBuffer.length, archive?.receivedAt || mail.date || new Date(), verdict.spamScore, JSON.stringify(verdict.securityTags), JSON.stringify(pgJsonValue(verdict.authSummary))]
     );
     if (!result.rows.length) return false;
-    for (const attachment of mail.attachments || []) {
-      if (!attachment.content || attachment.content.length > 20 * 1024 * 1024) continue;
-      await client.query(
-        'INSERT INTO attachments (message_id, filename, content_type, content_id, size_bytes, data) VALUES ($1,$2,$3,$4,$5,$6)',
-        [id, (pgText(attachment.filename) || 'attachment.bin').slice(0, 255), pgText(attachment.contentType) || 'application/octet-stream', pgText(attachment.cid) || null, attachment.content.length, attachment.content]
-      );
-    }
+    await insertReceivedAttachments(client, id, mail.attachments);
     return true;
   });
   return inserted ? { id, mailboxId: mailbox.id, address: mailbox.address, subject: mail.subject, fromAddress: from, preview: mail.preview, code: mail.code, magicLink: mail.magicLink, folder: verdict.folder } : null;

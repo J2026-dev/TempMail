@@ -3,7 +3,8 @@ import { deliverMessage } from './mailer.js';
 import { eventBus } from '../events.js';
 import { mailboxSendBlockReason } from '../mailbox-permissions.js';
 
-let running = false;
+let activeRun;
+let stopping = false;
 let timer;
 
 export async function queueOutbound(sentMessageId) {
@@ -156,22 +157,29 @@ async function processOne() {
   return true;
 }
 
-export async function runOutboundOnce() {
-  if (running) return;
-  running = true;
-  try {
-    for (let i = 0; i < 5; i += 1) if (!(await processOne())) break;
-  } finally {
-    running = false;
-  }
+export function runOutboundOnce() {
+  if (stopping) return Promise.resolve();
+  if (activeRun) return activeRun;
+  activeRun = (async () => {
+    // A shutdown finishes the already claimed delivery and its checkpoints,
+    // but must not claim another message from this batch.
+    for (let i = 0; i < 5 && !stopping; i += 1) if (!(await processOne())) break;
+  })().finally(() => { activeRun = null; });
+  return activeRun;
 }
 
 export function startOutboundWorker() {
-  timer = setInterval(runOutboundOnce, 5000);
+  if (timer) return;
+  stopping = false;
+  const tick = () => runOutboundOnce().catch((error) => console.error('[outbound] worker', error.message));
+  timer = setInterval(tick, 5000);
   timer.unref?.();
-  runOutboundOnce().catch((error) => console.error('[outbound] worker', error.message));
+  tick();
 }
 
-export function stopOutboundWorker() {
+export async function stopOutboundWorker() {
+  stopping = true;
   if (timer) clearInterval(timer);
+  timer = null;
+  await activeRun;
 }

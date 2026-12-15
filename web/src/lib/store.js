@@ -10,18 +10,28 @@ export const appState = reactive({
 });
 
 let bootPromise;
+let bootController;
+let bootGeneration = 0;
 let mailboxBootstrapAvailable = false;
 export async function loadAppState(force = false) {
   if (bootPromise && !force) return bootPromise;
+  bootController?.abort();
+  const controller = bootController = new AbortController();
+  const generation = ++bootGeneration;
+  const isCurrent = () => generation === bootGeneration;
+  const options = { credentials: 'include', signal: controller.signal };
+  mailboxBootstrapAvailable = false;
   bootPromise = (async () => {
     appState.loading = true;
+    let completed = false;
     try {
       const [metaResponse, siteResponse] = await Promise.all([
-        fetch('/api/meta', { credentials: 'include' }),
-        fetch('/api/site/status', { credentials: 'include' })
+        fetch('/api/meta', options),
+        fetch('/api/site/status', options)
       ]);
       const meta = await metaResponse.json().catch(() => ({}));
       const site = await siteResponse.json().catch(() => ({}));
+      if (!isCurrent()) return appState;
       if (meta.ok) appState.meta = { ...appState.meta, ...meta.data };
       appState.site = site.ok
         ? { enabled: Boolean(site.data?.enabled), locked: Boolean(site.data?.locked) }
@@ -30,24 +40,36 @@ export async function loadAppState(force = false) {
         appState.session = null;
         appState.mailboxes = [];
         localStorage.removeItem('tm_csrf');
+        completed = true;
         return appState;
       }
 
       const [meResponse, mailboxResponse] = await Promise.all([
-        fetch('/api/auth/me', { credentials: 'include' }),
-        fetch('/api/mailboxes', { credentials: 'include' })
+        fetch('/api/auth/me', options),
+        fetch('/api/mailboxes', options)
       ]);
       const me = await meResponse.json().catch(() => ({}));
       const boxes = await mailboxResponse.json().catch(() => ({}));
+      if (!isCurrent()) return appState;
       appState.session = me.ok && me.data?.authenticated ? me.data.session : null;
       appState.mailboxes = boxes.ok ? boxes.data : [];
       if (appState.session?.csrf_token) localStorage.setItem('tm_csrf', appState.session.csrf_token);
+      else localStorage.removeItem('tm_csrf');
+      completed = true;
       return appState;
+    } catch (error) {
+      // Logout and forced refresh invalidate older responses even when a fetch
+      // implementation or an already buffered response cannot be cancelled.
+      if (!isCurrent()) return appState;
+      throw error;
     } finally {
-      appState.loading = false;
-      appState.loaded = true;
-      mailboxBootstrapAvailable = true;
-      bootPromise = null;
+      if (isCurrent()) {
+        appState.loading = false;
+        appState.loaded = true;
+        mailboxBootstrapAvailable = completed;
+        bootPromise = null;
+        bootController = null;
+      }
     }
   })();
   return bootPromise;
@@ -67,7 +89,12 @@ export function leaveMailWorkspace() {
 }
 
 export function clearAppState() {
+  ++bootGeneration;
+  bootController?.abort();
+  bootController = null;
+  bootPromise = null;
   mailboxBootstrapAvailable = false;
+  appState.loading = false;
   appState.session = null;
   appState.mailboxes = [];
   appState.site = { enabled: false, locked: false };

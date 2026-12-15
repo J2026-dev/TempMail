@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { query, transaction } from '../db.js';
+import { pageNumber, queryInteger, pageTotal } from '../query-pagination.js';
 import { config } from '../config.js';
 import { asyncRoute, sendData, ApiError } from '../http.js';
 import { requireAdmin } from '../auth.js';
@@ -102,8 +103,10 @@ router.get('/messages', asyncRoute(async (req, res) => {
     from: dateOnly.optional(),
     to: dateOnly.optional(),
     folder: z.enum(['inbox', 'spam', 'trash', 'starred', 'all']).default('all'),
-    page: z.coerce.number().int().min(1).default(1),
-    limit: z.coerce.number().int().min(1).max(100).default(30)
+    page: pageNumber,
+    limit: queryInteger(100).default(30)
+  }).refine(input => !input.from || !input.to || input.from <= input.to, {
+    message: '开始日期不能晚于结束日期', path: ['to']
   }).parse(req.query || {});
 
   const params = [];
@@ -157,16 +160,17 @@ router.get('/messages', asyncRoute(async (req, res) => {
             m.subject,m.preview,m.verification_code,m.folder,m.is_unread,m.is_starred,
             m.size_bytes,m.received_at,
             (SELECT count(*)::int FROM attachments a WHERE a.message_id=m.id) AS attachment_count,
-            count(*) OVER()::int AS total
+            (SELECT count(*)::int FROM messages m JOIN mailboxes mb ON mb.id=m.mailbox_id JOIN domains d ON d.id=mb.domain_id WHERE ${where.length ? where.join(' AND ') : '1=1'}) AS total
        FROM messages m
        JOIN mailboxes mb ON mb.id=m.mailbox_id
        JOIN domains d ON d.id=mb.domain_id
       ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-      ORDER BY m.received_at DESC
+      ORDER BY m.received_at DESC, m.id DESC
       LIMIT $${params.length - 1} OFFSET $${params.length}`,
     params
   );
-  sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page, limit: input.limit });
+  const total = await pageTotal(rows, input.page, 'messages m JOIN mailboxes mb ON mb.id=m.mailbox_id JOIN domains d ON d.id=mb.domain_id', where, params);
+  sendData(res, { items: rows, total, page: input.page, limit: input.limit });
 }));
 
 router.get('/messages/:id/download', asyncRoute(async (req, res) => {
@@ -245,7 +249,7 @@ async function requireRemainingAdmin(client, user) {
 }
 
 router.get('/users', asyncRoute(async (req, res) => {
-  const input = z.object({ search: z.string().max(200).default(''), page: z.coerce.number().int().min(1).default(1), limit: z.coerce.number().int().min(1).max(100).default(30) }).parse(req.query || {});
+  const input = z.object({ search: z.string().max(200).default(''), page: pageNumber, limit: queryInteger(100).default(30) }).parse(req.query || {});
   const params = [];
   let where = '1=1';
   if (input.search) { params.push(`%${input.search}%`); where += ` AND (u.email ILIKE $${params.length} OR u.display_name ILIKE $${params.length})`; }
@@ -253,11 +257,12 @@ router.get('/users', asyncRoute(async (req, res) => {
   const [{ rows }, activeAdmins] = await Promise.all([query(
     `SELECT u.id,u.email,u.role,u.status,u.display_name,u.last_login_at,u.created_at,
       (SELECT count(*)::int FROM mailboxes m WHERE m.owner_user_id=u.id AND m.deleted_at IS NULL) AS mailbox_count,
-      count(*) OVER()::int AS total
-     FROM users u WHERE ${where} ORDER BY u.created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      (SELECT count(*)::int FROM users u WHERE ${where}) AS total
+     FROM users u WHERE ${where} ORDER BY u.created_at DESC, u.id DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
     params
   ), activeAdminCount()]);
-  sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page, activeAdmins });
+  const total = await pageTotal(rows, input.page, 'users u', where, params);
+  sendData(res, { items: rows, total, page: input.page, activeAdmins });
 }));
 
 router.post('/users', asyncRoute(async (req, res) => {
@@ -453,7 +458,7 @@ router.delete('/domains/:id', asyncRoute(async (req, res) => {
 }));
 
 router.get('/mailboxes', asyncRoute(async (req, res) => {
-  const input = z.object({ search: z.string().max(200).default(''), page: z.coerce.number().int().min(1).default(1), limit: z.coerce.number().int().min(1).max(100).default(30) }).parse(req.query || {});
+  const input = z.object({ search: z.string().max(200).default(''), page: pageNumber, limit: queryInteger(100).default(30) }).parse(req.query || {});
   const params = [];
   let where = 'm.deleted_at IS NULL';
   if (input.search) { params.push(`%${input.search}%`); where += ` AND (m.address ILIKE $${params.length} OR m.label ILIKE $${params.length})`; }
@@ -461,12 +466,13 @@ router.get('/mailboxes', asyncRoute(async (req, res) => {
   const { rows } = await query(
     `SELECT m.id,m.address,m.label,m.disabled,m.can_send,m.can_receive,m.expires_at,m.created_at,u.email AS owner_email,d.name AS domain,
       (SELECT count(*)::int FROM messages x WHERE x.mailbox_id=m.id) AS message_count,
-      count(*) OVER()::int AS total
+      (SELECT count(*)::int FROM mailboxes m JOIN domains d ON d.id=m.domain_id WHERE ${where}) AS total
      FROM mailboxes m JOIN domains d ON d.id=m.domain_id LEFT JOIN users u ON u.id=m.owner_user_id
-     WHERE ${where} ORDER BY m.created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+     WHERE ${where} ORDER BY m.created_at DESC, m.id DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
     params
   );
-  sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page });
+  const total = await pageTotal(rows, input.page, 'mailboxes m JOIN domains d ON d.id=m.domain_id', where, params);
+  sendData(res, { items: rows, total, page: input.page });
 }));
 
 router.post('/mailboxes', asyncRoute(async (req, res) => {
@@ -514,8 +520,8 @@ router.post('/mailboxes', asyncRoute(async (req, res) => {
 router.get('/mailboxes/deleted', asyncRoute(async (req, res) => {
   const input = z.object({
     search: z.string().max(200).default(''),
-    page: z.coerce.number().int().min(1).default(1),
-    limit: z.coerce.number().int().min(1).max(100).default(30)
+    page: pageNumber,
+    limit: queryInteger(100).default(30)
   }).parse(req.query || {});
   const params = [];
   let where = "m.deleted_at IS NOT NULL AND m.deleted_at > now() - interval '30 days'";
@@ -529,13 +535,14 @@ router.get('/mailboxes/deleted', asyncRoute(async (req, res) => {
             m.expires_at,m.created_at,u.email AS owner_email,d.name AS domain,
             (m.deleted_at + interval '30 days') AS restore_until,
             (SELECT count(*)::int FROM messages x WHERE x.mailbox_id=m.id) AS message_count,
-            count(*) OVER()::int AS total
+            (SELECT count(*)::int FROM mailboxes m JOIN domains d ON d.id=m.domain_id WHERE ${where}) AS total
        FROM mailboxes m JOIN domains d ON d.id=m.domain_id LEFT JOIN users u ON u.id=m.owner_user_id
       WHERE ${where}
-      ORDER BY m.deleted_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      ORDER BY m.deleted_at DESC, m.id DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
     params
   );
-  sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page, retentionDays: 30 });
+  const total = await pageTotal(rows, input.page, 'mailboxes m JOIN domains d ON d.id=m.domain_id', where, params);
+  sendData(res, { items: rows, total, page: input.page, retentionDays: 30 });
 }));
 
 router.post('/mailboxes/:id/restore', asyncRoute(async (req, res) => {
@@ -652,8 +659,8 @@ router.get('/mailboxes/:id/messages', asyncRoute(async (req, res) => {
   const input = z.object({
     folder: z.enum(['inbox', 'spam', 'trash', 'starred', 'all']).default('inbox'),
     search: z.string().max(200).default(''),
-    page: z.coerce.number().int().min(1).default(1),
-    limit: z.coerce.number().int().min(1).max(100).default(30)
+    page: pageNumber,
+    limit: queryInteger(100).default(30)
   }).parse(req.query || {});
   const mailbox = await query('SELECT id,address FROM mailboxes WHERE id=$1 AND deleted_at IS NULL', [req.params.id]);
   if (!mailbox.rows[0]) throw new ApiError(404, '邮箱不存在', 'not_found');
@@ -670,13 +677,14 @@ router.get('/mailboxes/:id/messages', asyncRoute(async (req, res) => {
     `SELECT m.id,m.message_id,m.from_address,m.from_name,m.to_addresses,m.subject,m.preview,
             m.verification_code,m.is_unread,m.is_starred,m.folder,m.received_at,m.size_bytes,
             (SELECT count(*)::int FROM attachments a WHERE a.message_id=m.id) AS attachment_count,
-            count(*) OVER()::int AS total
+            (SELECT count(*)::int FROM messages m WHERE ${where.join(' AND ')}) AS total
        FROM messages m WHERE ${where.join(' AND ')}
-      ORDER BY m.received_at DESC
+      ORDER BY m.received_at DESC, m.id DESC
       LIMIT $${params.length - 1} OFFSET $${params.length}`,
     params
   );
-  sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page, mailbox: mailbox.rows[0] });
+  const total = await pageTotal(rows, input.page, 'messages m', where, params);
+  sendData(res, { items: rows, total, page: input.page, mailbox: mailbox.rows[0] });
 }));
 
 router.get('/mailboxes/:id/messages/:messageId', asyncRoute(async (req, res) => {
@@ -775,7 +783,7 @@ router.delete('/mailboxes/:id', asyncRoute(async (req, res) => {
 }));
 
 router.get('/queue', asyncRoute(async (req, res) => {
-  const input = z.object({ status: z.string().max(20).optional(), page: z.coerce.number().int().min(1).default(1), limit: z.coerce.number().int().min(1).max(100).default(30) }).parse(req.query || {});
+  const input = z.object({ status: z.string().max(20).optional(), page: pageNumber, limit: queryInteger(100).default(30) }).parse(req.query || {});
   const params = [];
   let where = '1=1';
   if (input.status) { params.push(input.status); where += ` AND q.status=$${params.length}`; }
@@ -783,12 +791,13 @@ router.get('/queue', asyncRoute(async (req, res) => {
   const { rows } = await query(
     `SELECT q.id,q.status,q.attempts,q.max_attempts,q.next_attempt_at,q.last_error,q.created_at,q.updated_at,
       sm.id AS sent_message_id,sm.from_address,sm.to_addresses,sm.subject,sm.sent_at,
-      count(*) OVER()::int AS total
+      (SELECT count(*)::int FROM outbound_queue q JOIN sent_messages sm ON sm.id=q.sent_message_id WHERE ${where}) AS total
      FROM outbound_queue q JOIN sent_messages sm ON sm.id=q.sent_message_id
-     WHERE ${where} ORDER BY q.created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+     WHERE ${where} ORDER BY q.created_at DESC, q.id DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
     params
   );
-  sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page });
+  const total = await pageTotal(rows, input.page, 'outbound_queue q JOIN sent_messages sm ON sm.id=q.sent_message_id', where, params);
+  sendData(res, { items: rows, total, page: input.page });
 }));
 
 router.post('/queue/:id/retry', asyncRoute(async (req, res) => {
@@ -800,40 +809,47 @@ router.post('/queue/:id/retry', asyncRoute(async (req, res) => {
   );
   if (!pending.rows[0]) throw new ApiError(409, '该任务当前不可重试', 'queue_not_retryable');
   await assertMailboxCanSend(pending.rows[0].mailbox_id);
-  const { rows } = await query(
-    `UPDATE outbound_queue SET status='queued',attempts=0,next_attempt_at=now(),last_error=NULL,locked_at=NULL,updated_at=now()
-     WHERE id=$1 AND status IN ('failed','retry') RETURNING sent_message_id`,
-    [req.params.id]
-  );
-  if (!rows[0]) throw new ApiError(409, '该任务当前不可重试', 'queue_not_retryable');
-  await query("UPDATE sent_messages SET status='queued',error=NULL,updated_at=now() WHERE id=$1", [rows[0].sent_message_id]);
+  await transaction(async client => {
+    // The guarded update locks the queue row first, matching the worker's claim
+    // order. If the worker already claimed it, never overwrite 'sending'.
+    const { rows } = await client.query(
+      `UPDATE outbound_queue SET status='queued',attempts=0,next_attempt_at=now(),last_error=NULL,locked_at=NULL,updated_at=now()
+       WHERE id=$1 AND status IN ('failed','retry') RETURNING sent_message_id`,
+      [req.params.id]
+    );
+    if (!rows[0]) throw new ApiError(409, '该任务当前不可重试', 'queue_not_retryable');
+    await client.query("UPDATE sent_messages SET status='queued',error=NULL,updated_at=now() WHERE id=$1", [rows[0].sent_message_id]);
+  });
   await audit(req, 'admin.queue.retry', { targetType: 'outbound_queue', targetId: req.params.id });
   sendData(res, { queued: true });
 }));
 
 router.post('/queue/:id/cancel', asyncRoute(async (req, res) => {
-  const { rows } = await query(
-    `UPDATE outbound_queue SET status='failed',last_error='管理员取消发送',updated_at=now()
-     WHERE id=$1 AND status IN ('queued','retry') RETURNING sent_message_id`,
-    [req.params.id]
-  );
-  if (!rows[0]) throw new ApiError(409, '仅排队中的任务可以取消', 'queue_not_cancellable');
-  await query("UPDATE sent_messages SET status='failed',error='管理员取消发送',updated_at=now() WHERE id=$1", [rows[0].sent_message_id]);
+  await transaction(async client => {
+    const { rows } = await client.query(
+      `UPDATE outbound_queue SET status='failed',last_error='管理员取消发送',locked_at=NULL,updated_at=now()
+       WHERE id=$1 AND status IN ('queued','retry') RETURNING sent_message_id`,
+      [req.params.id]
+    );
+    if (!rows[0]) throw new ApiError(409, '仅排队中的任务可以取消', 'queue_not_cancellable');
+    await client.query("UPDATE sent_messages SET status='failed',error='管理员取消发送',updated_at=now() WHERE id=$1", [rows[0].sent_message_id]);
+  });
   await audit(req, 'admin.queue.cancel', { targetType: 'outbound_queue', targetId: req.params.id });
   sendData(res, { cancelled: true });
 }));
 
 router.get('/audit', asyncRoute(async (req, res) => {
-  const input = z.object({ action: z.string().max(100).default(''), page: z.coerce.number().int().min(1).default(1), limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(req.query || {});
+  const input = z.object({ action: z.string().max(100).default(''), page: pageNumber, limit: queryInteger(200).default(50) }).parse(req.query || {});
   const params = [];
   let where = '1=1';
   if (input.action) { params.push(`%${input.action}%`); where += ` AND action ILIKE $${params.length}`; }
   params.push(input.limit, (input.page - 1) * input.limit);
   const { rows } = await query(
-    `SELECT *,count(*) OVER()::int AS total FROM audit_logs WHERE ${where} ORDER BY created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+    `SELECT a.*,(SELECT count(*)::int FROM audit_logs WHERE ${where}) AS total FROM audit_logs a WHERE ${where} ORDER BY a.created_at DESC, a.id DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
     params
   );
-  sendData(res, { items: rows, total: rows[0]?.total || 0, page: input.page });
+  const total = await pageTotal(rows, input.page, 'audit_logs', where, params);
+  sendData(res, { items: rows, total, page: input.page });
 }));
 
 router.delete('/audit', asyncRoute(async (req, res) => {

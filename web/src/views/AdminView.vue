@@ -41,6 +41,28 @@ const tabs = [
 const activeTab = computed(() => tabs.some((tab) => tab.id === route.params.tab) ? route.params.tab : 'overview');
 const pageTitle = computed(() => tabs.find((tab) => tab.id === activeTab.value)?.label || '管理后台');
 const loading = ref(false);
+const readControllers = new Map();
+let disposed = false;
+let currentRequest = 0;
+function beginRead(key) {
+  readControllers.get(key)?.abort();
+  const controller = new AbortController();
+  readControllers.set(key, controller);
+  return { signal: controller.signal,
+    isCurrent: () => !disposed && readControllers.get(key) === controller && !controller.signal.aborted };
+}
+function cancelReads() {
+  for (const controller of readControllers.values()) controller.abort();
+  readControllers.clear();
+}
+function cancelRead(key) { readControllers.get(key)?.abort(); readControllers.delete(key); }
+async function readLatest(key, fetcher, apply) {
+  const request = beginRead(key);
+  try {
+    const data = await fetcher(request.signal);
+    if (request.isCurrent()) apply(data);
+  } catch (error) { if (request.isCurrent() && error.name !== 'AbortError') throw error; }
+}
 const busy = ref('');
 const overview = ref(null);
 const users = ref([]); const usersTotal = ref(0); const userPage = ref(1); const userSearch = ref('');
@@ -244,15 +266,19 @@ function hydrateSettings(data) {
     backupPasswordConfigured: Boolean(data?.secrets?.backupPasswordConfigured)
   });
 }
-async function loadOverview() { overview.value = await api('/api/admin/overview'); }
+async function loadOverview() { return readLatest('overview', signal => api('/api/admin/overview', { signal }), data => { overview.value = data; }); }
 async function loadUsers() {
-  const data = await api(`/api/admin/users?search=${encodeURIComponent(userSearch.value)}&page=${userPage.value}&limit=30`);
-  activeAdminCount.value = data.activeAdmins ?? null;
-  users.value = data.items || []; usersTotal.value = data.total || 0;
+  const url = `/api/admin/users?search=${encodeURIComponent(userSearch.value)}&page=${userPage.value}&limit=30`;
+  return readLatest('users', signal => api(url, { signal }), data => {
+    activeAdminCount.value = data.activeAdmins ?? null;
+    users.value = data.items || []; usersTotal.value = data.total || 0;
+  });
 }
 async function loadDomains() {
-  domains.value = await api('/api/admin/domains');
-  for (const domain of domains.value) catchAllDrafts[domain.id] = domain.catchAllMailboxId || '';
+  return readLatest('domains', signal => api('/api/admin/domains', { signal }), data => {
+    domains.value = data;
+    for (const domain of domains.value) catchAllDrafts[domain.id] = domain.catchAllMailboxId || '';
+  });
 }
 async function toggleDomain(domain) {
   if (expandedDomain.value === domain.id) {
@@ -281,26 +307,39 @@ async function saveCatchAll(domain) {
 }
 async function loadMailboxes() {
   const query = `search=${encodeURIComponent(mailboxSearch.value)}`;
-  const [active, deleted] = await Promise.all([
-    api(`/api/admin/mailboxes?${query}&page=${mailboxPage.value}&limit=30`),
-    api(`/api/admin/mailboxes/deleted?${query}&page=${deletedMailboxPage.value}&limit=20`)
-  ]);
-  mailboxRows.value = active.items || []; mailboxTotal.value = active.total || 0;
-  deletedMailboxRows.value = deleted.items || []; deletedMailboxTotal.value = deleted.total || 0;
+  const urls = [`/api/admin/mailboxes?${query}&page=${mailboxPage.value}&limit=30`,
+    `/api/admin/mailboxes/deleted?${query}&page=${deletedMailboxPage.value}&limit=20`];
+  return readLatest('mailboxes', signal => Promise.all(urls.map(url => api(url, { signal }))), ([active, deleted]) => {
+    mailboxRows.value = active.items || []; mailboxTotal.value = active.total || 0;
+    deletedMailboxRows.value = deleted.items || []; deletedMailboxTotal.value = deleted.total || 0;
+  });
 }
 async function loadQueue() {
   const suffix = queueStatus.value ? `&status=${encodeURIComponent(queueStatus.value)}` : '';
-  const data = await api(`/api/admin/queue?page=${queuePage.value}&limit=30${suffix}`);
-  queueRows.value = data.items || []; queueTotal.value = data.total || 0;
+  const url = `/api/admin/queue?page=${queuePage.value}&limit=30${suffix}`;
+  return readLatest('queue', signal => api(url, { signal }), data => {
+    queueRows.value = data.items || []; queueTotal.value = data.total || 0;
+  });
 }
 async function loadAudit() {
-  const data = await api(`/api/admin/audit?action=${encodeURIComponent(auditSearch.value)}&page=${auditPage.value}&limit=50`);
-  auditRows.value = data.items || []; auditTotal.value = data.total || 0;
+  const url = `/api/admin/audit?action=${encodeURIComponent(auditSearch.value)}&page=${auditPage.value}&limit=50`;
+  return readLatest('audit', signal => api(url, { signal }), data => {
+    auditRows.value = data.items || []; auditTotal.value = data.total || 0;
+  });
 }
+function reportRead(loader) { return loader().catch(toastError); }
+function searchUsers() { if (userPage.value === 1) return reportRead(loadUsers); userPage.value = 1; }
+function searchMailboxes() {
+  if (mailboxPage.value === 1 && deletedMailboxPage.value === 1) return reportRead(loadMailboxes);
+  mailboxPage.value = 1; deletedMailboxPage.value = 1;
+}
+function searchQueue() { if (queuePage.value === 1) return reportRead(loadQueue); queuePage.value = 1; }
+function searchAudit() { if (auditPage.value === 1) return reportRead(loadAudit); auditPage.value = 1; }
 async function loadAllMail({ background = false } = {}) {
   if (background && (document.hidden || allMailPage.value !== 1 || loading.value || allMailSearching.value || allMailBusy.value
       || allMailPolling || selectedAllMailIds.value.length || selectedAllMessage.value || confirmAction.value)) return;
   const request = ++allMailRequest;
+  const read = beginRead('all-mail');
   if (background) allMailPolling = true;
   else allMailSearching.value = true;
   try {
@@ -309,8 +348,8 @@ async function loadAllMail({ background = false } = {}) {
       const value = String(appliedAllMailFilters[key] || '').trim();
       if (value) params.set(key, value);
     }
-    const data = await api('/api/admin/messages?' + params);
-    if (request !== allMailRequest || activeTab.value !== 'messages') return;
+    const data = await api('/api/admin/messages?' + params, { signal: read.signal });
+    if (!read.isCurrent() || request !== allMailRequest || activeTab.value !== 'messages') return;
     if (background && (!allMailAutoRefresh.value || document.hidden || allMailBusy.value || selectedAllMailIds.value.length || selectedAllMessage.value || confirmAction.value)) return;
     allMailRows.value = data.items || [];
     allMailTotal.value = data.total || 0;
@@ -318,7 +357,7 @@ async function loadAllMail({ background = false } = {}) {
     const visibleIds = new Set(allMailRows.value.map((item) => item.id));
     selectedAllMailIds.value = selectedAllMailIds.value.filter((id) => visibleIds.has(id));
   } catch (error) {
-    if (!background && request === allMailRequest && activeTab.value === 'messages') toastError(error);
+    if (!background && read.isCurrent() && request === allMailRequest && activeTab.value === 'messages' && error.name !== 'AbortError') toastError(error);
   } finally {
     if (background) allMailPolling = false;
     else if (request === allMailRequest) allMailSearching.value = false;
@@ -344,18 +383,30 @@ function changeAllMailPage(offset) {
   return loadAllMail();
 }
 async function openAllMessage(item) {
+  const request = beginRead('all-mail-detail');
+  selectedAllMessage.value = null;
   allMailBusy.value = 'open';
   selectedAllMessageMailboxId.value = item.mailbox_id;
   selectedAllMessageMailboxAddress.value = item.mailbox_address || '';
   try {
-    selectedAllMessage.value = await api(`/api/admin/mailboxes/${item.mailbox_id}/messages/${item.id}`);
+    const data = await api(`/api/admin/mailboxes/${item.mailbox_id}/messages/${item.id}`, { signal: request.signal });
+    if (request.isCurrent()) selectedAllMessage.value = data;
   } catch (error) {
-    selectedAllMessageMailboxId.value = '';
-    selectedAllMessageMailboxAddress.value = '';
-    toastError(error);
+    if (request.isCurrent()) {
+      selectedAllMessageMailboxId.value = '';
+      selectedAllMessageMailboxAddress.value = '';
+      if (error.name !== 'AbortError') toastError(error);
+    }
   } finally {
-    allMailBusy.value = '';
+    if (request.isCurrent()) allMailBusy.value = '';
   }
+}
+function closeAllMessage() {
+  cancelRead('all-mail-detail');
+  selectedAllMessage.value = null;
+  selectedAllMessageMailboxId.value = '';
+  selectedAllMessageMailboxAddress.value = '';
+  allMailBusy.value = '';
 }
 function toggleAllMailItem(id, checked) {
   const selected = new Set(selectedAllMailIds.value);
@@ -396,13 +447,15 @@ async function runAllMailBulk(action) {
 function folderLabel(value) {
   return ({ inbox: '收件箱', spam: '垃圾邮件', trash: '回收站' })[value] || value || '—';
 }
-async function loadSettings() { hydrateSettings(await api('/api/admin/settings')); }
+async function loadSettings() { return readLatest('settings', signal => api('/api/admin/settings', { signal }), hydrateSettings); }
 async function loadBackups() {
-  backups.value = await api('/api/admin/backups');
-  for (const kind of ['local', 'remote']) {
-    const names = new Set(backups.value[kind].map((item) => item.filename));
-    selectedBackups[kind] = selectedBackups[kind].filter((name) => names.has(name));
-  }
+  return readLatest('backups', signal => api('/api/admin/backups', { signal }), data => {
+    backups.value = data;
+    for (const kind of ['local', 'remote']) {
+      const names = new Set(backups.value[kind].map((item) => item.filename));
+      selectedBackups[kind] = selectedBackups[kind].filter((name) => names.has(name));
+    }
+  });
 }
 
 async function openCreate(kind) {
@@ -458,8 +511,9 @@ async function downloadAllMail(id = '') {
   } catch (error) { toastError(error); }
   finally { downloadingAllMail.value = false; }
 }
-async function loadMigration() { migrationJobs.value = await api('/api/admin/migration/jobs'); }
+async function loadMigration() { return readLatest('migration', signal => api('/api/admin/migration/jobs', { signal }), data => { migrationJobs.value = data; }); }
 async function loadCurrent() {
+  const request = ++currentRequest;
   loading.value = true;
   try {
     if (activeTab.value === 'overview') await loadOverview();
@@ -472,8 +526,8 @@ async function loadCurrent() {
     else if (activeTab.value === 'settings' || activeTab.value === 'telegram') await loadSettings();
     else if (activeTab.value === 'backup') await Promise.all([loadSettings(), loadBackups()]);
     else if (activeTab.value === 'migration') await loadMigration();
-  } catch (error) { toastError(error); }
-  finally { loading.value = false; }
+  } catch (error) { if (request === currentRequest && !disposed) toastError(error); }
+  finally { if (request === currentRequest && !disposed) loading.value = false; }
 }
 function go(tab) { router.push(`/admin/${tab}`); }
 function openUser(user) {
@@ -708,11 +762,20 @@ async function generateAdminBindCode() {
   finally { if (request === adminBindRequest) adminBindBusy.value = false; }
 }
 async function openMailboxManage(mailbox) {
+  const request = beginRead('mailbox-detail');
   clearAdminBindCode();
   selectedMailbox.value = mailbox;
+  mailboxDetail.value = null;
+  selectedAdminMessage.value = null;
+  mailboxMessages.value = [];
+  mailboxSent.value = [];
+  cancelRead('mailbox-messages');
+  cancelRead('mailbox-sent');
+  cancelRead('mailbox-message-detail');
   adminMailboxBusy.value = 'open';
   try {
-    const detail = await api(`/api/admin/mailboxes/${mailbox.id}`);
+    const detail = await api(`/api/admin/mailboxes/${mailbox.id}`, { signal: request.signal });
+    if (!request.isCurrent() || selectedMailbox.value?.id !== mailbox.id) return;
     mailboxDetail.value = detail;
     Object.assign(mailboxDraft, {
       label: detail.label || '',
@@ -729,37 +792,59 @@ async function openMailboxManage(mailbox) {
     selectedAdminMessage.value = null;
     await Promise.all([loadAdminMailboxMessages('inbox'), loadAdminMailboxSent()]);
   } catch (error) {
-    selectedMailbox.value = null;
-    toastError(error);
-  } finally { adminMailboxBusy.value = ''; }
+    if (request.isCurrent()) { selectedMailbox.value = null; if (error.name !== 'AbortError') toastError(error); }
+  } finally { if (request.isCurrent()) adminMailboxBusy.value = ''; }
 }
 async function loadAdminMailboxMessages(folder = mailboxFolder.value) {
   if (!selectedMailbox.value) return;
+  const mailboxId = selectedMailbox.value.id;
+  const request = beginRead('mailbox-messages');
+  cancelRead('mailbox-message-detail');
   adminMailboxBusy.value = 'messages';
   mailboxFolder.value = folder;
   try {
-    const data = await api(`/api/admin/mailboxes/${selectedMailbox.value.id}/messages?folder=${folder}&limit=50`);
+    const data = await api(`/api/admin/mailboxes/${mailboxId}/messages?folder=${folder}&limit=50`, { signal: request.signal });
+    if (!request.isCurrent() || selectedMailbox.value?.id !== mailboxId) return;
     mailboxMessages.value = data.items || [];
     selectedAdminMessage.value = null;
-  } catch (error) { toastError(error); }
-  finally { adminMailboxBusy.value = ''; }
+  } catch (error) { if (request.isCurrent() && error.name !== 'AbortError') toastError(error); }
+  finally { if (request.isCurrent()) adminMailboxBusy.value = ''; }
 }
 async function loadAdminMailboxSent() {
   if (!selectedMailbox.value) return;
-  try { mailboxSent.value = await api(`/api/admin/mailboxes/${selectedMailbox.value.id}/sent`); }
-  catch (error) { toastError(error); }
+  const mailboxId = selectedMailbox.value.id;
+  return readLatest('mailbox-sent', signal => api(`/api/admin/mailboxes/${mailboxId}/sent`, { signal }), data => {
+    if (selectedMailbox.value?.id === mailboxId) mailboxSent.value = data;
+  }).catch(toastError);
 }
 async function openAdminMessage(item, kind = 'mail') {
   if (!selectedMailbox.value) return;
+  const mailboxId = selectedMailbox.value.id;
+  const request = beginRead('mailbox-message-detail');
   adminMailboxBusy.value = 'message';
   try {
     const path = kind === 'sent'
-      ? `/api/admin/mailboxes/${selectedMailbox.value.id}/sent/${item.id}`
-      : `/api/admin/mailboxes/${selectedMailbox.value.id}/messages/${item.id}`;
-    selectedAdminMessage.value = await api(path);
+      ? `/api/admin/mailboxes/${mailboxId}/sent/${item.id}`
+      : `/api/admin/mailboxes/${mailboxId}/messages/${item.id}`;
+    const data = await api(path, { signal: request.signal });
+    if (!request.isCurrent() || selectedMailbox.value?.id !== mailboxId) return;
+    selectedAdminMessage.value = data;
     selectedAdminMessageKind.value = kind;
-  } catch (error) { toastError(error); }
-  finally { adminMailboxBusy.value = ''; }
+  } catch (error) { if (request.isCurrent() && error.name !== 'AbortError') toastError(error); }
+  finally { if (request.isCurrent()) adminMailboxBusy.value = ''; }
+}
+function closeAdminMessage() {
+  cancelRead('mailbox-message-detail');
+  selectedAdminMessage.value = null;
+  if (adminMailboxBusy.value === 'message') adminMailboxBusy.value = '';
+}
+function closeMailboxManage() {
+  for (const key of ['mailbox-detail', 'mailbox-messages', 'mailbox-sent', 'mailbox-message-detail']) cancelRead(key);
+  clearAdminBindCode();
+  selectedMailbox.value = null;
+  mailboxDetail.value = null;
+  selectedAdminMessage.value = null;
+  adminMailboxBusy.value = '';
 }
 async function saveMailboxSettings() {
   if (!selectedMailbox.value) return;
@@ -969,8 +1054,19 @@ function migrationSummary(report) {
       return { label, count, detail, sourceOnly };
     });
 }
-watch(() => route.params.tab, loadCurrent);
-watch(userPage, loadUsers); watch(mailboxPage, loadMailboxes); watch(deletedMailboxPage, loadMailboxes); watch(queuePage, loadQueue); watch(auditPage, loadAudit);
+watch(() => route.params.tab, () => {
+  cancelReads();
+  closeMailboxManage();
+  closeAllMessage();
+  ++allMailRequest;
+  allMailSearching.value = false;
+  allMailPolling = false;
+  loadCurrent();
+});
+watch(userPage, () => reportRead(loadUsers));
+watch([mailboxPage, deletedMailboxPage], () => reportRead(loadMailboxes));
+watch(queuePage, () => reportRead(loadQueue));
+watch(auditPage, () => reportRead(loadAudit));
 watch(() => selectedMailbox.value?.id, clearAdminBindCode);
 function stopAllMailRefresh() {
   clearInterval(allMailTimer);
@@ -980,7 +1076,7 @@ watch([activeTab, allMailAutoRefresh], ([tab, enabled]) => {
   stopAllMailRefresh();
   if (tab === 'messages' && enabled) allMailTimer = setInterval(() => loadAllMail({ background: true }), 15_000);
 }, { immediate: true });
-onBeforeUnmount(() => { ++allMailRequest; stopAllMailRefresh(); clearAdminBindCode(); });
+onBeforeUnmount(() => { disposed = true; ++currentRequest; cancelReads(); ++allMailRequest; stopAllMailRefresh(); clearAdminBindCode(); });
 onMounted(loadCurrent);
 </script>
 
@@ -1050,7 +1146,7 @@ onMounted(loadCurrent);
       <section v-else-if="activeTab === 'users'" class="stack">
         <div class="card panel-head admin-panel-head">
           <div><h2>用户与权限</h2><p>共 {{ usersTotal }} 个账户，可搜索邮箱或显示名称。</p></div>
-          <form class="search-form" @submit.prevent="userPage = 1; loadUsers()">
+          <form class="search-form" @submit.prevent="searchUsers">
             <input v-model.trim="userSearch" class="input" aria-label="搜索用户" placeholder="搜索用户…" maxlength="200">
             <button class="btn" type="submit">搜索</button>
             <button class="btn primary" type="button" :disabled="Boolean(busy)" @click="openCreate('user')"><Plus :size="15" />创建用户</button>
@@ -1133,7 +1229,7 @@ onMounted(loadCurrent);
       <section v-else-if="activeTab === 'mailboxes'" class="stack">
         <div class="card panel-head admin-panel-head">
           <div><h2>邮箱管理</h2><p>共 {{ mailboxTotal }} 个有效邮箱；回收站内另有 {{ deletedMailboxTotal }} 个，可在 30 天内一键恢复。</p></div>
-          <form class="search-form" @submit.prevent="mailboxPage = 1; deletedMailboxPage = 1; loadMailboxes()">
+          <form class="search-form" @submit.prevent="searchMailboxes">
             <input v-model.trim="mailboxSearch" class="input" aria-label="搜索邮箱地址或标签" placeholder="搜索地址或标签…" maxlength="200"><button class="btn" type="submit">搜索</button>
             <button class="btn primary" type="button" :disabled="Boolean(busy)" @click="openCreate('mailbox')"><Plus :size="15" />创建邮箱</button>
           </form>
@@ -1253,7 +1349,7 @@ onMounted(loadCurrent);
       <section v-else-if="activeTab === 'queue'" class="stack">
         <div class="card panel-head admin-panel-head">
           <div><h2>发件队列</h2><p>系统通过本机 25 端口直投收件方 MX。失败任务会按退避策略自动重试。</p></div>
-          <form class="inline-form" @submit.prevent="queuePage = 1; loadQueue()">
+          <form class="inline-form" @submit.prevent="searchQueue">
             <ThemedSelect v-model="queueStatus" class="select" aria-label="发件状态"><option value="">全部状态</option><option value="queued">排队中</option><option value="sending">投递中</option><option value="retry">等待重试</option><option value="sent">已发送</option><option value="failed">失败</option></ThemedSelect>
             <button class="btn primary" type="submit">筛选</button>
           </form>
@@ -1285,7 +1381,7 @@ onMounted(loadCurrent);
         <div class="card panel-head admin-panel-head">
           <div><h2>审计日志</h2><p>记录登录、管理、备份、迁移等敏感操作。共 {{ auditTotal }} 条。</p></div>
           <div class="audit-tools">
-            <form class="search-form" @submit.prevent="auditPage = 1; loadAudit()"><input v-model.trim="auditSearch" class="input" aria-label="按操作筛选审计日志" placeholder="筛选 action，例如 login…" maxlength="100"><button class="btn primary" type="submit">筛选</button></form>
+            <form class="search-form" @submit.prevent="searchAudit"><input v-model.trim="auditSearch" class="input" aria-label="按操作筛选审计日志" placeholder="筛选 action，例如 login…" maxlength="100"><button class="btn primary" type="submit">筛选</button></form>
             <div class="inline-form audit-prune">
               <input v-model.number="auditPruneDays" class="input" type="number" min="1" max="3650" aria-label="保留最近多少天">
               <button class="btn" type="button" @click="pruneAuditLogs">清理旧日志</button>
@@ -1541,7 +1637,7 @@ onMounted(loadCurrent);
     </div>
   </ConsoleFrame>
 
-    <BaseModal v-if="selectedAllMessage" wide title="邮件详情" @close="selectedAllMessage = null">
+    <BaseModal v-if="selectedAllMessage" wide title="邮件详情" @close="closeAllMessage">
       <div class="admin-message-detail">
         <header class="admin-message-head">
           <div><h3>{{ selectedAllMessage.subject || '(无主题)' }}</h3></div>
@@ -1565,9 +1661,9 @@ onMounted(loadCurrent);
           </button>
         </div>
       </div>
-      <template #footer><button class="btn ghost" type="button" @click="selectedAllMessage = null">关闭</button><button class="btn primary" type="button" :disabled="downloadingAllMail" @click="downloadAllMail(selectedAllMessage.id)"><Download :size="15" />下载 .eml</button></template>
+      <template #footer><button class="btn ghost" type="button" @click="closeAllMessage">关闭</button><button class="btn primary" type="button" :disabled="downloadingAllMail" @click="downloadAllMail(selectedAllMessage.id)"><Download :size="15" />下载 .eml</button></template>
     </BaseModal>
-    <BaseModal v-if="selectedMailbox" wide title="邮箱管理" @close="selectedMailbox = null">
+    <BaseModal v-if="selectedMailbox" wide title="邮箱管理" @close="closeMailboxManage">
       <div v-if="adminMailboxBusy === 'open'" class="admin-loading"><LoaderCircle class="spin" :size="18" />正在读取邮箱与邮件…</div>
       <div v-else-if="mailboxDetail" class="mailbox-admin">
         <div class="mailbox-admin-hero">
@@ -1656,7 +1752,7 @@ onMounted(loadCurrent);
             <template v-if="selectedAdminMessage">
               <header class="admin-message-head">
                 <div><span class="muted small">{{ selectedAdminMessageKind === 'sent' ? '发件详情' : '收件详情' }}</span><h3>{{ selectedAdminMessage.subject || '(无主题)' }}</h3></div>
-                <button class="icon-button" type="button" title="关闭邮件详情" @click="selectedAdminMessage = null"><X :size="16" /></button>
+                <button class="icon-button" type="button" title="关闭邮件详情" @click="closeAdminMessage"><X :size="16" /></button>
               </header>
               <div class="admin-message-meta">
                 <div><span>发件人</span><strong>{{ selectedAdminMessage.from_name ? selectedAdminMessage.from_name + ' · ' : '' }}{{ selectedAdminMessage.from_address }}</strong></div>
@@ -1686,7 +1782,7 @@ onMounted(loadCurrent);
         </div>
       </div>
       <template #footer>
-        <button class="btn ghost" type="button" @click="selectedMailbox = null">关闭</button>
+        <button class="btn ghost" type="button" @click="closeMailboxManage">关闭</button>
         <button class="btn primary" type="button" :disabled="!mailboxDetail || adminMailboxBusy === 'save'" @click="saveMailboxSettings"><LoaderCircle v-if="adminMailboxBusy === 'save'" class="spin" :size="15" /><Save v-else :size="15" />保存邮箱设置</button>
       </template>
     </BaseModal>

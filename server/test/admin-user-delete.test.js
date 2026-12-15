@@ -19,7 +19,7 @@ test('account deletion requires admin and CSRF, preserves mailboxes and never re
   t.mock.method(pool, 'query', async (sql, args) => {
     if (sql.includes('INSERT INTO audit_logs')) { audited.push([args[2], args[4]]); return {}; }
     if (sql.startsWith('SELECT count(*)::int AS count')) return { rows: [{ count: count() }] };
-    if (sql.includes('count(*) OVER()')) return { rows: [] };
+    if (sql.startsWith('SELECT u.id,u.email,u.role')) return { rows: [] };
     assert.fail(`Unexpected query: ${sql}`);
   });
   t.mock.method(pool, 'connect', async () => {

@@ -11,6 +11,7 @@ import { assertMailboxCanSend, agentScopeMailboxPermission, mailboxPermissionAll
 import { sanitizeMailHtml, sanitizeOutboundHtml } from '../mail/html.js';
 import { receivedDetailFields } from '../mail/original.js';
 import { config } from '../config.js';
+import { queryInteger } from '../query-pagination.js';
 
 const router = express.Router();
 const maxAttachmentBytes = Math.min(30, config.maxUploadMb) * 1024 * 1024;
@@ -27,7 +28,7 @@ function limitAgentSends(req, res, next) {
 }
 router.use(agentAuth);
 
-async function accessibleMailboxes(apiKey, scope = 'read') {
+async function accessibleMailboxes(apiKey, scope = 'read', { address = '', first = false } = {}) {
   const requiredPermission = agentScopeMailboxPermission(scope);
   if (!requiredPermission) throw new ApiError(403, 'API Key 权限范围无效', 'scope_required');
   const memberPermissions = ['read', 'write', 'manage'].filter((permission) => mailboxPermissionAllows(permission, requiredPermission));
@@ -39,29 +40,31 @@ async function accessibleMailboxes(apiKey, scope = 'read') {
          LEFT JOIN mailbox_members mm ON mm.mailbox_id=m.id AND mm.user_id=$2
         WHERE m.id=$1 AND m.deleted_at IS NULL AND m.disabled=false AND (m.expires_at IS NULL OR m.expires_at>now()) AND d.status='active'
           AND (m.owner_user_id=$2 OR mm.permission=ANY($3::text[]))
+          ${address ? 'AND lower(m.address)=$4' : ''}
         LIMIT 1`,
-      [apiKey.mailboxId, apiKey.userId, memberPermissions]
+      [apiKey.mailboxId, apiKey.userId, memberPermissions, ...(address ? [address] : [])]
     );
     return rows;
   }
   const { rows } = await query(
-    `SELECT DISTINCT m.id,m.address,m.label,m.expires_at,m.created_at,d.name AS domain
+    `SELECT m.id,m.address,m.label,m.expires_at,m.created_at,d.name AS domain
        FROM mailboxes m
        JOIN domains d ON d.id=m.domain_id
        LEFT JOIN mailbox_members mm ON mm.mailbox_id=m.id AND mm.user_id=$1
       WHERE m.deleted_at IS NULL AND m.disabled=false AND (m.expires_at IS NULL OR m.expires_at>now()) AND d.status='active'
         AND (m.owner_user_id=$1 OR mm.permission=ANY($2::text[]))
-      ORDER BY m.created_at DESC`,
-    [apiKey.userId, memberPermissions]
+        ${address ? 'AND lower(m.address)=$3' : ''}
+      ORDER BY m.created_at DESC,m.id DESC ${first ? 'LIMIT 1' : ''}`,
+    [apiKey.userId, memberPermissions, ...(address ? [address] : [])]
   );
   return rows;
 }
 
 async function pickMailbox(req, scope = 'read') {
-  const requested = String(req.query.address || req.body?.address || '').trim().toLowerCase();
-  const mailboxes = await accessibleMailboxes(req.apiKey, scope);
+  const requested = z.string().trim().max(320).parse(req.query.address ?? req.body?.address ?? '').toLowerCase();
+  const mailboxes = await accessibleMailboxes(req.apiKey, scope, { address: requested, first: true });
   if (requested) {
-    const found = mailboxes.find((item) => item.address.toLowerCase() === requested);
+    const found = mailboxes[0];
     if (!found) throw new ApiError(403, 'API Key 无权访问该邮箱', 'mailbox_forbidden');
     return found;
   }
@@ -86,23 +89,24 @@ router.get('/mailboxes', requireScope('read'), asyncRoute(async (req, res) => {
 }));
 
 router.get('/inbox', requireScope('read'), asyncRoute(async (req, res) => {
-  const mailbox = await pickMailbox(req);
   const input = z.object({
     folder: z.enum(['inbox', 'spam', 'trash', 'starred', 'all']).default('inbox'),
     unread: z.enum(['true', 'false']).optional(),
     search: z.string().max(200).default(''),
-    limit: z.coerce.number().int().min(1).max(100).default(20)
+    limit: queryInteger(100).default(20)
   }).parse(req.query || {});
+  const mailbox = await pickMailbox(req);
   const where = ['mailbox_id=$1'];
   const params = [mailbox.id];
   if (input.folder === 'starred') where.push('is_starred=true');
   else if (input.folder !== 'all') { params.push(input.folder); where.push(`folder=$${params.length}`); }
   if (input.unread === 'true') where.push('is_unread=true');
+  else if (input.unread === 'false') where.push('is_unread=false');
   if (input.search) { params.push(`%${input.search}%`); where.push(`(subject ILIKE $${params.length} OR from_address ILIKE $${params.length} OR preview ILIKE $${params.length})`); }
   params.push(input.limit);
   const { rows } = await query(
     `SELECT id,message_id,from_address,from_name,to_addresses,subject,preview,verification_code,magic_link,is_unread,is_starred,folder,size_bytes,received_at
-       FROM messages WHERE ${where.join(' AND ')} ORDER BY received_at DESC LIMIT $${params.length}`,
+       FROM messages WHERE ${where.join(' AND ')} ORDER BY received_at DESC,id DESC LIMIT $${params.length}`,
     params
   );
   sendData(res, { mailbox, items: rows, count: rows.length });
@@ -112,7 +116,7 @@ router.get('/latest', requireScope('read'), asyncRoute(async (req, res) => {
   const mailbox = await pickMailbox(req);
   const { rows } = await query(
     `SELECT id,message_id,from_address,from_name,to_addresses,subject,preview,verification_code,magic_link,is_unread,is_starred,folder,received_at
-       FROM messages WHERE mailbox_id=$1 AND folder IN ('inbox','spam') ORDER BY received_at DESC LIMIT 1`,
+       FROM messages WHERE mailbox_id=$1 AND folder IN ('inbox','spam') ORDER BY received_at DESC,id DESC LIMIT 1`,
     [mailbox.id]
   );
   sendData(res, { mailbox, message: rows[0] || null });
@@ -123,7 +127,7 @@ router.get('/code', requireScope('read'), asyncRoute(async (req, res) => {
   const { rows } = await query(
     `SELECT id,subject,from_address,verification_code,magic_link,received_at
        FROM messages WHERE mailbox_id=$1 AND folder IN ('inbox','spam') AND (verification_code IS NOT NULL OR magic_link IS NOT NULL)
-       ORDER BY received_at DESC LIMIT 1`,
+       ORDER BY received_at DESC,id DESC LIMIT 1`,
     [mailbox.id]
   );
   sendData(res, { mailbox: mailbox.address, code: rows[0]?.verification_code || null, magicLink: rows[0]?.magic_link || null, message: rows[0] || null });

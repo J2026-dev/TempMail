@@ -46,6 +46,10 @@ test('mailbox pagination scopes every query and preserves the total when a later
   assert.match(calls.at(-1).sql, /SELECT count\(\*\)::int FROM messages m WHERE m\.mailbox_id=\$1 AND m\.folder=\$2/);
   await data('messages?folder=spam');
   assert.deepEqual(calls.at(-1).args, [boxId, 'spam', 40, 0]);
+  await data('messages?unread=false');
+  assert.match(calls.at(-1).sql, /m.is_unread=false/);
+  await data('messages?unread=true');
+  assert.match(calls.at(-1).sql, /m.is_unread=true/);
 
   const vanished = await data('messages?folder=starred&page=15&limit=10');
   assert.deepEqual(vanished.items, []);
@@ -64,5 +68,14 @@ test('mailbox pagination scopes every query and preserves the total when a later
   assert.match(calls.at(-1).sql, /sm\.status<>'draft'/);
 
   assert.equal((await request('sent?limit=101')).status, 400);
+  const beforeInvalid = calls.length;
+  for (const collection of ['messages', 'sent']) {
+    for (const suffix of ['page=1&page=2', 'limit=10&limit=20', 'page=1e3', 'page=0x10', 'page=', 'page=2147483648', 'page=-1', 'limit=1.5']) {
+      assert.equal((await request(`${collection}?${suffix}`)).status, 400, suffix);
+    }
+  }
+  assert.equal((await request('messages', 'not-a-uuid')).status, 400);
+  assert.equal((await request('messages/not-a-uuid')).status, 400);
+  assert.equal(calls.length, beforeInvalid, 'invalid query and IDs never reach the database');
   assert.equal((await request('messages?limit=10', item.id)).status, 403);
 });

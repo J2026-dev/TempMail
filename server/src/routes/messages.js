@@ -18,8 +18,15 @@ import { receivedDetailFields } from '../mail/original.js';
 import { emlFilename, loadEml, sendMailDownload, withMailExport } from '../mail/export.js';
 import { composeForward, legacyForwardNote, legacyReplyNote, snapshotForward, snapshotReply } from '../mail/forward.js';
 import { normalizeWhitelistSender } from '../mail/inbound-security.js';
+import { pageNumber, queryInteger, pageTotal } from '../query-pagination.js';
 
 const router = express.Router();
+for (const parameter of ['mailboxId', 'messageId', 'attachmentId']) {
+  router.param(parameter, (req, res, next, value) => {
+    const result = z.uuid().safeParse(value);
+    next(result.success ? undefined : new ApiError(400, '编号格式无效', 'invalid_id'));
+  });
+}
 const MAX_ATTACHMENTS = 10;
 const MAX_ATTACHMENT_BYTES = config.maxUploadMb * 1024 * 1024;
 export const MAX_UPLOAD_REQUEST_BYTES = MAX_ATTACHMENT_BYTES + 2 * 1024 * 1024;
@@ -99,13 +106,14 @@ const requireAttachmentUpload = ({ sending = false } = {}) => asyncRoute(async (
   next();
 });
 router.get('/:mailboxId/messages', asyncRoute(async (req, res) => {
+  const input = z.object({ folder: z.enum(['inbox', 'spam', 'trash', 'starred', 'all']).default('inbox'), search: z.string().max(200).default(''), unread: z.enum(['true', 'false']).optional(), page: pageNumber, limit: queryInteger(100).default(40) }).parse(req.query || {});
   const mailbox = await mailboxForRequest(req);
-  const input = z.object({ folder: z.enum(['inbox', 'spam', 'trash', 'starred', 'all']).default('inbox'), search: z.string().max(200).default(''), unread: z.enum(['true', 'false']).optional(), page: z.coerce.number().int().min(1).max(2147483647).default(1), limit: z.coerce.number().int().min(1).max(100).default(40) }).parse(req.query || {});
   const where = ['m.mailbox_id=$1'];
   const params = [mailbox.id];
   if (input.folder === 'starred') where.push('m.is_starred=true');
   else if (input.folder !== 'all') { params.push(input.folder); where.push(`m.folder=$${params.length}`); }
   if (input.unread === 'true') where.push('m.is_unread=true');
+  else if (input.unread === 'false') where.push('m.is_unread=false');
   if (input.search) { params.push(`%${input.search}%`); where.push(`(m.subject ILIKE $${params.length} OR m.from_address ILIKE $${params.length} OR m.preview ILIKE $${params.length})`); }
   params.push(input.limit, (input.page - 1) * input.limit);
   const { rows } = await query(
@@ -118,13 +126,6 @@ router.get('/:mailboxId/messages', asyncRoute(async (req, res) => {
   const total = await pageTotal(rows, input.page, 'messages m', where, params);
   sendData(res, { items: rows, total, page: input.page, limit: input.limit, mailbox: { id: mailbox.id, address: mailbox.address } });
 }));
-
-async function pageTotal(rows, page, source, where, params) {
-  if (rows.length || page === 1) return rows[0]?.total || 0;
-  // A page can disappear while the user is browsing (e.g. after deleting the last draft).
-  const { rows: [count] } = await query(`SELECT count(*)::int AS total FROM ${source} WHERE ${where.join(' AND ')}`, params.slice(0, -2));
-  return count.total;
-}
 
 for (const [collection, sent] of [['messages', false], ['sent', true]]) {
   router.get(`/:mailboxId/${collection}/:messageId/download`, asyncRoute(async (req, res) => {
@@ -265,10 +266,10 @@ router.get('/:mailboxId/sent-attachments/:attachmentId', asyncRoute(async (req, 
   res.send(item.data);
 }));
 router.get('/:mailboxId/sent', asyncRoute(async (req, res) => {
-  const mailbox = await mailboxForRequest(req);
   const paginated = ['folder', 'search', 'page', 'limit'].some((key) => req.query[key] !== undefined);
   const input = z.object({ folder: z.enum(['sent', 'draft', 'all']).default('all'), search: z.string().max(200).default(''),
-    page: z.coerce.number().int().min(1).max(2147483647).default(1), limit: z.coerce.number().int().min(1).max(100).default(100) }).parse(req.query);
+    page: pageNumber, limit: queryInteger(100).default(100) }).parse(req.query);
+  const mailbox = await mailboxForRequest(req);
   const where = ['sm.mailbox_id=$1'];
   const params = [mailbox.id];
   if (input.folder === 'draft') where.push("sm.status='draft'");

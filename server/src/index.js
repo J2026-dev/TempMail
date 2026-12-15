@@ -24,6 +24,7 @@ import keyRoutes from './routes/keys.js';
 import agentRoutes from './routes/agent.js';
 import siteRoutes, { siteAccessGuard } from './routes/site.js';
 import { registerWebAssets } from './web-assets.js';
+import { startSessionMaintenance, stopSessionMaintenance } from './session-maintenance.js';
 
 function parseCookies(header) {
   const cookies = {};
@@ -213,6 +214,7 @@ async function start() {
   });
 
   startOutboundWorker();
+  startSessionMaintenance();
   await startBackupScheduler();
   telegram.start();
   startSmtpTlsWatcher();
@@ -224,16 +226,22 @@ async function shutdown(signal) {
   if (stopping) return;
   stopping = true;
   console.log(`[shutdown] ${signal}`);
-  stopOutboundWorker();
+  const outboundStopped = stopOutboundWorker();
+  const sessionsStopped = stopSessionMaintenance();
   stopBackupScheduler();
   telegram.stop();
   if (smtpTlsWatchTimer) clearInterval(smtpTlsWatchTimer);
-  await Promise.allSettled([
+  const closed = await Promise.allSettled([
     new Promise((resolve) => httpServer ? httpServer.close(resolve) : resolve()),
-    new Promise((resolve) => smtpServer ? smtpServer.close(resolve) : resolve())
+    new Promise((resolve) => smtpServer ? smtpServer.close(resolve) : resolve()),
+    outboundStopped,
+    sessionsStopped
   ]);
+  for (const result of closed) {
+    if (result.status === 'rejected') console.error('[shutdown] 工作任务未正常完成', result.reason);
+  }
   await closeDb().catch(() => {});
-  process.exit(0);
+  process.exit(closed.some(result => result.status === 'rejected') ? 1 : 0);
 }
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));
