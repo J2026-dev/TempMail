@@ -4,6 +4,7 @@
   "private": true,
   "description": "自托管临时邮箱与轻量邮局",
   "workspaces": ["server", "web"],
+  "overrides": { "juice": { "css-what": "^8.1.0" } },
   "scripts": {
     "dev": "npm run dev -w server",
     "dev:web": "npm run dev -w web",

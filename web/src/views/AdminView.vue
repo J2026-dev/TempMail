@@ -1872,6 +1872,10 @@ onMounted(loadCurrent);
 .audit-event-meta code { font-family: "Cascadia Code", Consolas, monospace; }
 .settings-grid, .backup-layout, .telegram-layout, .migration-layout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
 .settings-card, .command-card, .report-card { min-width: 0; padding: 0; display: flex; flex-direction: column; align-self: start; overflow: hidden; }
+/* Paired panels share their row height, including when hints or reports grow. */
+.settings-grid > .settings-card,
+.telegram-layout > .card,
+.migration-layout > .card { align-self: stretch; }
 .settings-card-wide { grid-column: 1 / -1; }
 .quota-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 /* The two backup groups share a heading and five rows. Let wrapped hints size

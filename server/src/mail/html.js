@@ -1,4 +1,5 @@
 import sanitizeHtml from 'sanitize-html';
+import juice from 'juice/client';
 
 const MAX_HTML_BYTES = 5_000_000;
 const SAFE_LINK_PROTOCOLS = new Set(['http:', 'https:', 'mailto:', 'tel:']);
@@ -52,6 +53,7 @@ const marginLength = `(?:${spacingLength}|auto)`;
 const margin = new RegExp(`^${marginLength}(?:\\s+${marginLength}){0,3}$`, 'i');
 const sidePadding = new RegExp(`^${spacingLength}$`, 'i');
 const sideMargin = new RegExp(`^${marginLength}$`, 'i');
+const border = /^[\d\s.#a-z-]+$/i;
 
 const allowedStyles = {
   '*': {
@@ -73,7 +75,8 @@ const allowedStyles = {
     'max-width': [/^\d+(?:px|%)$/],
     height: [/^\d+(?:px|%)$/],
     'line-height': [/^(?:\d+(?:\.\d+)?(?:px|em|rem|%)?|normal)$/i],
-    border: [/^[\d\s.#a-z-]+$/i],
+    border: [border],
+    'border-top': [border], 'border-right': [border], 'border-bottom': [border], 'border-left': [border],
     'border-color': [/^#(?:[0-9a-f]{3,8})$/i, /^rgba?\([\d\s.,%]+\)$/i, /^[a-z-]+$/i],
     'border-width': [/^\d+(?:px)?$/],
     'border-style': [/^(none|solid|dashed|dotted)$/i],
@@ -87,6 +90,8 @@ const allowedStyles = {
     'box-sizing': [/^(?:border-box|content-box)$/i],
     'white-space': [/^(?:normal|nowrap|pre|pre-wrap|pre-line|break-spaces)$/i],
     'table-layout': [/^auto$/i],
+    'border-collapse': [/^(collapse|separate)$/i],
+    'border-spacing': [new RegExp(`^${spacingLength}(?:\\s+${spacingLength})?$`, 'i')],
     'vertical-align': [/^(top|middle|bottom|baseline)$/i]
   }
 };
@@ -129,7 +134,17 @@ export function sanitizeMailHtml(value, options = {}) {
     maxLength = MAX_HTML_BYTES
   } = options;
 
-  const source = String(value).slice(0, maxLength);
+  let source = String(value).slice(0, maxLength);
+  if (/<style\b/i.test(source)) {
+    try {
+      // Inline embedded template CSS before removing styles and class names.
+      // The synchronous client API never fetches external stylesheets or images.
+      source = juice(source, {
+        applyAttributesTableElements: false, applyWidthAttributes: false, applyHeightAttributes: false,
+        preserveMediaQueries: false, preserveFontFaces: false, preserveKeyFrames: false, preservePseudos: false
+      });
+    } catch { /* Malformed templates still pass through the HTML/CSS allowlists. */ }
+  }
 
   return sanitizeHtml(source, {
     allowedTags,
@@ -143,6 +158,10 @@ export function sanitizeMailHtml(value, options = {}) {
     nonTextTags: ['script', 'style', 'textarea', 'option', 'xmp', 'title'],
     transformTags: {
       ...(forDisplay ? { '*': (tagName, { class: _class, ...attribs }) => ({ tagName, attribs }) } : {}),
+      // Keep document backgrounds and spacing inside the email rather than
+      // dropping their wrappers or applying them to the application document.
+      html: (_tagName, attribs) => ({ tagName: 'div', attribs }),
+      body: (_tagName, attribs) => ({ tagName: 'div', attribs }),
       div: (tagName, { 'data-blocked-background': blocked, ...attribs }) => {
         const remote = blockRemoteImages && (inlineBackgroundUrl(attribs.style) || webImageUrl(blocked));
         if (remote) {

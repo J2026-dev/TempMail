@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import { config } from '../src/config.js';
 import { pool } from '../src/db.js';
 import { collectRemoteImageUrls, renderMailHtml } from '../src/mail/html.js';
@@ -10,6 +11,41 @@ import { TelegramService } from '../src/telegram.js';
 import { sanitizeStaticSvg } from '../src/mail/static-svg.js';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jIJcAAAAASUVORK5CYII=', 'base64');
+const invoice = readFileSync(new URL('./fixtures/invoice.html', import.meta.url), 'utf8');
+
+test('invoice templates keep a continuous card background, spacing and border after sanitization', () => {
+  for (const source of [invoice, cleanHtml(invoice)]) {
+    const rendered = renderMailHtml(source, [], () => '');
+    assert.match(rendered, /<div style="margin:0;background:#f5f5f5;color:#000;font-family:Arial, sans-serif">/);
+    assert.match(rendered, /background-color:#fff;border-top:10px solid #f6821f/);
+    assert.match(rendered, /<div style="padding:40px">/);
+    assert.match(rendered, /<p style="margin:24px 0">/);
+    assert.match(rendered, /background:#ff6633.*padding:10px 28px/);
+    assert.doesNotMatch(rendered, /<style|<body|<html|class=|Invoice notification/);
+  }
+});
+
+test('embedded template CSS remains confined to safe inline styles and images stay blocked', () => {
+  const rendered = renderMailHtml(`<style>
+    @import url(https://external.example/style.css);
+    body { position:fixed; background-image:url(https://external.example/background); }
+    .content { color:#123456; position:fixed; z-index:9999; }
+    .content a { background:url(https://external.example/track); }
+    @font-face { font-family:External; src:url(https://external.example/font); }
+  </style><body><div class="content" onclick="alert(1)"><a href="javascript:alert(1)">Read</a>
+  <img src="https://images.example/logo.png"></div><script>alert(1)</script></body>`, [], () => '');
+  assert.match(rendered, /color:#123456/);
+  assert.match(rendered, /data-blocked-src=/);
+  assert.doesNotMatch(rendered, /<style|<script|onclick|javascript:|position:|z-index|url\(|external\.example|\ssrc=/);
+});
+
+test('previously stored invoice layouts recover embedded CSS from original MIME', async () => {
+  const raw = `MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n${invoice}`;
+  const stored = '<div><p>Invoice with lost background</p></div>';
+  const recovered = await recoverMailHtml(stored, raw, { mailHtmlLayoutVersion: 3 });
+  assert.match(renderMailHtml(recovered, [], () => ''), /background-color:#fff;border-top:10px solid #f6821f/);
+  assert.equal(await recoverMailHtml(stored, raw, { mailHtmlLayoutVersion: 4 }), stored);
+});
 
 test('legacy HTTP images remain inert in email HTML and get a session-bound HTTPS-site path', (t) => {
   t.mock.method(Date, 'now', () => 1_000);
@@ -65,7 +101,7 @@ test('historical newsletters recover card spacing, backgrounds and contrast in t
     }
     assert.doesNotMatch(rendered, /class="btn"|background-image:|images\.example/);
   }
-  assert.equal(await recoverMailHtml(stored, raw, { mailHtmlLayoutVersion: 3 }), stored);
+  assert.equal(await recoverMailHtml(stored, raw, { mailHtmlLayoutVersion: 4 }), stored);
   assert.equal(await recoverMailHtml(stored, 'x'.repeat(8 * 1024 * 1024 + 1), {}), stored);
   const unsigned = renderMailHtml(original, [], () => '');
   assert.match(unsigned, /data-blocked-background="unavailable"/);

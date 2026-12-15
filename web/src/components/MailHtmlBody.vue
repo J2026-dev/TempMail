@@ -119,7 +119,7 @@ function onImageError(event) {
 .mail-html-content :deep(.mail-decoration) { display: block; width: 100%; height: auto; }
 .mail-html-content :deep(img) { max-width: 100%; height: auto; }
 .mail-html-content :deep(a) { color: var(--primary); text-decoration: underline; }
-.mail-html-content :deep(table) { max-width: 100%; border-collapse: collapse; }
+.mail-html-content :deep(table) { max-width: 100%; }
 .mail-html-content :deep(th), .mail-html-content :deep(td) { overflow-wrap: normal; }
 .mail-html-content :deep(.mail-image-placeholder) { display: inline-block; padding: 4px 7px; border: 1px dashed var(--line); border-radius: 5px; color: var(--muted); background: var(--surface-2); font-size: 11px; }
 </style>
