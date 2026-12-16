@@ -1,0 +1,968 @@
+/* ============================================================================
+ * Miuix Theme Overlay for TempMail — Applied to ALL routes EXCEPT '/' (Home)
+ * Activated via html[data-miuix="true"] so LandingView remains 100% untouched.
+ * Uses html[data-miuix="true"] #app selectors to cleanly beat Vue scoped CSS.
+ * Design system synced with cloudflare_temp_email_miuix_frontend.
+ * ============================================================================ */
+
+:root[data-miuix="true"] {
+  /* Miuix Crisp Light Palette */
+  --bg: #f5f6f8;
+  --surface: #ffffff;
+  --surface-2: #f8f9fb;
+  --surface-3: #eef0f4;
+  --ink: #111827;
+  --ink-soft: #374151;
+  --muted: #6b7280;
+  --faint: #9ca3af;
+  --line: #e7e9ee;
+  --line-soft: #eceef2;
+  --primary: #2563eb;
+  --primary-strong: #1d4ed8;
+  --primary-soft: #edf4ff;
+  --on-primary: #ffffff;
+  --blue: #2563eb;
+  --blue-soft: #edf4ff;
+  --coral: #dc2626;
+  --coral-soft: #fef2f2;
+  --amber: #b45309;
+  --amber-soft: #fef9c3;
+
+  --miuix-dark-cta: #1d2432;
+  --miuix-active-bg: #e6e9ef;
+  --miuix-list-bg: #ffffff;
+  --miuix-success: #15803d;
+  --miuix-success-soft: #ecfdf3;
+  --miuix-dimming: rgba(15, 23, 42, 0.36);
+
+  /* Radii & Spacing */
+  --radius: 14px;
+  --radius-sm: 10px;
+  --control-height: 40px;
+  --panel-padding: 22px;
+  --panel-gap: 16px;
+  --bar-height: 56px;
+  --focus-ring: 0 0 0 3px rgba(37, 99, 235, 0.16);
+  --shadow-tight: 0 8px 24px rgba(15, 23, 42, 0.08);
+  --shadow: 0 24px 60px rgba(15, 23, 42, 0.2);
+
+  /* Typography */
+  --miuix-font-misans: "MiSans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --miuix-font-system: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --sans: var(--miuix-font-misans);
+  --font-caption: 12.5px;
+  --font-control: 13.5px;
+  --font-label: 14.5px;
+  --font-body: 15px;
+  --font-title: 22px;
+}
+
+:root[data-miuix="true"][data-theme="dark"] {
+  /* Miuix Crisp Dark OLED-Slate Palette */
+  --bg: #0d0e12;
+  --surface: #1b1d24;
+  --surface-2: #16171d;
+  --surface-3: #232630;
+  --ink: #f3f4f6;
+  --ink-soft: #d1d5db;
+  --muted: #9ca3af;
+  --faint: #6b7280;
+  --line: #252833;
+  --line-soft: #20232d;
+  --primary: #3b82f6;
+  --primary-strong: #60a5fa;
+  --primary-soft: rgba(59, 130, 246, 0.16);
+  --on-primary: #ffffff;
+  --blue: #3b82f6;
+  --blue-soft: rgba(59, 130, 246, 0.16);
+  --coral: #f87171;
+  --coral-soft: rgba(239, 68, 68, 0.14);
+  --amber: #fbbf24;
+  --amber-soft: rgba(245, 158, 11, 0.16);
+
+  --miuix-dark-cta: #2f6fec;
+  --miuix-active-bg: #252936;
+  --miuix-list-bg: #13141a;
+  --miuix-success: #4ade80;
+  --miuix-success-soft: rgba(34, 197, 94, 0.14);
+  --miuix-dimming: rgba(0, 0, 0, 0.65);
+
+  --focus-ring: 0 0 0 3px rgba(59, 130, 246, 0.24);
+  --shadow-tight: 0 10px 28px rgba(0, 0, 0, 0.45);
+  --shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+
+/* Thin Miuix Scrollbars */
+html[data-miuix="true"] ::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+html[data-miuix="true"] ::-webkit-scrollbar-track {
+  background: transparent;
+}
+html[data-miuix="true"] ::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--faint) 45%, transparent);
+  border-radius: 999px;
+}
+html[data-miuix="true"] ::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--muted) 65%, transparent);
+}
+
+/* Base Workspace Proportions */
+html[data-miuix="true"] #app .workspace-page {
+  --bar-height: 56px;
+  --sidebar-width: 244px;
+  --sidebar-padding: 12px;
+}
+@media (max-width: 1080px) {
+  html[data-miuix="true"] #app .workspace-page {
+    --sidebar-width: 232px;
+    --sidebar-padding: 10px;
+  }
+}
+
+/* ============================================================================
+ * Shared Controls: Buttons, Inputs, Cards, Tables, Badges, Tabs, Modals
+ * ============================================================================ */
+
+html[data-miuix="true"] body .post-ui .btn {
+  min-height: 38px;
+  padding: 0 16px;
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, transform 0.12s ease;
+}
+html[data-miuix="true"] body .post-ui .btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+html[data-miuix="true"] body .post-ui .btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--line);
+  color: var(--ink);
+}
+html[data-miuix="true"] body .post-ui .btn.primary {
+  background: var(--miuix-dark-cta);
+  border-color: transparent;
+  color: #ffffff;
+}
+html[data-miuix="true"] body .post-ui .btn.primary:hover:not(:disabled) {
+  background: var(--miuix-dark-cta);
+  border-color: transparent;
+  color: #ffffff;
+  opacity: 0.92;
+}
+html[data-miuix="true"] body .post-ui .btn.dark {
+  background: var(--miuix-dark-cta);
+  border-color: transparent;
+  color: #ffffff;
+}
+html[data-miuix="true"] body .post-ui .btn.dark:hover:not(:disabled) {
+  opacity: 0.92;
+  color: #ffffff;
+}
+html[data-miuix="true"] body .post-ui .btn.danger {
+  border-color: transparent;
+  background: var(--coral-soft);
+  color: var(--coral);
+}
+html[data-miuix="true"] body .post-ui .btn.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--coral-soft) 75%, var(--coral) 12%);
+  border-color: transparent;
+  color: var(--coral);
+}
+html[data-miuix="true"] body .post-ui .btn.ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-soft);
+}
+html[data-miuix="true"] body .post-ui .btn.ghost:hover:not(:disabled) {
+  background: var(--surface-3);
+  color: var(--ink);
+}
+html[data-miuix="true"] body .post-ui .btn.sm {
+  min-height: 34px;
+  padding: 0 12px;
+  font-size: 13.5px;
+  border-radius: 9px;
+}
+
+html[data-miuix="true"] body .post-ui .icon-button {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-soft);
+}
+html[data-miuix="true"] body .post-ui .icon-button:hover:not(:disabled) {
+  background: var(--surface-3);
+  color: var(--ink);
+  border-color: transparent;
+}
+
+html[data-miuix="true"] body .post-ui .input,
+html[data-miuix="true"] body .post-ui .select,
+html[data-miuix="true"] body .post-ui .textarea {
+  min-height: 40px;
+  padding: 9px 13px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 14.5px;
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+html[data-miuix="true"] body .post-ui .input:focus,
+html[data-miuix="true"] body .post-ui .select:focus,
+html[data-miuix="true"] body .post-ui .textarea:focus {
+  border-color: var(--primary);
+  background: var(--surface);
+  box-shadow: var(--focus-ring);
+}
+html[data-miuix="true"] body .post-ui .themed-select {
+  border-color: var(--line);
+  border-radius: 10px;
+  background-color: var(--bg);
+}
+html[data-miuix="true"] body .post-ui .themed-select:focus-within {
+  border-color: var(--primary);
+  background-color: var(--surface);
+}
+html[data-miuix="true"] body .themed-select-menu {
+  border-radius: 13px;
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-tight);
+  font-family: var(--miuix-font-misans);
+  padding: 6px;
+}
+html[data-miuix="true"] body .themed-select-menu .themed-select-option {
+  border-radius: 8px;
+  font-size: 14px;
+}
+html[data-miuix="true"] body .themed-select-menu .themed-select-option[data-active="true"] {
+  background: var(--miuix-active-bg);
+  color: var(--ink);
+}
+html[data-miuix="true"] body .themed-select-menu .themed-select-option[aria-selected="true"] {
+  color: var(--primary);
+}
+
+html[data-miuix="true"] body .post-ui .field > label,
+html[data-miuix="true"] body .post-ui .field-label {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--muted);
+}
+
+html[data-miuix="true"] #app .card {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+html[data-miuix="true"][data-theme="dark"] #app .card {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+html[data-miuix="true"] #app .soft-card {
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+html[data-miuix="true"] #app .panel-head {
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--line-soft);
+}
+html[data-miuix="true"] #app .panel-head h2,
+html[data-miuix="true"] #app .panel-head h3 {
+  font-size: 17px;
+  font-weight: 700;
+}
+html[data-miuix="true"] #app .panel-body {
+  padding: 22px 24px;
+}
+
+/* Clean Pill Badges */
+html[data-miuix="true"] body .pill {
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  background: var(--surface-3);
+  color: var(--muted);
+}
+html[data-miuix="true"] body .pill.green {
+  background: var(--miuix-success-soft);
+  color: var(--miuix-success);
+}
+html[data-miuix="true"] body .pill.blue {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+html[data-miuix="true"] body .pill.red {
+  background: var(--coral-soft);
+  color: var(--coral);
+}
+html[data-miuix="true"] body .pill.amber {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+/* Segmented Tabs */
+html[data-miuix="true"] #app .tabs {
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  gap: 2px;
+}
+html[data-miuix="true"] #app .tabs button {
+  padding: 5px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+}
+html[data-miuix="true"] #app .tabs button.active {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+/* Crisp Miuix Data Tables */
+html[data-miuix="true"] #app .data-table {
+  font-size: 14px;
+}
+html[data-miuix="true"] #app .data-table th {
+  padding: 13px 16px;
+  background: transparent;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--muted);
+}
+html[data-miuix="true"] #app .data-table td {
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--line-soft);
+}
+html[data-miuix="true"] #app .data-table tbody tr:hover {
+  background: var(--bg);
+}
+
+/* Alerts */
+html[data-miuix="true"] body .alert {
+  border-radius: 10px;
+  border-color: var(--line-soft);
+  font-size: 13.5px;
+  padding: 12px 15px;
+}
+html[data-miuix="true"] body .alert.success {
+  border-left-color: var(--miuix-success);
+  background: var(--miuix-success-soft);
+  color: var(--miuix-success);
+}
+
+/* Modals (Teleported to body, inherits html[data-miuix="true"]) */
+html[data-miuix="true"] body > .modal-backdrop {
+  background: var(--miuix-dimming);
+  backdrop-filter: blur(6px);
+}
+html[data-miuix="true"] body > .modal-backdrop .modal-panel {
+  border-radius: 22px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  font-family: var(--miuix-font-misans);
+}
+html[data-miuix="true"] body > .modal-backdrop .modal-head {
+  padding: 20px 24px 16px;
+  border-bottom: 1px solid var(--line-soft);
+}
+html[data-miuix="true"] body > .modal-backdrop .modal-head h2 {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+html[data-miuix="true"] body > .modal-backdrop .modal-body {
+  padding: 20px 24px;
+}
+html[data-miuix="true"] body > .modal-backdrop .modal-foot {
+  padding: 14px 24px;
+  background: var(--surface-2);
+  border-top: 1px solid var(--line-soft);
+}
+
+/* Floating Pill Toasts */
+html[data-miuix="true"] #app .toast-stack {
+  left: 50%;
+  right: auto;
+  bottom: 24px;
+  transform: translateX(-50%);
+  justify-items: center;
+}
+html[data-miuix="true"] #app .toast-item {
+  border: 0;
+  border-radius: 999px;
+  padding: 9px 18px;
+  background: var(--ink);
+  color: var(--surface);
+  box-shadow: var(--shadow-tight);
+  font-family: var(--miuix-font-misans);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+html[data-miuix="true"] #app .toast-item.is-error {
+  background: var(--coral);
+  color: #ffffff;
+}
+
+/* Remove harsh monospace from non-code addresses/numbers; keep tabular numerals */
+html[data-miuix="true"] body .mono {
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
+}
+html[data-miuix="true"] body .code-block,
+html[data-miuix="true"] body pre.code-block,
+html[data-miuix="true"] body code.mono {
+  font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ============================================================================
+ * Header (PostHeader on /login, /unlock, /setup, and compact sidebar header)
+ * ============================================================================ */
+
+html[data-miuix="true"] #app .post-header {
+  font-family: var(--miuix-font-misans);
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+html[data-miuix="true"] #app .post-header.compact {
+  background: transparent;
+  border-bottom: 0;
+}
+html[data-miuix="true"] #app .post-header .post-wordmark {
+  font-size: 18px;
+  letter-spacing: -0.02em;
+}
+html[data-miuix="true"] #app .post-header .post-wordmark svg {
+  color: var(--miuix-dark-cta);
+  width: 26px;
+}
+html[data-miuix="true"][data-theme="dark"] #app .post-header .post-wordmark svg {
+  color: var(--primary);
+}
+
+/* ============================================================================
+ * 3-Pane Mail Workspace (MailView.vue)
+ * ============================================================================ */
+
+html[data-miuix="true"] #app .mail-shell {
+  grid-template-columns: var(--sidebar-width) clamp(336px, 27vw, 390px) minmax(0, 1fr);
+  background: var(--surface);
+}
+@media (max-width: 1080px) {
+  html[data-miuix="true"] #app .mail-shell {
+    grid-template-columns: var(--sidebar-width) 310px minmax(0, 1fr);
+  }
+}
+@media (max-width: 900px) {
+  html[data-miuix="true"] #app .mail-shell {
+    grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+  }
+}
+@media (max-width: 680px) {
+  html[data-miuix="true"] #app .mail-shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Left Rail: MiSans + Miuix soft sidebar */
+html[data-miuix="true"] #app .mail-sidebar {
+  font-family: var(--miuix-font-misans);
+  background: var(--surface-2);
+  border-right: 1px solid var(--line);
+  padding-inline: 12px;
+}
+
+html[data-miuix="true"] #app .mail-sidebar .mailbox-current {
+  padding-bottom: 13px;
+  border-bottom: 1px solid var(--line-soft);
+  margin-bottom: 12px;
+}
+
+html[data-miuix="true"] #app .mailbox-switcher .switcher-toggle,
+html[data-miuix="true"] #app .mailbox-switcher .copy-mailbox {
+  min-height: 38px;
+  height: 38px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-family: var(--miuix-font-misans);
+  font-size: 13.5px;
+  font-weight: 500;
+}
+html[data-miuix="true"] #app .mailbox-switcher .copy-mailbox {
+  width: 38px;
+}
+html[data-miuix="true"] #app .mailbox-switcher .switcher-toggle:hover,
+html[data-miuix="true"] #app .mailbox-switcher .switcher-toggle[aria-expanded="true"],
+html[data-miuix="true"] #app .mailbox-switcher .copy-mailbox:hover {
+  border-color: var(--primary);
+  background: var(--surface);
+  color: var(--ink);
+}
+html[data-miuix="true"] #app .mailbox-switcher .mailbox-stack {
+  border-radius: 13px;
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-tight);
+  padding: 5px;
+  gap: 2px;
+}
+html[data-miuix="true"] #app .mailbox-switcher .mailbox-item {
+  border: 0;
+  border-radius: 9px;
+  padding: 8px 10px;
+  font-size: 13.5px;
+}
+html[data-miuix="true"] #app .mailbox-switcher .mailbox-item + .mailbox-item {
+  border-top: 0;
+}
+html[data-miuix="true"] #app .mailbox-switcher .mailbox-item:hover {
+  background: var(--surface-3);
+  color: var(--ink);
+}
+html[data-miuix="true"] #app .mailbox-switcher .mailbox-item[aria-pressed="true"] {
+  background: var(--miuix-active-bg);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+/* Primary Compose CTA */
+html[data-miuix="true"] #app .mail-sidebar .compose-button {
+  min-height: 42px;
+  border-radius: 11px;
+  font-size: 14.5px;
+  font-weight: 600;
+  background: var(--miuix-dark-cta);
+  border-color: transparent;
+  color: #ffffff;
+}
+html[data-miuix="true"] #app .mail-sidebar .compose-button:hover:not(:disabled) {
+  opacity: 0.92;
+  background: var(--miuix-dark-cta);
+  color: #ffffff;
+}
+
+html[data-miuix="true"] #app .mail-sidebar .sidebar-heading {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  margin: 14px 10px 6px;
+}
+
+html[data-miuix="true"] #app .mail-shell .folder-nav button,
+html[data-miuix="true"] #app .mail-shell .sidebar-link {
+  min-height: 40px;
+  padding: 0 12px;
+  border-radius: 10px;
+  font-size: 14.5px;
+  font-weight: 500;
+  color: var(--ink-soft);
+  transition: background 0.14s ease, color 0.14s ease;
+}
+html[data-miuix="true"] #app .mail-shell .folder-nav button:hover,
+html[data-miuix="true"] #app .mail-shell .sidebar-link:hover {
+  background: var(--surface-3);
+  color: var(--ink);
+}
+html[data-miuix="true"] #app .mail-shell .folder-nav .active {
+  background: var(--miuix-active-bg);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: none;
+}
+html[data-miuix="true"] #app .mail-shell .folder-nav .active svg {
+  color: var(--ink);
+}
+html[data-miuix="true"] #app .mail-shell .folder-nav b {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  color: var(--muted);
+}
+html[data-miuix="true"] #app .mail-shell .folder-nav .active b {
+  background: var(--surface);
+  color: var(--ink);
+}
+
+/* Middle Mail List Column: MiSans chrome header + Native crisp system font list */
+html[data-miuix="true"] #app .message-panel {
+  background: var(--miuix-list-bg);
+  border-right: 1px solid var(--line);
+}
+html[data-miuix="true"] #app .search-strip,
+html[data-miuix="true"] #app .list-head,
+html[data-miuix="true"] #app .bulk-bar,
+html[data-miuix="true"] #app .pagination {
+  font-family: var(--miuix-font-misans);
+}
+html[data-miuix="true"] #app .search-strip {
+  height: 56px;
+  padding-inline: 14px;
+  border-bottom: 1px solid var(--line-soft);
+}
+html[data-miuix="true"] #app .search-bar {
+  height: 36px;
+  border-radius: 9px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+html[data-miuix="true"] #app .search-bar:focus-within {
+  background: var(--surface);
+  border-color: var(--primary);
+}
+html[data-miuix="true"] #app .search-bar input {
+  font-size: 14px;
+}
+html[data-miuix="true"] #app .search-bar button {
+  width: 34px;
+  height: 34px;
+}
+
+html[data-miuix="true"] #app .list-head,
+html[data-miuix="true"] #app .bulk-bar {
+  min-height: 50px;
+  padding-inline: 14px;
+}
+html[data-miuix="true"] #app .list-head h1 {
+  font-size: 17.5px;
+  font-weight: 700;
+}
+
+/* List Rows: Clean Native System Sans */
+html[data-miuix="true"] #app .message-list {
+  font-family: var(--miuix-font-system);
+}
+html[data-miuix="true"] #app .message-row {
+  border-bottom: 1px solid var(--line-soft);
+  transition: background 0.14s ease;
+}
+html[data-miuix="true"] #app .message-row:hover {
+  background: var(--bg);
+}
+html[data-miuix="true"] #app .message-row.active,
+html[data-miuix="true"] #app .message-row.checked {
+  background: var(--miuix-active-bg);
+}
+html[data-miuix="true"] #app .message-row.active::before {
+  width: 3px;
+  background: var(--primary);
+}
+html[data-miuix="true"] #app .mail-shell .message-row-main {
+  padding: 12px 15px;
+  gap: 4px;
+}
+html[data-miuix="true"] #app .mail-shell .row-check + .message-row-main {
+  padding-left: 0;
+}
+html[data-miuix="true"] #app .message-subject {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+html[data-miuix="true"] #app .active .message-subject {
+  color: var(--ink);
+}
+html[data-miuix="true"] #app .message-sender {
+  font-size: 13.5px;
+  color: var(--ink-soft);
+}
+html[data-miuix="true"] #app .unread .message-sender strong {
+  color: var(--ink);
+  font-weight: 700;
+}
+html[data-miuix="true"] #app .message-row-top time {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--faint);
+}
+html[data-miuix="true"] #app .preview {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+html[data-miuix="true"] #app .code-badge {
+  border-radius: 999px;
+  padding: 1px 7px;
+  background: var(--miuix-success-soft);
+  color: var(--miuix-success);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Right Reader Pane: MiSans toolbar, Native System Sans reader header & high-contrast body */
+html[data-miuix="true"] #app .reader-panel {
+  background: var(--surface);
+}
+html[data-miuix="true"] #app .reader-head {
+  font-family: var(--miuix-font-misans);
+  background: var(--surface);
+  min-height: 56px;
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--line-soft);
+}
+html[data-miuix="true"] #app .reader-content {
+  font-family: var(--miuix-font-system);
+  padding: clamp(20px, 3vw, 30px);
+}
+html[data-miuix="true"] #app .reader-content h1 {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.38;
+  color: var(--ink);
+  margin-bottom: 16px;
+}
+html[data-miuix="true"] #app .sender-avatar {
+  width: 42px;
+  height: 42px;
+  background: var(--miuix-dark-cta);
+  color: #ffffff;
+  font-size: 16px;
+}
+html[data-miuix="true"] #app .sender-top strong {
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+html[data-miuix="true"] #app .sender-info {
+  font-size: 13.5px;
+  color: var(--muted);
+}
+
+/* Verification Code Banner: Fresh Soft Green + Left-Aligned Code */
+html[data-miuix="true"] #app .code-callout {
+  justify-content: flex-start;
+  gap: 14px;
+  padding: 10px 15px;
+  border-radius: 10px;
+  background: var(--miuix-success-soft);
+  color: var(--miuix-success);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+html[data-miuix="true"] #app .code-callout div {
+  flex: 0 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+html[data-miuix="true"] #app .code-callout strong {
+  display: inline-block;
+  margin-top: 0;
+  color: var(--miuix-success);
+  font-size: 17px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.06em;
+}
+html[data-miuix="true"] #app .code-callout .btn {
+  min-height: 32px;
+  padding: 0 12px;
+  font-size: 13px;
+  color: var(--miuix-success);
+  border-color: currentColor;
+  background: var(--surface);
+}
+html[data-miuix="true"] #app .code-callout .btn:hover {
+  background: var(--miuix-success);
+  color: #ffffff;
+  border-color: var(--miuix-success);
+}
+
+/* High-Contrast Deep Ink Mail Body */
+html[data-miuix="true"] #app .mail-html,
+html[data-miuix="true"] #app .mail-text,
+html[data-miuix="true"] #app .mail-plain-content {
+  color: var(--ink);
+  font-size: 15px;
+  line-height: 1.72;
+  -webkit-font-smoothing: auto;
+}
+html[data-miuix="true"] #app .reader-footer {
+  font-family: var(--miuix-font-misans);
+}
+
+/* ============================================================================
+ * Console Frame (SettingsView & AdminView — Unified Miuix Console Aesthetic)
+ * ============================================================================ */
+
+html[data-miuix="true"] #app .console-sidebar {
+  font-family: var(--miuix-font-misans);
+  background: var(--surface-2);
+  border-right: 1px solid var(--line);
+  padding-inline: 12px;
+}
+html[data-miuix="true"] #app .console-sidebar .back-link {
+  min-height: 40px;
+  border-radius: 11px;
+  background: var(--miuix-dark-cta);
+  border-color: transparent;
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 600;
+}
+html[data-miuix="true"] #app .console-sidebar .back-link:hover {
+  opacity: 0.92;
+  background: var(--miuix-dark-cta);
+  color: #ffffff;
+}
+html[data-miuix="true"] #app .console-sidebar .area-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  margin: 16px 10px 6px;
+}
+html[data-miuix="true"] #app .console-nav > :is(a, button) {
+  min-height: 40px;
+  padding: 0 12px;
+  border-radius: 10px;
+  font-size: 14.5px;
+  font-weight: 500;
+  color: var(--ink-soft);
+}
+html[data-miuix="true"] #app .console-nav > :is(a, button):hover {
+  background: var(--surface-3);
+  color: var(--ink);
+}
+html[data-miuix="true"] #app .console-nav > :is(a, button).active {
+  background: var(--miuix-active-bg);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: none;
+}
+html[data-miuix="true"] #app .console-sidebar footer a {
+  min-height: 38px;
+  padding: 0 12px;
+  border-radius: 10px;
+  font-size: 14px;
+}
+html[data-miuix="true"] #app .console-sidebar footer a:hover {
+  background: var(--surface-3);
+  color: var(--ink);
+}
+
+html[data-miuix="true"] #app .console-head {
+  font-family: var(--miuix-font-misans);
+  min-height: 56px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+html[data-miuix="true"] #app .console-head h1 {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+html[data-miuix="true"] #app .console-scroll {
+  background: var(--bg);
+}
+html[data-miuix="true"] #app .console-body {
+  font-family: var(--miuix-font-misans);
+  max-width: 1200px;
+  padding: 26px 32px 48px;
+}
+
+/* Admin Stat Cards & Switches */
+html[data-miuix="true"] #app .stat-card {
+  padding: 20px 22px;
+  border-radius: var(--radius);
+}
+html[data-miuix="true"] #app .stat-card > span {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+html[data-miuix="true"] #app .stat-card > strong {
+  color: var(--ink);
+  font-size: clamp(26px, 2.2vw, 32px);
+}
+html[data-miuix="true"] #app .switch {
+  width: 42px;
+  height: 24px;
+}
+html[data-miuix="true"] #app .switch::after {
+  width: 18px;
+  height: 18px;
+  margin: 2px;
+  background: #ffffff;
+}
+html[data-miuix="true"] #app .switch:checked::after {
+  transform: translateX(18px);
+}
+
+/* ============================================================================
+ * Access & Setup Pages (/login, /unlock, /setup)
+ * ============================================================================ */
+
+html[data-miuix="true"] #app .access-page,
+html[data-miuix="true"] #app .setup-page {
+  font-family: var(--miuix-font-misans);
+  background: var(--bg);
+}
+html[data-miuix="true"] #app .access-panel {
+  border-radius: 22px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow-tight);
+}
+html[data-miuix="true"] #app .access-panel h1 {
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+html[data-miuix="true"] #app .auth-switch {
+  border-radius: 11px;
+  padding: 4px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+html[data-miuix="true"] #app .auth-switch button {
+  min-height: 38px;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 600;
+}
+html[data-miuix="true"] #app .auth-switch button.active {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+html[data-miuix="true"] #app .setup-progress-card,
+html[data-miuix="true"] #app .setup-step,
+html[data-miuix="true"] #app .setup-gate {
+  border-radius: var(--radius);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+html[data-miuix="true"] #app .setup-hero h1 {
+  font-weight: 700;
+  letter-spacing: -0.025em;
+}
+
+@media (max-width: 680px) {
+  html[data-miuix="true"] #app .console-body {
+    padding: 16px 14px 36px;
+  }
+}
