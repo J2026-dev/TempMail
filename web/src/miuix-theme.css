@@ -227,6 +227,7 @@ html[data-miuix="true"] body .post-ui .textarea:focus {
 }
 html[data-miuix="true"] body .post-ui .themed-select {
   min-height: var(--control-height);
+  padding: 0;
   border-color: var(--line);
   border-radius: 10px;
   background-color: var(--bg);
