@@ -226,9 +226,16 @@ html[data-miuix="true"] body .post-ui .textarea:focus {
   box-shadow: var(--focus-ring);
 }
 html[data-miuix="true"] body .post-ui .themed-select {
+  min-height: var(--control-height);
   border-color: var(--line);
   border-radius: 10px;
   background-color: var(--bg);
+}
+html[data-miuix="true"] body .post-ui .themed-select-trigger {
+  min-height: calc(var(--control-height) - 2px);
+  padding: 8px 13px;
+  font-size: var(--font-body);
+  line-height: 1.4;
 }
 html[data-miuix="true"] body .post-ui .themed-select:focus-within {
   border-color: var(--primary);
