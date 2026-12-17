@@ -81,12 +81,14 @@ nav a:hover, .admin-link:hover { color: var(--primary); }
 .post-actions .nav-toggle, .nav-dismiss { display: none; }
 .landing-header { background: color-mix(in srgb, var(--bg) 86%, transparent); border-color: transparent; }
 .landing-header .header-inner { min-height: 82px; }
-.landing-header .post-wordmark { padding: 9px 14px; border: 1px solid var(--line-soft); border-radius: 999px; background: var(--surface); box-shadow: var(--shadow-tight); }
-.landing-header nav { align-self: center; padding: 5px; gap: 4px; border: 1px solid var(--line-soft); border-radius: 999px; background: var(--surface); }
-.landing-header nav a { min-height: 38px; padding: 6px 16px; border-radius: 999px; font-size: 14px; font-weight: 600; transition: color .2s, background .2s; }
-.landing-header nav a:hover { background: var(--primary-soft); }
-.landing-header .post-actions { padding: 5px; border: 1px solid var(--line-soft); border-radius: 999px; background: var(--surface); }
-.landing-header .post-actions .btn, .landing-header .icon-button { border-radius: 999px; }
+.landing-header .post-wordmark { padding: 8px 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+.landing-header nav { align-self: center; padding: 0; gap: clamp(18px, 2.5vw, 34px); border: 0; border-radius: 0; background: transparent; }
+.landing-header nav a { min-height: 38px; padding: 6px 2px; border-radius: 0; font-size: 14px; font-weight: 600; transition: color .2s; }
+.landing-header nav a:hover { background: transparent; }
+.landing-header .post-actions { padding: 0; border: 0; border-radius: 0; background: transparent; }
+.landing-header .post-actions .btn { border-radius: 999px; }
+.landing-header .post-actions > .icon-button { border-color: transparent; border-radius: 50%; background: transparent; box-shadow: none; }
+.landing-header .post-actions > .icon-button:hover { color: var(--primary); background: var(--primary-soft); }
 .landing-header .post-actions .btn { box-shadow: var(--accent-shadow); }
 .workspace { position: sticky; top: 0; }
 .workspace .header-inner { width: var(--console-width); gap: clamp(18px, 3vw, 44px); }
@@ -110,8 +112,8 @@ nav a:hover, .admin-link:hover { color: var(--primary); }
 @media (max-width: 600px) {
   .header-inner { gap: 4px; }
   .landing-header .header-inner { min-height: 74px; }
-  .landing-header .post-wordmark { padding: 8px 10px; }
-  .landing-header .post-actions { padding: 4px; }
+  .landing-header .post-wordmark { padding: 6px 0; }
+  .landing-header .post-actions { padding: 0; }
   .post-wordmark { font-size: 19px; gap: 7px; }
   .post-wordmark svg { width: 27px; }
   .post-actions { gap: 2px; }
