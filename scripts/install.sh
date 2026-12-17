@@ -195,6 +195,15 @@ check_ports() {
 
 load_existing() {
   [[ -f "$ENV_FILE" ]] || return 0
+  # Updates reuse the existing installation settings. Loading these values
+  # before prompt() prevents a non-interactive upgrade from consuming terminal
+  # input as a new domain (for example, turning a stray '+' into WEB_DOMAIN).
+  WEB_DOMAIN="$(env_value WEB_DOMAIN)"
+  MAIL_DOMAIN="$(env_value MAIL_DOMAIN)"
+  SMTP_HOSTNAME="$(env_value SMTP_HOSTNAME)"
+  PUBLIC_IP="$(env_value PUBLIC_IP)"
+  ACME_EMAIL="$(env_value ACME_EMAIL)"
+  ADMIN_EMAIL="$(env_value ADMIN_EMAIL)"
   MASTER_KEY="$(env_value MASTER_KEY)"
   DB_PASSWORD="$(env_value DB_PASSWORD)"
   POSTGRES_ADMIN_PASSWORD="$(env_value POSTGRES_ADMIN_PASSWORD)"
@@ -203,6 +212,24 @@ load_existing() {
 
 read_install_settings() {
   local current_mail_domain current_web_domain current_smtp_hostname current_acme current_admin_email current_ip
+  if [[ "${TEMPMAIL_UPGRADE:-0}" == "1" ]]; then
+    # An upgrade must preserve the installed configuration. In particular,
+    # ignore inherited shell values such as WEB_DOMAIN=+ and validate the
+    # values stored in .env before rewriting the file with new defaults.
+    MAIL_DOMAIN="$(env_value MAIL_DOMAIN)"
+    WEB_DOMAIN="$(env_value WEB_DOMAIN)"
+    SMTP_HOSTNAME="$(env_value SMTP_HOSTNAME)"
+    PUBLIC_IP="$(env_value PUBLIC_IP)"
+    ACME_EMAIL="$(env_value ACME_EMAIL)"
+    ADMIN_EMAIL="$(env_value ADMIN_EMAIL)"
+    valid_domain "$MAIL_DOMAIN" || die "现有 .env 的邮箱域名格式无效：$MAIL_DOMAIN"
+    valid_domain "$WEB_DOMAIN" || die "现有 .env 的网页域名格式无效：$WEB_DOMAIN"
+    valid_domain "$SMTP_HOSTNAME" || die "现有 .env 的 SMTP 主机名格式无效：$SMTP_HOSTNAME"
+    [[ "$PUBLIC_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "现有 .env 的公网 IPv4 格式无效：$PUBLIC_IP"
+    valid_email "$ACME_EMAIL" || die "现有 .env 的证书通知邮箱格式无效"
+    valid_email "$ADMIN_EMAIL" || die "现有 .env 的管理员邮箱格式无效"
+    return
+  fi
   current_mail_domain="$(env_value MAIL_DOMAIN)"
   current_web_domain="$(env_value WEB_DOMAIN)"
   current_smtp_hostname="$(env_value SMTP_HOSTNAME)"

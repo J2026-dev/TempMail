@@ -13,6 +13,7 @@ printf '%s\n' "$*" >> "$MOCK_STATE/commands"
 if [[ "$1" == inspect ]]; then
   if [[ "$3" == '{{.Image}}' ]]; then printf 'sha256:current\n'
   elif [[ "$3" == '{{.State.Running}}' ]]; then [[ -f "$MOCK_STATE/running" ]] && printf 'true\n' || printf 'false\n'
+  elif [[ "$MOCK_CASE" == legacy-proxy && "$4" == tempmail-caddy ]]; then printf 'running\n'
   elif [[ -f "$MOCK_STATE/running" ]]; then
     if [[ "$MOCK_CASE" == unhealthy && "$(cat "$MOCK_STATE/version")" == target ]]; then printf 'unhealthy\n'; else printf 'healthy\n'; fi
   else printf 'exited\n'; fi
@@ -35,7 +36,9 @@ elif [[ "$1" == compose ]]; then
     touch "$MOCK_STATE/running"
   fi
 elif [[ "$1" == exec ]]; then
-  if [[ " $* " == *' pg_dump '* ]]; then
+  if [[ " $* " == *' caddy validate '* ]]; then
+    exit 0
+  elif [[ " $* " == *' pg_dump '* ]]; then
     [[ "$MOCK_CASE" != backup-fail ]] || exit 33
     printf 'current-database\n'
   elif [[ " $* " == *' pg_restore --list '* ]]; then
@@ -84,7 +87,7 @@ run_case() {
   local status=0
   PATH="$TEST_DIR/bin:$PATH" TEMPMAIL_DIR="$root" TEMPMAIL_SOURCE_DIR="$root" TEMPMAIL_UPDATE_TEST_MODE=0 \
     bash "$REPO_DIR/scripts/update.sh" rollback latest --yes > "$MOCK_STATE/output" 2>&1 || status=$?
-  if [[ "$1" == success || "$1" == legacy ]]; then
+  if [[ "$1" == success || "$1" == legacy || "$1" == legacy-proxy ]]; then
     [[ "$status" == 0 ]] || { cat "$MOCK_STATE/output"; return 1; }
     grep -qx old "$root/version-marker"
     grep -qx target "$MOCK_STATE/version"
@@ -97,12 +100,12 @@ run_case() {
   grep -qx keep "$root/backups/keep"
   if [[ "$1" == invalid-dump || "$1" == build-fail || "$1" == invalid-config ]]; then
     ! grep -q ' stop ' "$MOCK_STATE/commands"
-  elif [[ "$1" != success && "$1" != legacy ]]; then
+  elif [[ "$1" != success && "$1" != legacy && "$1" != legacy-proxy ]]; then
     grep -q 'recovery-image.yml.*up -d --no-build --pull never' "$MOCK_STATE/commands"
     grep -q '回滚失败，已恢复操作前服务' "$MOCK_STATE/output"
   fi
   if [[ "$1" == success ]]; then ! grep -q ' build ' "$MOCK_STATE/commands"; fi
-  if [[ "$1" == success || "$1" == legacy ]]; then
+  if [[ "$1" == success || "$1" == legacy || "$1" == legacy-proxy ]]; then
     grep -q '^tag tempmail-rollback:.* tempmail-app:1.0.0$' "$MOCK_STATE/commands"
   fi
   if [[ "$1" == sql-fail || "$1" == start-fail || "$1" == unhealthy ]]; then
@@ -144,7 +147,7 @@ INSTALL
   printf 'PASS automatic update failure restores saved image and service\n'
 }
 
-if [[ $# == 0 ]]; then set -- success legacy invalid-config invalid-dump build-fail backup-fail sql-fail start-fail unhealthy automatic; fi
+if [[ $# == 0 ]]; then set -- success legacy legacy-proxy invalid-config invalid-dump build-fail backup-fail sql-fail start-fail unhealthy automatic; fi
 for scenario in "$@"; do
   if [[ "$scenario" == automatic ]]; then run_automatic_case; else run_case "$scenario"; fi
 done

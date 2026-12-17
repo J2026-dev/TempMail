@@ -177,6 +177,28 @@ wait_for_app() {
   return 1
 }
 
+wait_for_caddy() {
+  local attempt state
+  for ((attempt=0; attempt<60; attempt++)); do
+    state="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' tempmail-caddy 2>/dev/null || true)"
+    [[ "$state" == "healthy" ]] && return 0
+    # Older rollback snapshots predate the Caddy healthcheck. Keep those
+    # versions usable by validating their generated config while the proxy
+    # process is running.
+    if [[ "$state" == "running" ]] && docker exec tempmail-caddy \
+      caddy validate --config /tmp/Caddyfile --adapter caddyfile >/dev/null 2>&1; then
+      return 0
+    fi
+    if [[ "$state" == unhealthy || "$state" == exited || "$state" == dead ]]; then
+      warn "Caddy 启动失败，当前状态：$state"
+      return 1
+    fi
+    sleep 3
+  done
+  warn "Caddy 未恢复就绪，当前状态：${state:-未运行}"
+  return 1
+}
+
 prepare_restore_list() {
   local dump="$1" list="$2"
   docker exec -i tempmail-db pg_restore --list < "$dump" > "$list.raw" || return 1
@@ -231,7 +253,7 @@ start_saved_version() {
   image_override "$override" "$image" || return 1
   "${COMPOSE[@]}" -f "$ROOT_DIR/docker-compose.yml" -f "$override" up -d --no-build --pull never || return 1
   wait_for_app || return 1
-  [[ "$(docker inspect -f '{{.State.Running}}' tempmail-caddy 2>/dev/null)" == "true" ]] || return 1
+  wait_for_caddy || return 1
 }
 
 perform_restore() {
@@ -316,6 +338,7 @@ restore_snapshot() {
   if ! perform_restore; then
     if recover_failed_rollback; then
       warn "回滚失败，已恢复操作前服务。失败现场：$failed_dir"
+      return 2
     else
       warn "回滚与补偿恢复均未完成；为避免使用不匹配的数据继续写入，请检查 $failed_dir 并运行 tempmail diagnose"
     fi
@@ -354,8 +377,15 @@ case "$MODE" in
       [[ "$answer" == "ROLLBACK" ]] || die "已取消"
     fi
     snapshot="$(resolve_snapshot "$target")"
-    restore_snapshot "$snapshot" || die "回滚未完成，请检查上方恢复状态"
-    exit 0
+    if restore_snapshot "$snapshot"; then
+      exit 0
+    else
+      restore_status=$?
+      if [[ "$restore_status" == 2 ]]; then
+        die "目标版本回滚失败，但已恢复操作前服务；请检查失败现场：$SNAPSHOT_ROOT"
+      fi
+      die "回滚未完成，请检查上方恢复状态"
+    fi
     ;;
   update|--update) ;;
   *)
@@ -404,12 +434,20 @@ update_source() {
 
 rollback_after_failure() {
   local reason="$1"
+  local restore_status=0
   warn "$reason"
   warn "开始自动回滚到更新前状态"
   if restore_snapshot "$SNAPSHOT_DIR"; then
     printf 'state=failed_rolled_back\nfailed_at=%s\n' "$(date -u +%Y%m%dT%H%M%SZ)" >> "$SNAPSHOT_DIR/metadata.env"
     write_checksums "$SNAPSHOT_DIR"
     die "更新失败，已自动回滚。请检查上方日志后再重试。"
+  else
+    restore_status=$?
+    if [[ "$restore_status" == 2 ]]; then
+      printf 'state=failed_rolled_back\nfailed_at=%s\n' "$(date -u +%Y%m%dT%H%M%SZ)" >> "$SNAPSHOT_DIR/metadata.env"
+      write_checksums "$SNAPSHOT_DIR" || true
+      die "更新失败，目标版本未能启动，已恢复更新前服务。失败现场：$SNAPSHOT_DIR"
+    fi
   fi
   die "更新失败且自动回滚未完成；请保留服务器现场并检查 $SNAPSHOT_DIR"
 }
@@ -419,7 +457,7 @@ if ! update_source; then
 fi
 
 log "运行安装器完成升级"
-if TEMPMAIL_DIR="$ROOT_DIR" TEMPMAIL_UPDATE_TEST_MODE="$TEST_MODE" \
+  if TEMPMAIL_DIR="$ROOT_DIR" TEMPMAIL_UPGRADE=1 TEMPMAIL_UPDATE_TEST_MODE="$TEST_MODE" \
   bash "$ROOT_DIR/scripts/install.sh"; then
   printf 'state=applied\napplied_at=%s\n' "$(date -u +%Y%m%dT%H%M%SZ)" >> "$SNAPSHOT_DIR/metadata.env"
   write_checksums "$SNAPSHOT_DIR"
