@@ -5,14 +5,16 @@ import { promisify } from 'node:util';
 import { gunzip } from 'node:zlib';
 import { DatabaseSync, constants as sqliteConstants } from 'node:sqlite';
 import { query, transaction } from '../db.js';
-import { config } from '../config.js';
+import { boundedInt, config } from '../config.js';
 import { normalizeDomain, generateDkim, encryptedDkim } from '../domains.js';
 import { hashAddressPassword } from '../security.js';
 import { getDefaultMailboxPermissions } from '../mailbox-permissions.js';
 import { parseMailMime, storeReceivedArchive, cleanHtml } from '../mail/parser.js';
 import { htmlToText } from '../mail/html.js';
 
-export const MAX_SOURCE_BYTES = Math.max(1, Math.min(1024, Number.parseInt(process.env.MAX_MIGRATION_MB, 10) || 256)) * 1024 * 1024;
+// JSON and SQL exports are materialized in memory during parsing/import. Cap
+// the configurable upload limit to the documented default to bound expansion.
+export const MAX_SOURCE_BYTES = boundedInt(process.env.MAX_MIGRATION_MB, 256, 1, 256) * 1024 * 1024;
 const MAX_SQL_CHARS = MAX_SOURCE_BYTES;
 const SOURCE_TABLES = ['address', 'raw_mails', 'sendbox'];
 const MAX_MAIL_BYTES = 32 * 1024 * 1024;

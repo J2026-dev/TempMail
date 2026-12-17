@@ -32,7 +32,10 @@ const MAX_ATTACHMENT_BYTES = config.maxUploadMb * 1024 * 1024;
 export const MAX_UPLOAD_REQUEST_BYTES = MAX_ATTACHMENT_BYTES + 2 * 1024 * 1024;
 const MAX_UPLOAD_FIELDS = 30;
 const MAX_UPLOAD_PARTS = MAX_ATTACHMENTS + MAX_UPLOAD_FIELDS + 2;
-const MAX_CONCURRENT_UPLOADS = Math.max(1, Math.min(Number(process.env.MAX_CONCURRENT_UPLOADS) || 4, 32));
+const requestedConcurrentUploads = Math.max(1, Math.min(Number(process.env.MAX_CONCURRENT_UPLOADS) || 4, 32));
+// Bound aggregate in-memory multipart payloads to roughly 120 MiB, including
+// configurations which lower the per-message limit.
+const MAX_CONCURRENT_UPLOADS = Math.min(requestedConcurrentUploads, Math.max(1, Math.floor(120 / config.maxUploadMb)));
 let activeUploads = 0;
 export function limitUploadStream(req, parser, maxBytes = MAX_UPLOAD_REQUEST_BYTES) {
   let bytes = 0;

@@ -62,9 +62,14 @@ router.post('/register', rateLimit({ windowMs: 60 * 60_000, limit: 5 }), asyncRo
   const enabled = await getSetting('registration_enabled', false);
   if (!enabled) throw new ApiError(403, '当前未开放账户注册', 'registration_disabled');
   const input = z.object({ email: z.string().email().max(320), password: z.string().min(10).max(256), displayName: z.string().max(80).optional() }).parse(req.body || {});
-  const exists = await query('SELECT 1 FROM users WHERE lower(email)=lower($1)', [input.email]);
-  if (exists.rows[0]) throw new ApiError(409, '该邮箱账户已存在', 'email_exists');
-  const { rows } = await query('INSERT INTO users (email,password_hash,display_name) VALUES ($1,$2,$3) RETURNING id,email,role', [input.email.toLowerCase(), await hashUserPassword(input.password), input.displayName || '']);
+  let rows;
+  try {
+    ({ rows } = await query('INSERT INTO users (email,password_hash,display_name) VALUES ($1,$2,$3) ON CONFLICT (lower(email)) DO NOTHING RETURNING id,email,role', [input.email.toLowerCase(), await hashUserPassword(input.password), input.displayName || '']));
+  } catch (error) {
+    if (error.code === '23505') throw new ApiError(409, '该邮箱账户已存在', 'email_exists');
+    throw error;
+  }
+  if (!rows[0]) throw new ApiError(409, '该邮箱账户已存在', 'email_exists');
   const csrf = await createSession(res, { userId: rows[0].id, req });
   sendData(res, { userId: rows[0].id, email: rows[0].email, role: rows[0].role, csrf }, 201);
 }));

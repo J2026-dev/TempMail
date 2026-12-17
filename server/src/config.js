@@ -9,6 +9,12 @@ function int(value, fallback) {
   const n = Number.parseInt(value ?? '', 10);
   return Number.isFinite(n) ? n : fallback;
 }
+export function boundedInt(value, fallback, min, max) {
+  const raw = String(value ?? '').trim();
+  const n = raw ? Number(raw) : NaN;
+  const candidate = Number.isSafeInteger(n) ? n : fallback;
+  return Math.max(min, Math.min(candidate, max));
+}
 function cleanDomain(value) {
   return String(value || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/\.$/, '');
 }
@@ -33,12 +39,17 @@ export const config = {
   adminPassword: process.env.ADMIN_PASSWORD || '',
   masterKey: process.env.MASTER_KEY || '',
   sessionTtlHours: Math.max(1, Math.min(int(process.env.SESSION_TTL_HOURS, 24 * 7), 24 * 365)),
+  // Trusting a fixed number of hops lets a client spoof X-Forwarded-For when
+  // requests can reach the app through a shorter path. If explicit proxy IPs
+  // are not configured, index.js limits trust to local/private proxy ranges.
   trustProxy: bool(process.env.TRUST_PROXY, true),
   webRoot: path.resolve(process.env.WEB_ROOT || '../web/dist'),
   backupDir: path.resolve(process.env.BACKUP_DIR || './backups'),
   migrationDir: path.resolve(process.env.MIGRATION_DIR || path.join(process.env.BACKUP_DIR || './backups', '.migration')),
   uploadDir: path.resolve(process.env.UPLOAD_DIR || './uploads'),
-  maxUploadMb: Math.max(1, Math.min(int(process.env.MAX_UPLOAD_MB, 30), 1024)),
+  // Mail uploads are retained in memory while being parsed and stored. Keep a
+  // hard cap aligned with the Agent API even if the environment asks for more.
+  maxUploadMb: boundedInt(process.env.MAX_UPLOAD_MB, 30, 1, 30),
   logLevel: process.env.LOG_LEVEL || 'info',
   smtpTlsKeyPath: process.env.SMTP_TLS_KEY_PATH || '',
   smtpTlsCertPath: process.env.SMTP_TLS_CERT_PATH || '',

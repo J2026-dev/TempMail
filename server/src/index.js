@@ -72,7 +72,7 @@ function adminNetworkGuard(req, res, next) {
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', config.trustProxy
-  ? (config.trustedProxyIps.length ? config.trustedProxyIps : 1)
+  ? (config.trustedProxyIps.length ? config.trustedProxyIps : ['loopback', 'linklocal', 'uniquelocal'])
   : false);
 app.use(securityHeaders);
 const jsonBody = express.json({ limit: '2mb' });

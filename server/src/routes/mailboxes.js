@@ -175,20 +175,35 @@ router.post('/:id/members', asyncRoute(async (req, res) => {
     email: z.string().trim().email().max(320).transform((value) => value.toLowerCase()),
     permission: z.enum(['read', 'write', 'manage']).default('read')
   }).parse(req.body || {});
-  const mailboxResult = await query('SELECT owner_user_id,address FROM mailboxes WHERE id=$1 AND deleted_at IS NULL', [req.params.id]);
-  const mailbox = mailboxResult.rows[0];
-  if (!mailbox) throw new ApiError(404, '邮箱不存在', 'not_found');
   const userResult = await query("SELECT id,email,display_name FROM users WHERE lower(email)=$1 AND status='active'", [input.email]);
   const user = userResult.rows[0];
   if (!user) throw new ApiError(404, '未找到可邀请的已启用账户', 'user_not_found');
-  if (user.id === mailbox.owner_user_id) throw new ApiError(409, '该用户已经是邮箱所有者', 'member_is_owner');
-  const countResult = await query('SELECT count(*)::int AS n FROM mailbox_members WHERE mailbox_id=$1', [req.params.id]);
-  if (countResult.rows[0].n >= 50) throw new ApiError(409, '单个邮箱最多添加 50 名成员', 'member_quota');
-  await query(
-    `INSERT INTO mailbox_members(mailbox_id,user_id,permission) VALUES($1,$2,$3)
-     ON CONFLICT(mailbox_id,user_id) DO UPDATE SET permission=EXCLUDED.permission`,
-    [req.params.id, user.id, input.permission]
-  );
+  await transaction(async (client) => {
+    // Serialize membership changes for this mailbox so concurrent invitations
+    // cannot both pass the quota check and exceed the 50-member limit.
+    const { rows: [mailbox] } = await client.query(
+      'SELECT owner_user_id FROM mailboxes WHERE id=$1 AND deleted_at IS NULL FOR UPDATE',
+      [req.params.id]
+    );
+    if (!mailbox) throw new ApiError(404, '邮箱不存在', 'not_found');
+    if (user.id === mailbox.owner_user_id) throw new ApiError(409, '该用户已经是邮箱所有者', 'member_is_owner');
+    const { rows: [existing] } = await client.query(
+      'SELECT 1 FROM mailbox_members WHERE mailbox_id=$1 AND user_id=$2',
+      [req.params.id, user.id]
+    );
+    if (!existing) {
+      const { rows: [count] } = await client.query(
+        'SELECT count(*)::int AS n FROM mailbox_members WHERE mailbox_id=$1',
+        [req.params.id]
+      );
+      if (count.n >= 50) throw new ApiError(409, '单个邮箱最多添加 50 名成员', 'member_quota');
+    }
+    await client.query(
+      `INSERT INTO mailbox_members(mailbox_id,user_id,permission) VALUES($1,$2,$3)
+       ON CONFLICT(mailbox_id,user_id) DO UPDATE SET permission=EXCLUDED.permission`,
+      [req.params.id, user.id, input.permission]
+    );
+  });
   await audit(req, 'mailbox.member.upsert', {
     targetType: 'mailbox', targetId: req.params.id,
     metadata: { memberId: user.id, memberEmail: user.email, permission: input.permission }

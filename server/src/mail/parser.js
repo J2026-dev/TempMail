@@ -162,6 +162,37 @@ export async function recoverMailHtml(html, raw, headers) {
   } catch { return html; }
 }
 
+export async function resolveMailboxes(addresses) {
+  const normalized = [...new Set(addresses.map(address => String(address || '').trim().toLowerCase()).filter(Boolean))];
+  if (!normalized.length) return new Map();
+  const { rows } = await query(
+    `WITH requested(address) AS (
+       SELECT DISTINCT lower(btrim(value)) FROM unnest($1::text[]) AS input(value) WHERE btrim(value) <> ''
+     ), candidates AS (
+       SELECT r.address AS requested_address, 1 AS priority, m.*, d.name AS domain_name, d.status AS domain_status
+         FROM requested r JOIN mailboxes m ON lower(m.address)=r.address JOIN domains d ON d.id=m.domain_id
+        WHERE m.deleted_at IS NULL AND m.disabled=false AND m.can_receive=true AND d.status='active'
+          AND (m.expires_at IS NULL OR m.expires_at>now())
+       UNION ALL
+       SELECT r.address, 2, m.*, d.name, d.status
+         FROM requested r JOIN aliases a ON lower(a.address)=r.address JOIN mailboxes m ON m.id=a.mailbox_id
+         JOIN domains d ON d.id=m.domain_id
+        WHERE a.enabled=true AND m.deleted_at IS NULL AND m.disabled=false AND m.can_receive=true AND d.status='active'
+          AND (m.expires_at IS NULL OR m.expires_at>now())
+       UNION ALL
+       SELECT r.address, 3, m.*, d.name, d.status
+         FROM requested r JOIN domains d ON lower(d.name)=regexp_replace(r.address, '^.*@', '')
+         JOIN mailboxes m ON m.id=d.catch_all_mailbox_id
+        WHERE d.status='active' AND m.deleted_at IS NULL AND m.disabled=false AND m.can_receive=true
+          AND m.domain_id=d.id AND (m.expires_at IS NULL OR m.expires_at>now())
+     )
+     SELECT DISTINCT ON (requested_address) * FROM candidates
+      ORDER BY requested_address, priority`,
+    [normalized]
+  );
+  return new Map(rows.map(({ requested_address: address, priority, ...mailbox }) => [address, { mailbox, originalAddress: address }]));
+}
+
 export async function resolveMailbox(address) {
   const normalized = String(address || '').trim().toLowerCase();
   const at = normalized.lastIndexOf('@');
@@ -293,8 +324,17 @@ export async function deliverReceivedMail(rawBuffer, recipients, envelope = {}, 
   const stored = [];
   const seen = new Set();
   const missing = [];
-  for (const recipient of new Set(recipients)) {
-    const resolved = await resolveMailbox(recipient);
+  const recipientList = [...new Set(recipients)];
+  // Keep the common one or two recipient path on the existing single-address
+  // resolver. Batch larger envelopes where one query materially reduces
+  // repeated direct, alias, and catch-all lookups.
+  const resolvedMailboxes = recipientList.length >= 3
+    ? await resolveMailboxes(recipientList)
+    : new Map(await Promise.all(recipientList.map(async (recipient) => [
+      String(recipient || '').trim().toLowerCase(), await resolveMailbox(recipient)
+    ])));
+  for (const recipient of recipientList) {
+    const resolved = resolvedMailboxes.get(String(recipient || '').trim().toLowerCase()) || null;
     if (!resolved) { missing.push(recipient); continue; }
     if (!seen.has(resolved.mailbox.id)) {
       const item = await insertReceivedMail(rawBuffer, mail, resolved.mailbox, resolved.originalAddress, null, security);

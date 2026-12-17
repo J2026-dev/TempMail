@@ -15,6 +15,17 @@ import { queryInteger } from '../query-pagination.js';
 
 const router = express.Router();
 const maxAttachmentBytes = Math.min(30, config.maxUploadMb) * 1024 * 1024;
+export function decodeBase64Attachment(value) {
+  if (typeof value !== 'string' || !value.length || value.length % 4 !== 0
+      || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
+    throw new ApiError(400, '附件 Base64 格式无效', 'invalid_attachment');
+  }
+  const data = Buffer.from(value, 'base64');
+  if (!data.length || data.toString('base64') !== value) {
+    throw new ApiError(400, '附件 Base64 格式无效', 'invalid_attachment');
+  }
+  return data;
+}
 const sendJson = express.json({ limit: Math.ceil(maxAttachmentBytes * 4 / 3) + 2 * 1024 * 1024, inflate: false });
 let activeAgentSends = 0;
 function limitAgentSends(req, res, next) {
@@ -190,7 +201,7 @@ router.post('/send', requireScope('send'), limitAgentSends, sendJson, asyncRoute
   const files = [];
   let total = 0;
   for (const item of input.attachments || []) {
-    const data = Buffer.from(item.contentBase64, 'base64');
+    const data = decodeBase64Attachment(item.contentBase64);
     if (!data.length || data.length > 15 * 1024 * 1024) throw new ApiError(413, '单个附件大小无效', 'invalid_attachment');
     total += data.length;
     if (total > maxAttachmentBytes) throw new ApiError(413, `附件总大小超过 ${maxAttachmentBytes / 1024 / 1024}MB`, 'attachments_too_large');

@@ -24,6 +24,10 @@ if [ "$MAX_UPLOAD_MB" -lt 1 ] || [ "$MAX_UPLOAD_MB" -gt 1024 ]; then
   echo "[tempmail-caddy] MAX_UPLOAD_MB 必须在 1 到 1024 之间" >&2
   exit 1
 fi
+if [ "$MAX_UPLOAD_MB" -gt 30 ]; then
+  echo "[tempmail-caddy] MAX_UPLOAD_MB=${MAX_UPLOAD_MB} 超过安全上限，自动调整为 30" >&2
+  MAX_UPLOAD_MB=30
+fi
 MAX_REQUEST_BODY_BYTES=$(((MAX_UPLOAD_MB + 2) * 1024 * 1024))
 AGENT_UPLOAD_MB=$MAX_UPLOAD_MB
 if [ "$AGENT_UPLOAD_MB" -gt 30 ]; then AGENT_UPLOAD_MB=30; fi
@@ -32,6 +36,10 @@ printf '%s' "$MAX_MIGRATION_MB" | grep -Eq '^[1-9][0-9]{0,3}$' || { echo "[tempm
 if [ "$MAX_MIGRATION_MB" -gt 1024 ]; then
   echo "[tempmail-caddy] MAX_MIGRATION_MB 必须在 1 到 1024 之间" >&2
   exit 1
+fi
+if [ "$MAX_MIGRATION_MB" -gt 256 ]; then
+  echo "[tempmail-caddy] MAX_MIGRATION_MB=${MAX_MIGRATION_MB} 超过安全上限，自动调整为 256" >&2
+  MAX_MIGRATION_MB=256
 fi
 MAX_MIGRATION_BODY_BYTES=$(((MAX_MIGRATION_MB + 2) * 1024 * 1024))
 printf '%s' "$MAX_RESTORE_MB" | grep -Eq '^[1-9][0-9]{0,4}$' || { echo "[tempmail-caddy] MAX_RESTORE_MB 格式无效" >&2; exit 1; }

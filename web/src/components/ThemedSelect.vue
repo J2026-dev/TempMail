@@ -26,14 +26,33 @@ let search = '';
 let lastKey = 0;
 
 function syncOptions() {
+  const previous = options.value;
   const items = Array.from(native.value?.options || [], option => ({
     text: option.label, value: '_value' in option ? option._value : option.value,
     disabled: option.disabled || option.parentElement?.disabled === true
   }));
-  if (items.length !== options.value.length || items.some((option, index) => {
-    const previous = options.value[index];
-    return option.text !== previous.text || !Object.is(option.value, previous.value) || option.disabled !== previous.disabled;
-  })) options.value = items;
+  const changed = items.length !== previous.length || items.some((option, index) => {
+    const old = previous[index];
+    return option.text !== old.text || !Object.is(option.value, old.value) || option.disabled !== old.disabled;
+  });
+  if (changed) {
+    options.value = items;
+    if (open.value) {
+      // Keep a valid active index, and recover when a dynamic update removes or
+      // disables it so aria-activedescendant never points to a missing option.
+      if (active.value < 0 || active.value >= items.length) {
+        const selected = items.findIndex(option => Object.is(option.value, selection.value) && !option.disabled);
+        active.value = selected >= 0 ? selected : items.findIndex(option => !option.disabled);
+      } else if (items[active.value].disabled) {
+        const nextEnabled = items.findIndex((option, index) => index > active.value && !option.disabled);
+        active.value = nextEnabled >= 0 ? nextEnabled : items.findIndex(option => !option.disabled);
+      }
+      if (active.value >= 0) reveal();
+    }
+  }
+  syncLabel();
+}
+function syncLabel() {
   label.value = attrs['aria-label'] || Array.from(native.value?.labels || [], el => el.querySelector(':scope > span')?.textContent || el.textContent).join(' ').trim();
 }
 function close() { open.value = false; }
@@ -109,11 +128,18 @@ watch(() => props.disabled, value => { if (value) close(); });
 onMounted(() => {
   syncOptions();
   observer = new MutationObserver(syncOptions);
-  observer.observe(native.value, { childList: true, subtree: true, attributes: true, characterData: true });
+  observer.observe(native.value, {
+    childList: true, subtree: true, characterData: true,
+    attributes: true, attributeFilter: ['disabled', 'label', 'value']
+  });
   document.addEventListener('pointerdown', outside, true);
   window.addEventListener('resize', close);
   window.addEventListener('scroll', scrolled, true);
 });
+// Vue may update an option's DOM properties (not attributes), especially for a
+// dynamic :value binding. MutationObserver cannot see those changes, so refresh
+// options after Vue patches this component as well. syncOptions avoids replacing
+// the reactive array when its contents are unchanged.
 onUpdated(syncOptions);
 onBeforeUnmount(() => {
   observer?.disconnect();
