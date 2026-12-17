@@ -1887,7 +1887,7 @@ onMounted(loadCurrent);
 .panel-head { align-items: flex-start; gap: 14px; }
 .panel-head > svg { flex: none; margin-top: 5px; color: var(--primary); }
 .panel-head > div { min-width: 0; }
-.inline-form .btn, .search-form .btn, .all-mail-filter-actions .btn, .catchall-controls .btn { min-height: 46px; }
+.inline-form .btn, .all-mail-filter-actions .btn, .catchall-controls .btn { min-height: 46px; }
 .panel-head h2 { margin: 0; font-size: 20px; line-height: 1.5; }
 .panel-head p { margin: 5px 0 0; color: var(--muted); font-size: var(--font-control); }
 .admin-panel-head { align-items: center; flex-wrap: wrap; }
@@ -1909,6 +1909,7 @@ onMounted(loadCurrent);
 .admin-note svg { flex: 0 0 auto; margin-top: 2px; color: var(--blue); }
 .admin-note p { margin: 0; font-size: var(--font-control); line-height: 1.6; }
 .search-form, .inline-form { display: flex; align-items: center; gap: 7px; }
+.search-form :is(.input, .btn) { box-sizing: border-box; height: 40px; min-height: 40px; }
 .search-form .input { width: min(260px, 38vw); }
 .inline-form .input { width: min(250px, 34vw); }
 .inline-form .select { flex: 0 0 136px; }
