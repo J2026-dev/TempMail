@@ -16,7 +16,7 @@ watch(() => route.fullPath, () => { open.value = false; });
 </script>
 
 <template>
-  <header class="post-header" :class="{ compact, workspace }" @keydown.esc="open = false">
+  <header class="post-header" :class="{ compact, workspace, 'landing-header': !workspace && !compact && !simple }" @keydown.esc="open = false">
     <div class="header-inner">
       <RouterLink to="/" class="post-wordmark" @click="open = false">
         <svg width="36" height="32" viewBox="0 0 36 32" fill="currentColor" aria-hidden="true">
@@ -79,6 +79,15 @@ nav a:hover, .admin-link:hover { color: var(--primary); }
 .post-actions .btn { padding-inline: 20px; white-space: nowrap; }
 .admin-link { padding: 6px; }
 .post-actions .nav-toggle, .nav-dismiss { display: none; }
+.landing-header { background: color-mix(in srgb, var(--bg) 86%, transparent); border-color: transparent; }
+.landing-header .header-inner { min-height: 82px; }
+.landing-header .post-wordmark { padding: 9px 14px; border: 1px solid var(--line-soft); border-radius: 999px; background: var(--surface); box-shadow: var(--shadow-tight); }
+.landing-header nav { align-self: center; padding: 5px; gap: 4px; border: 1px solid var(--line-soft); border-radius: 999px; background: var(--surface); }
+.landing-header nav a { min-height: 38px; padding: 6px 16px; border-radius: 999px; font-size: 14px; font-weight: 600; transition: color .2s, background .2s; }
+.landing-header nav a:hover { background: var(--primary-soft); }
+.landing-header .post-actions { padding: 5px; border: 1px solid var(--line-soft); border-radius: 999px; background: var(--surface); }
+.landing-header .post-actions .btn, .landing-header .icon-button { border-radius: 999px; }
+.landing-header .post-actions .btn { box-shadow: var(--accent-shadow); }
 .workspace { position: sticky; top: 0; }
 .workspace .header-inner { width: var(--console-width); gap: clamp(18px, 3vw, 44px); }
 .workspace nav { gap: 20px; }
@@ -90,6 +99,8 @@ nav a:hover, .admin-link:hover { color: var(--primary); }
   .workspace .header-inner { gap: 8px; }
   .header-inner { gap: 12px; }
   .post-actions .nav-toggle { display: grid; }
+  .landing-header nav { display: none; }
+  .landing-header nav.open { display: flex; align-self: auto; border-radius: 0 0 16px 16px; padding: 12px 4%; }
   nav { display: none; }
   nav.open { display: flex; position: absolute; z-index: 2; inset: 100% 0 auto; flex-direction: column; align-items: stretch; gap: 0; padding: 8px 16px 16px; background: var(--surface); border-block: 1px solid var(--line-soft); }
   nav a { min-height: 46px; padding-inline: 12px; border-radius: var(--radius-sm); }
@@ -98,6 +109,9 @@ nav a:hover, .admin-link:hover { color: var(--primary); }
 }
 @media (max-width: 600px) {
   .header-inner { gap: 4px; }
+  .landing-header .header-inner { min-height: 74px; }
+  .landing-header .post-wordmark { padding: 8px 10px; }
+  .landing-header .post-actions { padding: 4px; }
   .post-wordmark { font-size: 19px; gap: 7px; }
   .post-wordmark svg { width: 27px; }
   .post-actions { gap: 2px; }

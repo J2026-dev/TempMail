@@ -7,6 +7,7 @@ COPY web/package.json web/package.json
 RUN npm ci
 COPY server ./server
 COPY web ./web
+COPY docs/assets/theme-tokens.css ./docs/assets/theme-tokens.css
 RUN npm run build
 
 FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS production-deps

@@ -1,0 +1,60 @@
+/* Shared by the mail application and its static documentation site. */
+:root {
+  color-scheme: light;
+  --bg: #f5f7f5;
+  --surface: #fff;
+  --surface-2: #f8faf9;
+  --surface-3: #eaf0ee;
+  --ink: #1c292d;
+  --ink-soft: #405258;
+  --muted: #65757a;
+  --faint: #829095;
+  --line: #dce5e2;
+  --line-soft: #e8eeec;
+  --primary: #386a70;
+  --primary-strong: #2b555b;
+  --primary-soft: #e5f0ef;
+  --on-primary: #fff;
+  --coral: #b42332;
+  --coral-soft: #fff0f1;
+  --amber: #865710;
+  --amber-soft: #fff5df;
+  --radius: 14px;
+  --radius-sm: 8px;
+  --sans: 'Segoe UI', 'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
+  --shadow-tight: 0 8px 24px -6px #2c2d3010;
+  --shadow: 0 18px 60px -18px #263e3a20;
+  --accent-shadow: 0 8px 20px -6px #386a7030;
+  --glow-primary: #cce3de80;
+  --glow-warm: #f5e5c280;
+  --blue: #496b91;
+  --blue-soft: #eaf0f6;
+}
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #151b1d;
+  --surface: #1d2628;
+  --surface-2: #202a2c;
+  --surface-3: #2a3738;
+  --ink: #edf3f1;
+  --ink-soft: #d0ddda;
+  --muted: #a3b5b2;
+  --faint: #829491;
+  --line: #344344;
+  --line-soft: #2a3738;
+  --primary: #91c9bf;
+  --primary-strong: #b2ddd5;
+  --primary-soft: #263d3b;
+  --on-primary: #142321;
+  --coral: #f87171;
+  --coral-soft: rgba(239, 68, 68, 0.14);
+  --amber: #fbbf24;
+  --amber-soft: rgba(245, 158, 11, 0.16);
+  --shadow-tight: 0 10px 30px #0003;
+  --shadow: 0 22px 70px #0004;
+  --accent-shadow: 0 8px 20px -6px #0004;
+  --glow-primary: #91c9bf16;
+  --glow-warm: #ffc8480b;
+  --blue: #a8bfd8;
+  --blue-soft: #293642;
+}

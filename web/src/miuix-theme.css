@@ -7,32 +7,32 @@
 
 :root[data-miuix="true"] {
   /* Miuix Crisp Light Palette */
-  --bg: #f5f6f8;
+  --bg: #f5f7f5;
   --surface: #ffffff;
-  --surface-2: #f8f9fb;
-  --surface-3: #eef0f4;
-  --ink: #111827;
-  --ink-soft: #374151;
-  --muted: #6b7280;
-  --faint: #9ca3af;
-  --line: #e7e9ee;
-  --line-soft: #eceef2;
-  --primary: #2563eb;
-  --primary-strong: #1d4ed8;
-  --primary-soft: #edf4ff;
+  --surface-2: #f8faf9;
+  --surface-3: #eaf0ee;
+  --ink: #1c292d;
+  --ink-soft: #405258;
+  --muted: #65757a;
+  --faint: #829095;
+  --line: #dce5e2;
+  --line-soft: #e8eeec;
+  --primary: #386a70;
+  --primary-strong: #2b555b;
+  --primary-soft: #e5f0ef;
   --on-primary: #ffffff;
-  --blue: #2563eb;
-  --blue-soft: #edf4ff;
+  --blue: #496b91;
+  --blue-soft: #eaf0f6;
   --coral: #dc2626;
   --coral-soft: #fef2f2;
   --amber: #b45309;
   --amber-soft: #fef9c3;
 
-  --miuix-dark-cta: #1d2432;
-  --miuix-active-bg: #e6e9ef;
+  --miuix-dark-cta: #263b3e;
+  --miuix-active-bg: #e8efed;
   --miuix-list-bg: #ffffff;
-  --miuix-success: #15803d;
-  --miuix-success-soft: #ecfdf3;
+  --miuix-success: #237553;
+  --miuix-success-soft: #eaf5ef;
   --miuix-dimming: rgba(15, 23, 42, 0.36);
 
   /* Radii & Spacing */
@@ -42,9 +42,9 @@
   --panel-padding: 22px;
   --panel-gap: 16px;
   --bar-height: 56px;
-  --focus-ring: 0 0 0 3px rgba(37, 99, 235, 0.16);
-  --shadow-tight: 0 8px 24px rgba(15, 23, 42, 0.08);
-  --shadow: 0 24px 60px rgba(15, 23, 42, 0.2);
+  --focus-ring: 0 0 0 3px rgba(56, 106, 112, 0.18);
+  --shadow-tight: 0 8px 24px rgba(28, 41, 45, 0.08);
+  --shadow: 0 24px 60px rgba(28, 41, 45, 0.2);
 
   /* Typography */
   --miuix-font-misans: "MiSans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
@@ -61,35 +61,35 @@
 
 :root[data-miuix="true"][data-theme="dark"] {
   /* Miuix Crisp Dark OLED-Slate Palette */
-  --bg: #0d0e12;
-  --surface: #1b1d24;
-  --surface-2: #16171d;
-  --surface-3: #232630;
-  --ink: #f3f4f6;
-  --ink-soft: #d1d5db;
-  --muted: #9ca3af;
-  --faint: #6b7280;
-  --line: #252833;
-  --line-soft: #20232d;
-  --primary: #3b82f6;
-  --primary-strong: #60a5fa;
-  --primary-soft: rgba(59, 130, 246, 0.16);
-  --on-primary: #ffffff;
-  --blue: #3b82f6;
-  --blue-soft: rgba(59, 130, 246, 0.16);
+  --bg: #151b1d;
+  --surface: #1d2628;
+  --surface-2: #202a2c;
+  --surface-3: #2a3738;
+  --ink: #edf3f1;
+  --ink-soft: #d0ddda;
+  --muted: #a3b5b2;
+  --faint: #829491;
+  --line: #344344;
+  --line-soft: #2a3738;
+  --primary: #91c9bf;
+  --primary-strong: #b2ddd5;
+  --primary-soft: rgba(89, 151, 141, 0.19);
+  --on-primary: #142321;
+  --blue: #a8bfd8;
+  --blue-soft: rgba(89, 119, 151, 0.2);
   --coral: #f87171;
   --coral-soft: rgba(239, 68, 68, 0.14);
   --amber: #fbbf24;
   --amber-soft: rgba(245, 158, 11, 0.16);
 
-  --miuix-dark-cta: #2f6fec;
-  --miuix-active-bg: #252936;
-  --miuix-list-bg: #13141a;
-  --miuix-success: #4ade80;
-  --miuix-success-soft: rgba(34, 197, 94, 0.14);
+  --miuix-dark-cta: #386a70;
+  --miuix-active-bg: #2a3939;
+  --miuix-list-bg: #182123;
+  --miuix-success: #78c69b;
+  --miuix-success-soft: rgba(53, 134, 90, 0.18);
   --miuix-dimming: rgba(0, 0, 0, 0.65);
 
-  --focus-ring: 0 0 0 3px rgba(59, 130, 246, 0.24);
+  --focus-ring: 0 0 0 3px rgba(145, 201, 191, 0.24);
   --shadow-tight: 0 10px 28px rgba(0, 0, 0, 0.45);
   --shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
 }

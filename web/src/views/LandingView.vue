@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import {
-  ArrowRight, Check, ChevronDown, Clipboard, Inbox, LoaderCircle, RefreshCw,
+  ArrowRight, Check, ChevronDown, Clipboard, Inbox, LoaderCircle, RefreshCw, Sparkles, Clock3,
   Send, ShieldCheck
 } from 'lucide-vue-next';
 import DomainSelect from '../components/DomainSelect.vue';
@@ -25,9 +25,9 @@ const periods = [
   [1, '1 小时'], [24, '24 小时'], [72, '3 天'], [168, '7 天'], [720, '30 天'], ['permanent', '永久']
 ];
 const features = [
-  { icon: Inbox, title: '即时收信', text: '收件箱自动刷新，支持图文邮件、附件和验证码识别。' },
-  { icon: Send, title: '双向通信', text: '可写信、回复和转发，未写完的邮件可以存为草稿。' },
-  { icon: ShieldCheck, title: '自主管理', text: '邮件存放在自己的服务器上，邮箱可限时使用或永久保留。' }
+  { icon: Inbox, tone: 'primary', title: '新邮件，不错过', text: '收件箱自动刷新，图文邮件、附件和验证码都能清晰查看。' },
+  { icon: Send, tone: 'blue', title: '有来信，也有回应', text: '写信、回复、转发一站完成。还没写完的想法，留在草稿里。' },
+  { icon: ShieldCheck, tone: 'warm', title: '邮箱由你掌握', text: '为每次使用选择合适的有效期，邮件保存在自己的服务器。' }
 ];
 const address = computed(() => prefix.value && domain.value ? prefix.value + '@' + domain.value : '');
 const accountTarget = computed(() => {
@@ -86,16 +86,25 @@ async function copyCredentials() {
   <div class="landing-page">
     <section id="quick-create" class="landing-hero" aria-labelledby="create-title">
       <div class="intro">
-        <h1 id="create-title">{{ created ? '邮箱已创建' : '创建临时邮箱' }}</h1>
-        <p v-if="!created">无需注册，选好地址和有效期即可收发邮件。</p>
+        <div class="hero-eyebrow"><span><Sparkles :size="14" />给每一次连接，一个新地址</span><span class="hero-status"><i></i>随时收信</span></div>
+        <h1 id="create-title" v-if="!created">一个新邮箱，<br><span>即刻开始。</span></h1>
+        <h1 id="create-title" v-else>新邮箱，已就绪。</h1>
+        <p v-if="!created">无需注册，轻松创建临时或永久邮箱。<br class="desktop-break">收信、回复、保存重要信息，都从这里开始。</p>
         <p v-else>密码仅显示一次，请先保存地址和密码再进入收件箱。</p>
       </div>
-      <EnvelopeArt class="hero-art" />
+      <div class="hero-visual" aria-hidden="true">
+        <div class="visual-orbit"></div>
+        <div class="visual-heading"><span class="visual-dots"><i></i><i></i><i></i></span><span>你的下一封来信</span><Inbox :size="16" /></div>
+        <EnvelopeArt class="hero-art" />
+        <div class="mail-preview"><span class="preview-icon"><Inbox :size="21" /></span><div><strong>一封新邮件，已送达</strong><span>重要的消息，在这里相遇。</span></div><span class="preview-check"><Check :size="16" /></span></div>
+        <div class="visual-caption"><ShieldCheck :size="15" /><span>独立地址 · 自主选择有效期</span></div>
+      </div>
       <form v-if="!created" class="quick-form" @submit.prevent="createMailbox">
+        <div class="form-heading"><span class="form-icon"><Inbox :size="18" /></span><div><h2>创建你的邮箱</h2><p>选个地址，开启一次新的收发。</p></div><span class="form-step">01 / 开始</span></div>
         <div class="field">
           <label for="quick-prefix">邮箱地址</label>
           <div class="address-input">
-            <input id="quick-prefix" v-model="prefix" class="input" maxlength="64" placeholder="输入前缀，留空随机生成" autocomplete="off" aria-describedby="address-preview">
+            <input id="quick-prefix" v-model="prefix" class="input" maxlength="64" placeholder="输入前缀，留空随机生成" autocomplete="off" :aria-describedby="address ? 'address-preview' : undefined">
             <DomainSelect v-model="domain" :domains="domains" :placeholder="domainLoading ? '正在加载…' : '暂无可用域名'" />
           </div>
           <output v-if="address" id="address-preview" for="quick-prefix">{{ address }}</output>
@@ -106,7 +115,7 @@ async function copyCredentials() {
           <small v-else-if="!domainLoading && !domains.length">还没有可用的邮箱域名，请联系管理员完成配置。</small>
         </div>
         <fieldset class="duration">
-          <legend>有效期</legend>
+          <legend>有效期 <span>用多久，由你决定</span></legend>
           <div class="periods">
             <label v-for="[value, label] in periods" :key="value">
               <input v-model="ttl" type="radio" name="period" :value="value">
@@ -118,6 +127,7 @@ async function copyCredentials() {
           <LoaderCircle v-if="loading" class="spin" :size="19" />
           {{ loading ? '正在创建…' : '创建邮箱' }} <ArrowRight v-if="!loading" :size="19" />
         </button>
+        <p class="form-note"><ShieldCheck :size="14" />创建后请保存地址和密码，方便下次登录。</p>
       </form>
       <div v-else class="quick-form" role="status">
         <dl class="credentials">
@@ -135,8 +145,9 @@ async function copyCredentials() {
     </section>
 
     <section id="features" aria-label="功能介绍">
+      <div class="section-heading"><div><span class="eyebrow">简单开始，完整体验</span><h2>小邮箱，也有大用处。</h2></div><p>从第一封验证码，到下一次认真回复。</p></div>
       <div class="feature-grid">
-        <article v-for="feature in features" :key="feature.title">
+        <article v-for="feature in features" :key="feature.title" :class="'tone-' + feature.tone">
           <component :is="feature.icon" :size="27" :stroke-width="1.8" aria-hidden="true" />
           <div><h2>{{ feature.title }}</h2><p>{{ feature.text }}</p></div>
         </article>
@@ -144,14 +155,17 @@ async function copyCredentials() {
     </section>
 
     <section id="workflow">
-      <div>
-        <h2>使用指南</h2>
+      <div class="workflow-intro">
+        <span class="eyebrow">从创建到收信，只需几步</span>
+        <h2>准备好，<br>接收新消息。</h2>
+        <ol class="workflow-steps"><li><span>01</span><div><strong>选择地址</strong><p>自定义前缀，或交给我们随机生成。</p></div></li><li><span>02</span><div><strong>保存凭据</strong><p>记下邮箱和密码，下次轻松回来。</p></div></li><li><span>03</span><div><strong>开始收发</strong><p>打开收件箱，等待第一封来信。</p></div></li></ol>
         <RouterLink :to="accountTarget">
           {{ accountTarget === '/admin' ? '进入管理后台' : accountTarget === '/mail' ? '进入收件箱' : '已有邮箱？去登录' }}
           <ArrowRight :size="17" />
         </RouterLink>
       </div>
       <div class="guide">
+        <div class="guide-heading"><span class="guide-icon"><Clock3 :size="19" /></span><div><h3>开始之前，你可能想知道</h3><p>几件小事，让使用更顺手。</p></div></div>
         <details>
           <summary>如何创建和再次登录邮箱？<ChevronDown :size="19" /></summary>
           <p>选择域名和有效期，输入邮箱前缀或留空随机生成。创建后请保存地址与密码。下次选择「邮箱登录」即可继续使用。已有账户的用户也可以在收件箱侧栏绑定邮箱。</p>
@@ -175,104 +189,50 @@ async function copyCredentials() {
 </template>
 
 <style scoped>
-.landing-page { background: var(--bg); color: var(--ink); overflow-wrap: anywhere; }
-.landing-hero, .feature-grid, #workflow, footer { width: var(--page-width); margin-inline: auto; }
-.landing-hero {
-  display: grid;
-  grid-template-columns: minmax(0, 1.18fr) minmax(0, 1fr);
-  grid-template-areas: "intro art" "form art";
-  align-items: center;
-  gap: 24px clamp(36px, 6vw, 88px);
-  padding-block: clamp(36px, 4vw, 56px);
-}
-.intro { grid-area: intro; align-self: end; }
-.intro h1, h2, p { margin: 0; }
-.intro h1 { font-size: clamp(36px, 3.5vw, 44px); line-height: 1.28; font-weight: 750; letter-spacing: -.04em; }
-.intro p { text-wrap: balance; margin-top: var(--space-3); font-size: clamp(16px, 1.4vw, 18px); color: var(--ink-soft); }
-.hero-art { grid-area: art; color: var(--primary); width: 100%; display: block; }
-.quick-form {
-  grid-area: form;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  align-self: start;
-  gap: var(--space-5);
-  padding: clamp(24px, 2.2vw, 32px);
-  border-radius: var(--radius);
-  border: 1px solid var(--line);
-  background: var(--surface);
-}
-.quick-form .field > label, .duration legend { font-size: var(--font-body); color: var(--ink); letter-spacing: 0; font-weight: 600; }
-.address-input { display: flex; flex-wrap: wrap; border-radius: var(--radius-sm); border: 1px solid var(--line); overflow: hidden; }
-.address-input:focus-within { border-color: var(--primary); box-shadow: var(--focus-ring); }
-.address-input .input { flex: 1 0 min(100%, 215px); min-height: 52px; padding-left: var(--space-4); border: 0; border-radius: 0; box-shadow: none; }
-.address-input .domain-select { flex: 1 1 max-content; min-width: min(100%, 138px); max-width: 100%; min-height: 52px; padding: 0; border: 0; border-left: 1px solid var(--line-soft); border-radius: 0; }
-.address-input .domain-select :deep(.themed-select) { min-height: inherit; border: 0; border-radius: 0; box-shadow: none; }
-.address-input .domain-select :deep(.themed-select-trigger) { min-height: inherit; padding-inline: var(--space-4); }
-.quick-form output { font-size: var(--font-control); color: var(--muted); font-weight: 400; }
-.domain-error { display: flex; align-items: center; gap: 12px; color: var(--coral); font-size: var(--font-control); }
-.domain-error .btn { flex: none; }
-.duration, .duration legend { margin: 0; padding: 0; border: 0; min-width: 0; }
-.periods { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--space-2); margin-top: var(--space-2); }
-.periods label { position: relative; display: grid; cursor: pointer; }
-.periods input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; }
-.periods span { display: grid; place-items: center; color: var(--ink-soft); height: 44px; font-size: var(--font-label); border: 1px solid var(--line); border-radius: var(--radius-sm); transition: background .15s ease; }
-.periods label:hover span { background: var(--surface-2); }
-.periods input:checked + span { background: var(--primary-soft); border-color: var(--primary); box-shadow: inset 0 0 0 .5px var(--primary); color: var(--primary); font-weight: 650; }
-.periods input:focus-visible + span { outline: 2px solid var(--primary); outline-offset: 2px; }
-.quick-form .quick-submit { gap: 12px; min-height: 52px; margin-top: 4px; font-size: 17px; }
-.credentials { display: grid; margin: 0; padding: 0; }
-.credentials div { display: grid; grid-template-columns: 68px minmax(0, 1fr); gap: 12px; padding-block: 14px; }
-.credentials div + div { border-top: 1px solid var(--line-soft); }
-.credentials dt { color: var(--muted); }
-.credentials dd { margin: 0; font-weight: 600; user-select: all; }
-.result-actions { display: flex; gap: 12px; flex-wrap: wrap; }
-.result-actions .btn { min-height: 48px; flex: 1 0 auto; }
-#features { background: var(--surface); border-block: 1px solid var(--line-soft); }
-.feature-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(24px, 4vw, 64px); padding-block: 36px; }
-.feature-grid article { display: flex; gap: 16px; }
-.feature-grid svg { color: var(--primary); background: var(--primary-soft); border-radius: 10px; padding: 10px; width: 44px; height: 44px; flex: none; }
-.feature-grid h2 { font-size: 19px; margin-bottom: 6px; }
-.feature-grid p { text-wrap: pretty; }
-.feature-grid p, .guide p { font-size: var(--font-body); line-height: 1.75; color: var(--muted); }
-#workflow { display: grid; grid-template-columns: 1fr 2fr; gap: 24px; padding-block: 48px; }
-#workflow h2 { font-size: 30px; }
-#workflow a { display: inline-flex; align-items: center; gap: 8px; margin-top: 14px; color: var(--primary); font-weight: 600; }
-.guide details { border-bottom: 1px solid var(--line-soft); }
-.guide details:first-child { border-top: 1px solid var(--line-soft); }
-.guide summary { display: flex; justify-content: space-between; gap: 12px; align-items: center; list-style: none; padding-block: 20px; font-size: 17px; font-weight: 600; cursor: pointer; }
-.guide summary::-webkit-details-marker { display: none; }
-.guide summary svg { flex: none; }
-.guide details[open] svg { transform: rotate(180deg); }
-.guide p { margin: 0 0 22px; }
-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-block: 26px; border-top: 1px solid var(--line-soft); color: var(--muted); font-size: var(--font-control); }
-footer a { flex: none; }
-@media (max-width: 1000px) {
-  .landing-hero { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); column-gap: 18px; }
-  .periods { grid-template-columns: repeat(3, 1fr); }
-  .feature-grid article { flex-direction: column; gap: 10px; }
-}
-@media (max-width: 740px) {
-  .landing-hero { grid-template-columns: 1fr; grid-template-areas: "intro" "form"; position: relative; padding-block: 36px; gap: 20px; }
-  .hero-art { position: absolute; top: 26px; right: 0; width: 106px; }
-  .intro h1 { font-size: clamp(32px, 8.5vw, 40px); padding-right: 90px; }
-  .intro p { margin-top: 24px; }
-  .feature-grid, #workflow { grid-template-columns: 1fr; padding-block: 36px; }
-  .feature-grid article { flex-direction: row; gap: 16px; }
-  .feature-grid h2 { margin-bottom: 4px; font-size: 18px; }
-  .feature-grid p { font-size: var(--font-label); }
-  #workflow h2 { font-size: 24px; }
-  #workflow a { margin-top: 6px; }
-  .guide summary { font-size: var(--font-body); }
-  .quick-form { gap: 18px; padding: 18px 16px; }
-  .address-input { flex-direction: column; flex-wrap: nowrap; }
-  .address-input .input, .address-input .domain-select { flex: none; width: 100%; }
-  .address-input .domain-select { border-left: 0; border-top: 1px solid var(--line-soft); }
-  .credentials div { grid-template-columns: 1fr; gap: 4px; }
-  .result-actions .btn { flex-basis: 100%; }
-  .address-input .input, .address-input .domain-select { min-height: 48px; }
-}
-@media (max-width: 350px) {
-  .intro h1 { font-size: 29px; padding-right: 72px; }
-  .hero-art { width: 82px; }
-}
+.landing-page { --landing-shadow: 0 8px 30px color-mix(in srgb, var(--ink) 4%, transparent); --landing-blue: var(--blue); --landing-warm: #a87924; background: var(--bg); color: var(--ink); overflow-wrap: anywhere; }
+.landing-hero, #features, #workflow, footer { width: var(--page-width); margin-inline: auto; }
+.landing-hero { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); grid-template-areas: "intro art" "form art"; gap: 28px clamp(30px, 5vw, 72px); align-items: center; padding-block: clamp(42px, 5vw, 76px); position: relative; }
+.intro { grid-area: intro; align-self: end; animation: arrive .45s ease both; }
+.intro h1, h2, h3, p { margin: 0; }
+.hero-eyebrow, .hero-eyebrow > span, .hero-status { display: flex; align-items: center; }
+.hero-eyebrow { flex-wrap: wrap; gap: 10px; margin-bottom: 20px; font-size: 13px; font-weight: 600; color: var(--primary); }
+.hero-eyebrow > span { gap: 6px; }
+.hero-status { border: 1px solid var(--line); border-radius: 99px; padding: 4px 9px; color: var(--muted); background: var(--surface); font-size: 12px; }
+.hero-status i { width: 5px; height: 5px; border-radius: 50%; background: var(--primary); }
+.intro h1 { font-size: clamp(40px, 4.4vw, 61px); line-height: 1.18; font-weight: 780; letter-spacing: -.045em; }
+.intro h1 > span { color: var(--primary); }
+.intro > p { margin-top: 20px; font-size: clamp(15px, 1.3vw, 17px); line-height: 1.85; color: var(--ink-soft); }
+.hero-visual { grid-area: art; position: relative; isolation: isolate; min-width: 0; width: 100%; align-self: center; padding: 22px; border-radius: 24px; border: 1px solid color-mix(in srgb, var(--line) 80%, transparent); background: radial-gradient(ellipse at 30% 30%, color-mix(in srgb, var(--primary) 12%, transparent), transparent 65%), radial-gradient(ellipse at 95% 85%, color-mix(in srgb, var(--landing-warm) 13%, transparent), transparent 65%), var(--surface); box-shadow: var(--landing-shadow); animation: arrive .5s .08s ease both; }
+.visual-heading { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; }
+.visual-heading > svg { margin-left: auto; color: var(--primary); }
+.visual-dots { display: flex; gap: 4px; }
+.visual-dots i { width: 6px; height: 6px; border-radius: 50%; background: color-mix(in srgb, var(--primary) 18%, var(--line)); }
+.visual-dots i:first-child { background: var(--primary); }
+.visual-orbit { position: absolute; z-index: -1; inset: 18% 7%; aspect-ratio: 1; border-radius: 50%; border: 1px dashed color-mix(in srgb, var(--primary) 18%, transparent); }
+.hero-art { width: 100%; display: block; color: var(--primary); margin-block: 12px -5px; }
+.mail-preview { display: flex; align-items: center; gap: 12px; position: relative; margin: -8px 8px 20px; padding: 17px; border-radius: 14px; background: var(--surface); border: 1px solid var(--line); box-shadow: 0 8px 25px color-mix(in srgb, var(--primary) 8%, transparent); }
+.preview-icon, .form-icon, .guide-icon { flex: none; display: grid; place-items: center; border-radius: 12px; width: 42px; height: 42px; background: var(--primary-soft); color: var(--primary); }
+.mail-preview > div { min-width: 0; display: grid; gap: 5px; }
+.mail-preview strong { font-size: 14px; }.mail-preview > div > span { color: var(--muted); font-size: 12px; }.preview-check { margin-left: auto; color: var(--primary); display: grid; place-items: center; background: var(--primary-soft); border-radius: 50%; width: 25px; height: 25px; flex: none; }
+.visual-caption { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.quick-form { grid-area: form; display: grid; grid-template-columns: minmax(0, 1fr); gap: 21px; align-self: start; padding: 25px; border-radius: 20px; border: 1px solid var(--line); background: var(--surface); box-shadow: var(--landing-shadow); animation: arrive .5s .05s ease both; }
+.form-heading { display: flex; align-items: center; gap: 11px; padding-bottom: 20px; border-bottom: 1px solid var(--line-soft); }.form-heading h2 { font-size: 17px; letter-spacing: -.4px; }.form-heading p { margin-top: 4px; color: var(--muted); font-size: 12px; }.form-step { margin-left: auto; color: var(--muted); font-size: 12px; white-space: nowrap; }.form-icon { width: 38px; height: 38px; border-radius: 11px; }
+.quick-form .field > label, .duration legend { font-size: 14px; color: var(--ink); letter-spacing: 0; font-weight: 650; }.duration legend > span { color: var(--muted); font-size: 12px; font-weight: 400; margin-left: 9px; }
+.address-input { display: flex; flex-wrap: wrap; border-radius: 11px; border: 1px solid var(--line); overflow: hidden; background: var(--bg); transition: border-color .18s ease, box-shadow .18s ease; }.address-input:focus-within { border-color: var(--primary); box-shadow: var(--focus-ring); }
+.address-input .input { flex: 1 0 min(100%, 215px); min-height: 52px; padding-left: var(--space-4); border: 0; border-radius: 0; box-shadow: none; background: transparent; }.address-input .domain-select { flex: 1 1 max-content; min-width: min(100%, 138px); max-width: 100%; min-height: 52px; padding: 0; border: 0; border-left: 1px solid var(--line-soft); border-radius: 0; }.address-input .domain-select :deep(.themed-select) { min-height: inherit; border: 0; border-radius: 0; box-shadow: none; background: transparent; }.address-input .domain-select :deep(.themed-select-trigger) { min-height: inherit; padding-inline: var(--space-4); }
+.quick-form output { font-size: var(--font-control); color: var(--primary); font-weight: 400; }.domain-error { display: flex; align-items: center; gap: 12px; color: var(--coral); font-size: var(--font-control); }.domain-error .btn { flex: none; }
+.duration, .duration legend { margin: 0; padding: 0; border: 0; min-width: 0; }.periods { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 7px; margin-top: 10px; }.periods label { position: relative; display: grid; cursor: pointer; }.periods input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; }.periods span { display: grid; place-items: center; color: var(--ink-soft); height: 42px; font-size: 14px; border: 1px solid var(--line); border-radius: 9px; transition: background .18s ease, border-color .18s ease; }.periods label:hover span { border-color: var(--primary); background: var(--surface-2); }.periods input:checked + span { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); font-weight: 650; }.periods input:focus-visible + span { outline: 2px solid var(--primary); outline-offset: 2px; }
+.quick-form .quick-submit { gap: 12px; min-height: 50px; margin-top: 1px; font-size: 15px; border-radius: 11px; box-shadow: 0 5px 15px color-mix(in srgb, var(--primary) 17%, transparent); transition: box-shadow .18s ease, transform .18s ease; }.quick-submit:not(:disabled):hover { transform: translateY(-1px); box-shadow: 0 7px 18px color-mix(in srgb, var(--primary) 24%, transparent); }.form-note { display: flex; align-items: center; justify-content: center; gap: 6px; color: var(--muted); font-size: 12px; margin-top: -9px; }.form-note svg { flex: none; }
+.credentials { display: grid; margin: 0; padding: 0; }.credentials div { display: grid; grid-template-columns: 68px minmax(0, 1fr); gap: 12px; padding-block: 14px; }.credentials div + div { border-top: 1px solid var(--line-soft); }.credentials dt { color: var(--muted); }.credentials dd { margin: 0; font-weight: 600; user-select: all; }.result-actions { display: flex; gap: 12px; flex-wrap: wrap; }.result-actions .btn { min-height: 48px; flex: 1 0 auto; border-radius: 11px; }
+#features { padding-block: 22px 56px; }.section-heading { display: flex; justify-content: space-between; align-items: end; gap: 24px; margin-bottom: 23px; }.eyebrow { display: block; font-size: 12px; letter-spacing: 1px; font-weight: 650; color: var(--primary); margin-bottom: 10px; }.section-heading h2 { font-size: clamp(23px, 2.4vw, 29px); letter-spacing: -.7px; }.section-heading > p { font-size: 13px; color: var(--muted); margin-bottom: 3px; }
+.feature-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; }.feature-grid article { padding: 26px; border-radius: 17px; background: var(--surface); border: 1px solid var(--line); box-shadow: var(--landing-shadow); transition: border-color .2s ease, box-shadow .2s ease, transform .2s ease; }.feature-grid article:hover { border-color: color-mix(in srgb, var(--primary) 55%, var(--line)); box-shadow: 0 8px 25px color-mix(in srgb, var(--primary) 7%, transparent); transform: translateY(-2px); }.feature-grid article > svg { color: var(--primary); background: var(--primary-soft); border-radius: 12px; padding: 11px; width: 45px; height: 45px; margin-bottom: 20px; }.feature-grid .tone-blue > svg { color: var(--landing-blue); background: color-mix(in srgb, var(--landing-blue) 10%, var(--surface)); }.feature-grid .tone-warm > svg { color: var(--landing-warm); background: color-mix(in srgb, var(--landing-warm) 12%, var(--surface)); }.feature-grid h2 { font-size: 17px; margin-bottom: 9px; letter-spacing: -.3px; }.feature-grid p, .guide p { text-wrap: pretty; font-size: 14px; line-height: 1.85; color: var(--muted); }
+#workflow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: clamp(32px, 6vw, 84px); padding-block: 20px 64px; }.workflow-intro { padding-top: 8px; }#workflow h2 { font-size: 32px; letter-spacing: -.8px; line-height: 1.3; }#workflow a { display: inline-flex; align-items: center; gap: 8px; margin-top: 24px; padding: 10px 15px; border: 1px solid var(--line); background: var(--surface); border-radius: 99px; color: var(--primary); font-size: 12px; font-weight: 600; transition: border-color .18s ease; }#workflow a:hover { border-color: var(--primary); }
+.workflow-steps { list-style: none; display: grid; gap: 21px; padding: 0; margin: 26px 0 0; }.workflow-steps li { display: flex; align-items: start; gap: 14px; }.workflow-steps li > span { display: grid; place-items: center; width: 32px; height: 32px; background: var(--primary-soft); color: var(--primary); border-radius: 10px; font-size: 12px; font-weight: 700; flex: none; }.workflow-steps strong { font-size: 15px; }.workflow-steps p { margin-top: 5px; color: var(--muted); font-size: 14px; line-height: 1.7; }
+.guide { background: var(--surface); border: 1px solid var(--line); border-radius: 18px; padding: 25px 26px 8px; box-shadow: var(--landing-shadow); align-self: start; }.guide-heading { display: flex; gap: 12px; align-items: center; margin-bottom: 14px; }.guide-icon { width: 39px; height: 39px; border-radius: 12px; }.guide h3 { font-size: 15px; }.guide-heading p { font-size: 12px; margin-top: 4px; }.guide details { border-top: 1px solid var(--line-soft); }.guide summary { display: flex; justify-content: space-between; gap: 12px; align-items: center; list-style: none; padding-block: 18px; font-size: 15px; font-weight: 600; cursor: pointer; transition: color .18s ease; }.guide summary:hover { color: var(--primary); }.guide summary::-webkit-details-marker { display: none; }.guide summary svg { flex: none; color: var(--muted); transition: transform .18s ease; }.guide details[open] svg { transform: rotate(180deg); }.guide details > p { margin: 0 0 20px; font-size: 14px; }
+footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-block: 25px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }footer a { flex: none; transition: color .18s ease; }footer a:hover { color: var(--primary); }
+@keyframes arrive { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+@media (max-width: 1100px) { .landing-hero { gap: 25px; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); }.hero-visual { padding: 18px; }.periods { grid-template-columns: repeat(3, 1fr); }.quick-form { padding: 22px; }.mail-preview { margin-inline: 0; padding: 13px; }.feature-grid article { padding: 22px; }.section-heading > p { max-width: 190px; } }
+@media (max-width: 780px) { .landing-hero { grid-template-columns: 1fr; grid-template-areas: "intro" "form" "art"; gap: 24px; padding-block: 34px; }.intro h1 { font-size: clamp(38px, 7.5vw, 54px); }.intro h1 br { display: none; }.intro p { margin-top: 15px; font-size: 15px; }.hero-eyebrow { margin-bottom: 15px; }.hero-visual { display: none; }.quick-form { padding: 22px; }.form-step { font-size: 12px; }.periods { grid-template-columns: repeat(6, 1fr); }.feature-grid { grid-template-columns: 1fr; gap: 12px; }.feature-grid article { display: flex; gap: 16px; padding: 22px; }.feature-grid article > svg { flex: none; margin: 0; }.feature-grid h2 { margin-bottom: 5px; }#features { padding-block: 5px 40px; }.section-heading { display: block; margin-bottom: 19px; }.section-heading > p { margin-top: 10px; max-width: none; }.section-heading h2 { font-size: 24px; }#workflow { grid-template-columns: 1fr; gap: 28px; padding-block: 5px 40px; }#workflow h2 { font-size: 29px; }#workflow h2 br { display: none; }.workflow-steps { grid-template-columns: 1fr; gap: 17px; margin-top: 22px; }.workflow-steps li { display: flex; }.workflow-steps li > span { margin-bottom: 0; }.workflow-steps p { font-size: 13px; line-height: 1.7; }.guide { padding: 22px 20px 6px; }.desktop-break { display: none; } }
+@media (max-width: 520px) { .hero-eyebrow { font-size: 12px; gap: 8px; }.hero-status { font-size: 12px; }.intro h1 { font-size: clamp(34px, 9vw, 43px); }.intro h1 br { display: block; }.quick-form { padding: 20px 17px; gap: 18px; }.form-heading { gap: 9px; padding-bottom: 17px; }.form-heading p { font-size: 12px; }.form-heading h2 { font-size: 16px; }.form-step { display: none; }.address-input { flex-direction: column; flex-wrap: nowrap; }.address-input .input, .address-input .domain-select { flex: none; width: 100%; min-height: 48px; }.address-input .domain-select { border-left: 0; border-top: 1px solid var(--line-soft); }.periods { grid-template-columns: repeat(3, minmax(0,1fr)); }.credentials div { grid-template-columns: 1fr; gap: 4px; }.result-actions .btn { flex-basis: 100%; }.feature-grid article { padding: 20px 18px; }.feature-grid p { font-size: 14px; }.workflow-steps { gap: 10px; }.workflow-steps strong { font-size: 14px; }.guide-heading { gap: 10px; }.guide h3 { font-size: 14px; }.guide summary { font-size: 14px; }footer { font-size: 12px; } }
+@media (prefers-reduced-motion: reduce) { .intro, .hero-visual, .quick-form { animation: none; } *, *::before, *::after { transition: none !important; }.feature-grid article:hover, .quick-submit:not(:disabled):hover { transform: none; } }
 </style>
