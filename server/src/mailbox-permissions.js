@@ -45,13 +45,26 @@ export function mailboxSendBlockReason(mailbox) {
   if (mailbox.expires_at && new Date(mailbox.expires_at).getTime() <= Date.now()) {
     return { code: 'mailbox_expired', message: '邮箱已过期' };
   }
-  if (mailbox.domain_status && mailbox.domain_status !== 'active') {
+  if (mailbox.domain_status !== 'active') {
     return { code: 'domain_unavailable', message: '邮箱域名当前不可用' };
   }
   if (mailbox.can_send === false) return { code: 'mailbox_send_disabled', message: '该邮箱未开放发件权限' };
   return null;
 }
 
+export async function resolveAuthorizedSender(mailbox, value, db = query) {
+  const sender = String(value || mailbox?.address || mailbox?.mailbox_address || '').trim().toLowerCase();
+  const run = db?.query ? db.query.bind(db) : db;
+  const mailboxId = mailbox?.mailbox_id || mailbox?.id;
+  if (!mailboxId || !sender || sender.length > 320) throw new ApiError(403, '发件地址不属于当前邮箱', 'invalid_sender');
+  if (sender === String(mailbox.address || mailbox.mailbox_address || '').toLowerCase()) return sender;
+  const { rows } = await run(
+    "SELECT a.address FROM aliases a JOIN domains d ON lower(d.name)=lower(split_part(a.address,'@',2)) WHERE lower(a.address)=$1 AND a.mailbox_id=$2 AND a.enabled=true AND d.status='active' LIMIT 1",
+    [sender, mailboxId]
+  );
+  if (!rows[0]) throw new ApiError(403, '发件地址不属于当前邮箱或其域名不可用', 'invalid_sender');
+  return String(rows[0].address).toLowerCase();
+}
 export async function assertMailboxCanSend(mailboxId) {
   const { rows } = await query(
     `SELECT m.id,m.address,m.deleted_at,m.disabled,m.expires_at,m.can_send,d.status AS domain_status

@@ -4,13 +4,13 @@ import crypto from 'node:crypto';
 import { Transform } from 'node:stream';
 import { z } from 'zod';
 import { query, transaction } from '../db.js';
-import { asyncRoute, sendData, ApiError } from '../http.js';
+import { asyncRoute, sendData, ApiError, boundRequestBody, rateLimit } from '../http.js';
 import { canAccessMailbox } from '../auth.js';
 import { getSetting } from '../settings.js';
 import { parseAddressList } from '../mail/mailer.js';
 import { audit } from '../audit.js';
 import { config } from '../config.js';
-import { assertMailboxCanSend } from '../mailbox-permissions.js';
+import { assertMailboxCanSend, resolveAuthorizedSender } from '../mailbox-permissions.js';
 import { renderMailHtml, sanitizeOutboundHtml, sendInlineImage } from '../mail/html.js';
 import { remoteImagePath } from '../mail/remote-images.js';
 import { extractStoredVerificationCode, previewOriginal, recoverMailHtml } from '../mail/parser.js';
@@ -104,6 +104,7 @@ const requireAttachmentUpload = ({ sending = false } = {}) => asyncRoute(async (
     await assertMailboxCanSend(mailbox.id);
   }
   const release = acquireUploadSlot();
+  boundRequestBody(req, res);
   res.once('finish', release);
   res.once('close', release);
   next();
@@ -299,6 +300,30 @@ router.get('/:mailboxId/sent', asyncRoute(async (req, res) => {
   sendData(res, { items: rows, total, page: input.page, limit: input.limit });
 }));
 
+const draftRate = rateLimit({ action: 'mail.draft', limit: 60, key: req => req.params.mailboxId.toLowerCase() });
+
+// Serialize quota checks across concurrent creates and edits, including copied attachments.
+async function lockDraftQuota(client, mailboxId) {
+  await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['draft:' + mailboxId]);
+}
+export async function checkDraftQuota(client, mailboxId) {
+  const { rows: [usage] } = await client.query(
+    `SELECT count(*) AS drafts, COALESCE(sum(pg_column_size(sm)::bigint +
+        COALESCE((SELECT sum(a.size_bytes) FROM attachments a WHERE a.sent_message_id=sm.id),0)),0) AS bytes
+       FROM sent_messages sm WHERE sm.mailbox_id=$1 AND sm.status='draft'`, [mailboxId]);
+  if (Number(usage.drafts) > 200 || Number(usage.bytes) > 128 * 1024 * 1024) {
+    throw new ApiError(429, '草稿超过 200 封或 128 MiB，请清理后重试', 'draft_quota');
+  }
+}
+
+export async function checkReplyTarget(client, mailboxId, value) {
+  if (value == null || value === '') return null;
+  const id = z.uuid().parse(value);
+  const { rows } = await client.query('SELECT id FROM messages WHERE id=$1 AND mailbox_id=$2 FOR SHARE', [id, mailboxId]);
+  if (!rows.length) throw new ApiError(404, '原邮件不存在', 'not_found');
+  return id;
+}
+
 async function createOutbound(req, res, { draft = false, replyTo = null, quote = null } = {}) {
   const mailbox = await mailboxForRequest(req);
   if (!(await canAccessMailbox(req.session, mailbox.id, 'write'))) throw new ApiError(403, '该邮箱仅可查看', 'read_only');
@@ -310,11 +335,7 @@ async function createOutbound(req, res, { draft = false, replyTo = null, quote =
   const bcc = parseAddressList(body.bcc);
   if (!draft && !to.length) throw new ApiError(400, '至少需要一个有效收件人', 'invalid_recipient');
   if (to.length + cc.length + bcc.length > 20) throw new ApiError(400, '单封邮件收件人过多', 'too_many_recipients');
-  const fromAddress = String(body.from || mailbox.address).toLowerCase();
-  if (fromAddress !== mailbox.address.toLowerCase()) {
-    const alias = await query('SELECT 1 FROM aliases WHERE lower(address)=$1 AND mailbox_id=$2 AND enabled=true', [fromAddress, mailbox.id]);
-    if (!alias.rows[0]) throw new ApiError(403, '发件地址不属于当前邮箱', 'invalid_sender');
-  }
+  const fromAddress = await resolveAuthorizedSender(mailbox, body.from);
   const subject = String(body.subject || '').slice(0, 500);
   const note = String(quote ? (quote.snapshot.mode === 'reply'
     ? body.replyNote ?? legacyReplyNote(body.text)
@@ -336,9 +357,9 @@ async function createOutbound(req, res, { draft = false, replyTo = null, quote =
   const dailyLimit = draft ? null : Number(await getSetting('outbound_daily_limit', 100));
   // The existing snapshot column also holds reply quotes; mode distinguishes them.
   const result = await transaction(async (client) => {
-    if (quote && !(await client.query('SELECT id FROM messages WHERE id=$1 AND mailbox_id=$2 FOR SHARE', [quote.id, mailbox.id])).rows.length) {
-      throw new ApiError(404, '原邮件不存在', 'not_found');
-    }
+    if (draft) await lockDraftQuota(client, mailbox.id);
+    if (quote) await checkReplyTarget(client, mailbox.id, quote.id);
+    const replyId = replyTo || await checkReplyTarget(client, mailbox.id, body.replyToMessageId);
     if (!draft) {
       const usage = await client.query(
         `INSERT INTO outbound_usage(mailbox_id,day,sent_count) VALUES($1,CURRENT_DATE,1)
@@ -351,7 +372,7 @@ async function createOutbound(req, res, { draft = false, replyTo = null, quote =
     const { rows } = await client.query(
       `INSERT INTO sent_messages(mailbox_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,text_body,html_body,status,message_id,reply_to_message_id,forward_draft)
        VALUES($1,$2,$3::jsonb,$4::jsonb,$5::jsonb,$6,$7,$8,$9,$10,$11,$12) RETURNING id,status`,
-      [mailbox.id, fromAddress, JSON.stringify(to), JSON.stringify(cc), JSON.stringify(bcc), subject, text, html, draft ? 'draft' : 'queued', messageId, replyTo || body.replyToMessageId || null, draft ? quote?.snapshot ?? null : null]
+      [mailbox.id, fromAddress, JSON.stringify(to), JSON.stringify(cc), JSON.stringify(bcc), subject, text, html, draft ? 'draft' : 'queued', messageId, replyId, draft ? quote?.snapshot ?? null : null]
     );
     if (originals.length) {
       const copy = await client.query(`INSERT INTO attachments(sent_message_id,filename,content_type,content_id,size_bytes,data)
@@ -362,7 +383,8 @@ async function createOutbound(req, res, { draft = false, replyTo = null, quote =
     for (const file of files) {
       await client.query('INSERT INTO attachments(sent_message_id,filename,content_type,size_bytes,data) VALUES($1,$2,$3,$4,$5)', [rows[0].id, String(file.originalname || 'attachment.bin').replace(/[\r\n"\\/]/g, '_').slice(0,255), file.mimetype || 'application/octet-stream', file.size, file.buffer]);
     }
-    if (!draft) await client.query("INSERT INTO outbound_queue(sent_message_id,status,next_attempt_at) VALUES($1,'queued',now())", [rows[0].id]);
+    if (draft) await checkDraftQuota(client, mailbox.id);
+    else await client.query("INSERT INTO outbound_queue(sent_message_id,status,next_attempt_at) VALUES($1,'queued',now())", [rows[0].id]);
     return rows[0];
   });
   await audit(req, draft ? 'mail.draft' : 'mail.send', { targetType: 'sent_message', targetId: result.id, metadata: { from: fromAddress, recipients: to.length + cc.length + bcc.length } });
@@ -370,7 +392,7 @@ async function createOutbound(req, res, { draft = false, replyTo = null, quote =
 }
 
 router.post('/:mailboxId/send', requireAttachmentUpload({ sending: true }), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute((req, res) => createOutbound(req, res)));
-router.post('/:mailboxId/drafts', requireAttachmentUpload(), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute((req, res) => createOutbound(req, res, { draft: true })));
+router.post('/:mailboxId/drafts', draftRate, requireAttachmentUpload(), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute((req, res) => createOutbound(req, res, { draft: true })));
 
 router.post('/:mailboxId/reply/:messageId', requireAttachmentUpload({ sending: true }), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute((req, res) => quoteOutbound(req, res, false, 'reply')));
 
@@ -394,9 +416,9 @@ async function quoteOutbound(req, res, draft, mode = 'forward') {
 
 router.post('/:mailboxId/forward/:messageId', requireAttachmentUpload({ sending: true }), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute((req, res) => quoteOutbound(req, res, false)));
 
-router.post('/:mailboxId/reply/:messageId/drafts', requireAttachmentUpload(), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute((req, res) => quoteOutbound(req, res, true, 'reply')));
+router.post('/:mailboxId/reply/:messageId/drafts', draftRate, requireAttachmentUpload(), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute((req, res) => quoteOutbound(req, res, true, 'reply')));
 
-router.post('/:mailboxId/forward/:messageId/drafts', requireAttachmentUpload(), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute((req, res) => quoteOutbound(req, res, true)));
+router.post('/:mailboxId/forward/:messageId/drafts', draftRate, requireAttachmentUpload(), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute((req, res) => quoteOutbound(req, res, true)));
 
 router.get('/:mailboxId/sent/:sentId', asyncRoute(async (req, res) => {
   const mailbox = await mailboxForRequest(req);
@@ -420,13 +442,7 @@ async function loadDraft(mailboxId, sentId, client) {
   return rows[0];
 }
 
-async function validateSender(mailbox, value) {
-  const fromAddress = String(value || mailbox.address).toLowerCase();
-  if (fromAddress === mailbox.address.toLowerCase()) return fromAddress;
-  const alias = await query('SELECT 1 FROM aliases WHERE lower(address)=$1 AND mailbox_id=$2 AND enabled=true', [fromAddress, mailbox.id]);
-  if (!alias.rows[0]) throw new ApiError(403, '发件地址不属于当前邮箱', 'invalid_sender');
-  return fromAddress;
-}
+async function validateSender(mailbox, value) { return resolveAuthorizedSender(mailbox, value); }
 
 function composeHtml(value) {
   return sanitizeOutboundHtml(value);
@@ -469,13 +485,16 @@ async function updateDraft(client, draft, body, files, fromAddress) {
   }
 }
 
-router.patch('/:mailboxId/drafts/:sentId', requireAttachmentUpload(), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute(async (req, res) => {
+router.patch('/:mailboxId/drafts/:sentId', draftRate, requireAttachmentUpload(), upload.array('attachments', MAX_ATTACHMENTS), asyncRoute(async (req, res) => {
   const mailbox = await mailboxForRequest(req, 'write');
   const body = req.body || {};
   const from = body.from === undefined ? undefined : await validateSender(mailbox, body.from);
   const draft = await transaction(async (client) => {
+    await lockDraftQuota(client, mailbox.id);
     const current = await loadDraft(mailbox.id, req.params.sentId, client);
+    if (from === undefined) await resolveAuthorizedSender(mailbox, current.from_address, client);
     await updateDraft(client, current, body, req.files || [], from);
+    await checkDraftQuota(client, mailbox.id);
     return current;
   });
   await audit(req, 'mail.draft.update', { targetType: 'sent_message', targetId: draft.id });
@@ -499,6 +518,7 @@ router.post('/:mailboxId/drafts/:sentId/send', asyncRoute(async (req, res) => {
   const dailyLimit = Number(await getSetting('outbound_daily_limit', 100));
   const { draft, recipients, messageId } = await transaction(async (client) => {
     const draft = await loadDraft(mailbox.id, req.params.sentId, client);
+    await resolveAuthorizedSender(mailbox, draft.from_address, client);
     const recipients = [...(draft.to_addresses || []), ...(draft.cc_addresses || []), ...(draft.bcc_addresses || [])];
     if (!(draft.to_addresses || []).length) throw new ApiError(400, '至少需要一个有效收件人', 'invalid_recipient');
     if (recipients.length > 20) throw new ApiError(400, '单封邮件收件人过多', 'too_many_recipients');
@@ -527,6 +547,7 @@ router.post('/:mailboxId/sent/:sentId/resend', asyncRoute(async (req, res) => {
   await assertMailboxCanSend(mailbox.id);
   const source = (await query("SELECT * FROM sent_messages WHERE id=$1 AND mailbox_id=$2 AND status<>'draft'", [req.params.sentId, mailbox.id])).rows[0];
   if (!source) throw new ApiError(404, '发件记录不存在', 'not_found');
+  await resolveAuthorizedSender(mailbox, source.from_address);
   const recipients = [...(source.to_addresses || []), ...(source.cc_addresses || []), ...(source.bcc_addresses || [])];
   if (!recipients.length) throw new ApiError(400, '原邮件没有有效收件人', 'invalid_recipient');
   const messageId = `<${crypto.randomUUID()}@${mailbox.domain}>`;

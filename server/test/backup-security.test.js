@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {
-  safeBackupName, unsafeSqlReason, resolvePublicUrl, validateBackupManifest,
+  createBackup, safeBackupName, unsafeSqlReason, resolvePublicUrl, validateBackupManifest,
   isManagedExtensionStatement, sanitizeRestoreSqlFile, sanitizeCustomDumpRestoreList,
   PG_DUMP_ARGS, PG_DUMP_STDIO, PG_RESTORE_ARGS, PG_VALIDATE_ARGS,
   canonicalJson, validateBackupEnvelopeHeader, backupEnvelopeSignature,
@@ -434,4 +434,10 @@ test('AES-256-GCM envelopes reject wrong passwords and payload tampering', async
   } finally {
     await fsPromises.rm(dir, { recursive: true, force: true });
   }
+});
+
+test('a safety snapshot cannot start an unencrypted dump', async t => {
+  const query = t.mock.method(pool, 'query', async () => { throw new Error('unexpected database access'); });
+  await assert.rejects(createBackup({ safetySnapshot: true }), { code: 'snapshot_password_required' });
+  assert.equal(query.mock.callCount(), 0);
 });

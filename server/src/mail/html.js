@@ -1,5 +1,5 @@
 import sanitizeHtml from 'sanitize-html';
-import juice from 'juice/client';
+import { inline } from '@css-inline/css-inline';
 
 const MAX_HTML_BYTES = 5_000_000;
 const SAFE_LINK_PROTOCOLS = new Set(['http:', 'https:', 'mailto:', 'tel:']);
@@ -139,11 +139,8 @@ export function sanitizeMailHtml(value, options = {}) {
   if (/<style\b/i.test(source)) {
     try {
       // Inline embedded template CSS before removing styles and class names.
-      // The synchronous client API never fetches external stylesheets or images.
-      source = juice(source, {
-        applyAttributesTableElements: false, applyWidthAttributes: false, applyHeightAttributes: false,
-        preserveMediaQueries: false, preserveFontFaces: false, preserveKeyFrames: false, preservePseudos: false
-      });
+      // Never resolve linked stylesheets (network or filesystem) in untrusted mail.
+      source = inline(source, { styleTags: 'inline', linkTags: 'remove' });
     } catch { /* Malformed templates still pass through the HTML/CSS allowlists. */ }
   }
 

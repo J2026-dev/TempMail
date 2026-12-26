@@ -151,7 +151,7 @@ export async function fetchRemoteMailImage(value, { allowStaticSvg = false } = {
 }
 
 export function registerRemoteImageRoute(app) {
-  app.get('/api/mail-image', requireAuth, rateLimit({ limit: 120, key: (req) => req.session.id }), asyncRoute(async (req, res) => {
+  app.get('/api/mail-image', requireAuth, rateLimit({ action: 'mail-image', limit: 120, key: (req) => req.session.id }), asyncRoute(async (req, res) => {
     const url = verifyRemoteImagePath(req.query.p, req.query.s, req.session.id);
     if (!url) return res.sendStatus(404);
     try {

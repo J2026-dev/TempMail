@@ -2,12 +2,12 @@ import express from 'express';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { query, transaction } from '../db.js';
-import { asyncRoute, sendData, ApiError } from '../http.js';
+import { asyncRoute, sendData, ApiError, boundRequestBody } from '../http.js';
 import { getSetting } from '../settings.js';
 import { agentAuth, requireScope } from '../middleware/agent-auth.js';
 import { parseAddressList } from '../mail/mailer.js';
 import { audit } from '../audit.js';
-import { assertMailboxCanSend, agentScopeMailboxPermission, mailboxPermissionAllows } from '../mailbox-permissions.js';
+import { assertMailboxCanSend, agentScopeMailboxPermission, mailboxPermissionAllows, resolveAuthorizedSender } from '../mailbox-permissions.js';
 import { sanitizeMailHtml, sanitizeOutboundHtml } from '../mail/html.js';
 import { receivedDetailFields } from '../mail/original.js';
 import { config } from '../config.js';
@@ -31,6 +31,7 @@ let activeAgentSends = 0;
 function limitAgentSends(req, res, next) {
   if (activeAgentSends >= 4) return next(new ApiError(429, 'Agent 发信请求过多，请稍后重试', 'upload_busy'));
   activeAgentSends++;
+  boundRequestBody(req, res);
   let released = false;
   const release = () => { if (!released) { released = true; activeAgentSends--; } };
   res.once('finish', release);
@@ -193,11 +194,7 @@ router.post('/send', requireScope('send'), limitAgentSends, sendJson, asyncRoute
   if (!to.length) throw new ApiError(400, '至少需要一个有效收件人', 'invalid_recipient');
   if (to.length + cc.length + bcc.length > 20) throw new ApiError(400, '单封邮件收件人过多', 'too_many_recipients');
   if (!input.subject && !input.text && !input.html) throw new ApiError(400, '邮件内容不能为空', 'empty_message');
-  const fromAddress = String(input.from || mailbox.address).toLowerCase();
-  if (fromAddress !== mailbox.address.toLowerCase()) {
-    const alias = await query('SELECT 1 FROM aliases WHERE lower(address)=$1 AND mailbox_id=$2 AND enabled=true', [fromAddress, mailbox.id]);
-    if (!alias.rows[0]) throw new ApiError(403, '发件地址不属于当前邮箱', 'invalid_sender');
-  }
+  const fromAddress = await resolveAuthorizedSender(mailbox, input.from);
   const files = [];
   let total = 0;
   for (const item of input.attachments || []) {

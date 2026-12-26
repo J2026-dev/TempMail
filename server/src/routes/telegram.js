@@ -21,7 +21,7 @@ router.post('/:mailboxId/bind-code', asyncRoute(async (req, res) => {
 
 router.get('/:mailboxId/status', asyncRoute(async (req, res) => {
   if (!(await canAccessMailbox(req.session, req.params.mailboxId))) throw new ApiError(403, '无权查看该邮箱', 'forbidden');
-  const { rows } = await query('SELECT id,telegram_user_id,telegram_username,notify_enabled,updated_at FROM telegram_links WHERE mailbox_id=$1', [req.params.mailboxId]);
+  const { rows } = await query('SELECT id,telegram_user_id,telegram_username,notify_enabled,updated_at FROM telegram_links WHERE mailbox_id=$1 AND verified_binding', [req.params.mailboxId]);
   sendData(res, rows);
 }));
 

@@ -19,3 +19,5 @@ audit-screenshots/
 .chrome-cdp/
 .tmp-*
 .tmp-*/
+.updates/
+.reference-*/

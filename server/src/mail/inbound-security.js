@@ -2,6 +2,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import { config } from '../config.js';
+import { getSetting } from '../settings.js';
 
 const SPAM_ACTIONS = new Set(['reject', 'add header', 'rewrite subject']);
 const AUTH_FAILURE = /^(?:DMARC_POLICY_(?:REJECT|QUARANTINE)|(?:R_)?SPF_FAIL|R_DKIM_REJECT)$/;
@@ -17,7 +18,7 @@ export function uncheckedSecurity(status, reason) {
 
 // Only scanner results are trusted, never Authentication-Results or X-Spam-*
 // supplied inside the message. Preserve original auth symbol scores/options.
-export function classifyRspamd(result) {
+export function classifyRspamd(result, { threshold = 6, enabled = true } = {}) {
   if (!result || typeof result !== 'object' || Array.isArray(result) || result.error
       || typeof result.score !== 'number' || !Number.isFinite(result.score)
       || typeof result.action !== 'string' || !result.action.trim()
@@ -39,7 +40,8 @@ export function classifyRspamd(result) {
   // Keep identity/reputation failures visible even when many content rules fire.
   const selected = new Set(risks.filter(([name]) => AUTH_FAILURE.test(name) || BLACKLIST.test(name)).map(([name]) => name));
   for (const [name] of risks) { if (selected.size >= 50) break; selected.add(name); }
-  const spam = policyRisk || SPAM_ACTIONS.has(result.action.trim().toLowerCase()) || result.score >= 6;
+  // The content switch must not suppress authentication or reputation checks.
+  const spam = policyRisk || (enabled && (SPAM_ACTIONS.has(result.action.trim().toLowerCase()) || result.score >= threshold));
   return { folder: spam ? 'spam' : 'inbox', spamScore: result.score,
     securityTags: risks.filter(([name]) => selected.has(name)).map(([name]) => name), authSummary };
 }
@@ -59,7 +61,7 @@ export function normalizeWhitelistSender(value) {
   return /^[^\s@<>]+@(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}$/.test(sender) ? sender : null;
 }
 
-function scanRequest(raw, context, url, timeoutMs) {
+function scanRequest(raw, context, url, timeoutMs, policy) {
   return new Promise((resolve, reject) => {
     const headers = {
       'Content-Type': 'message/rfc822', 'Content-Length': raw.length,
@@ -79,7 +81,7 @@ function scanRequest(raw, context, url, timeoutMs) {
       });
       res.on('error', reject);
       res.on('end', () => {
-        try { resolve(classifyRspamd(JSON.parse(Buffer.concat(chunks).toString('utf8')))); }
+        try { resolve(classifyRspamd(JSON.parse(Buffer.concat(chunks).toString('utf8')), policy)); }
         catch { reject(new Error('invalid_result')); }
       });
     });
@@ -91,7 +93,13 @@ function scanRequest(raw, context, url, timeoutMs) {
   });
 }
 
-export async function scanInboundMail(raw, envelope, { url = config.rspamdUrl, timeoutMs = config.rspamdTimeoutMs } = {}) {
+export async function scanInboundMail(raw, envelope, { url = config.rspamdUrl, timeoutMs = config.rspamdTimeoutMs, policy: policyOverride } = {}) {
+  let policy = policyOverride;
+  if (!policy) {
+    try { policy = await getSetting('spam_policy', {}); }
+    catch { policy = {}; }
+  }
+  const threshold = Number.isInteger(policy?.threshold) && policy.threshold >= 1 && policy.threshold <= 20 ? policy.threshold : 6;
   if (!url) return uncheckedSecurity('disabled', 'not_configured');
   try {
     const ip = String(envelope.remoteAddress || '').replace(/^::ffff:/, '');
@@ -103,10 +111,13 @@ export async function scanInboundMail(raw, envelope, { url = config.rspamdUrl, t
     }
     const endpoint = new URL('/checkv2', url);
     if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password) throw new Error('invalid_endpoint');
-    return await scanRequest(raw, { ip, helo, mailFrom, recipients }, endpoint, timeoutMs);
+    return await scanRequest(raw, { ip, helo, mailFrom, recipients }, endpoint, timeoutMs, { threshold, enabled: policy?.enabled !== false });
   } catch (error) {
     const reason = ['timeout', 'invalid_result', 'http_error', 'response_too_large', 'missing_context', 'invalid_endpoint'].includes(error.message)
       ? error.message : 'connection_error';
+    if (reason === 'missing_context') {
+      return { ...uncheckedSecurity('unavailable', reason), folder: 'spam', securityTags: ['SCAN_CONTEXT_INVALID'] };
+    }
     console.warn('[inbound-security] 检测不可用，邮件继续接收:', reason);
     return uncheckedSecurity('unavailable', reason);
   }

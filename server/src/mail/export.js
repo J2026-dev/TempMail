@@ -124,5 +124,11 @@ export function mailZip(entries) {
 export function sendMailDownload(res, filename, chunks, length, type = 'application/octet-stream') {
   res.set({ 'Content-Type': type, 'Content-Disposition': `attachment; filename="${filename}"`,
     'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Length': length });
-  return pipeline(Readable.from(chunks), res);
+  const signal = AbortSignal.timeout(120_000);
+  const idle = () => res.destroy();
+  res.setTimeout?.(30_000, idle);
+  return pipeline(Readable.from(chunks), res, { signal }).finally(() => {
+    res.off('timeout', idle);
+    if (res.socket) res.setTimeout?.(0);
+  });
 }

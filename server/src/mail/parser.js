@@ -142,7 +142,7 @@ function extractMagicLink(html, text) {
   const source = `${text || ''}\n${html || ''}`;
   const match = source.match(/https?:\/\/[^\s"'<>]+/i);
   if (!match) return null;
-  const url = match[0].replace(/[).,;!]+$/, '');
+  const url = match[0].replace(/&amp;/gi, '&').replace(/[).,;!]+$/, '');
   return /verify|confirm|magic|login|signin|auth|token|reset/i.test(url) ? url.slice(0, 2048) : null;
 }
 
@@ -263,8 +263,14 @@ async function insertReceivedAttachments(client, messageId, attachments) {
     rows = [];
     bytes = 0;
   };
+  let stored = 0;
+  let remainingBytes = 30 * 1024 * 1024;
   for (const attachment of attachments || []) {
+    if (stored >= 300) break;
     if (!attachment.content || attachment.content.length > MAX_STORED_ATTACHMENT_BYTES) continue;
+    if (attachment.content.length > remainingBytes) continue;
+    remainingBytes -= attachment.content.length;
+    stored++;
     const filename = (pgText(attachment.filename) || 'attachment.bin').slice(0, 255);
     const contentType = pgText(attachment.contentType) || 'application/octet-stream';
     const contentId = pgText(attachment.cid) || null;

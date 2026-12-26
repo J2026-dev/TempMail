@@ -59,6 +59,9 @@ jobs:
       - name: Test update worker
         run: bash scripts/test-update.sh
 
+      - name: Test rollback recovery
+        run: bash scripts/test-rollback.sh
+
       - name: Validate Docker Compose
         run: |
           cp .env.example .env

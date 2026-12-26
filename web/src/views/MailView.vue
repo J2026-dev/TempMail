@@ -40,6 +40,13 @@ const activeFolder = ref('inbox');
 const messages = ref([]);
 const messageList = ref(null);
 const selected = ref(null);
+const emailLink = computed(() => {
+  try {
+    const url = new URL(selected.value?.magic_link);
+    if (['http:', 'https:'].includes(url.protocol)) return url;
+  } catch { /* Ignore malformed links from historical imports. */ }
+  return null;
+});
 const selectedKind = ref('mail');
 const downloadingMail = ref(false);
 const selectedIds = ref([]);
@@ -726,10 +733,10 @@ onBeforeUnmount(() => {
             <div><span>自动识别到验证码</span><strong class="mono">{{ selected.verification_code }}</strong></div>
             <button class="btn primary sm" type="button" @click="copy(selected.verification_code, '验证码')"><Copy :size="14" />复制验证码</button>
           </div>
-          <div v-if="selected.magic_link" class="magic-callout">
-            <div><span>登录链接</span><p class="mono">{{ selected.magic_link }}</p></div>
-            <button class="btn sm" type="button" @click="copy(selected.magic_link, '登录链接')"><Copy :size="14" />复制</button>
-            <a class="icon-button" :href="selected.magic_link" target="_blank" rel="noopener noreferrer nofollow" aria-label="打开登录链接"><ExternalLink :size="15" /></a>
+          <div v-if="emailLink" class="magic-callout">
+            <div><span>邮件中的链接 · {{ emailLink.host }}（未验证）</span><p class="mono">{{ emailLink.href }}</p></div>
+            <button class="btn sm" type="button" @click="copy(emailLink.href, '邮件链接')"><Copy :size="14" />复制</button>
+            <a class="icon-button" :href="emailLink.href" target="_blank" rel="noopener noreferrer nofollow" aria-label="打开未验证的邮件链接"><ExternalLink :size="15" /></a>
           </div>
 
           <div v-if="selectedKind === 'sent'" class="delivery-strip">

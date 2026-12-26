@@ -14,6 +14,7 @@ const active = { role: 'admin', status: 'active' };
 test('account deletion requires admin and CSRF, preserves mailboxes and never removes the last active admin', async (t) => {
   const users = new Map([[alice, active], [bob, active], [carol, { role: 'user', status: 'active' }], [dave, { role: 'admin', status: 'disabled' }]]);
   const audited = [];
+  const revoked = [];
   const count = () => [...users.values()].filter((user) => user.role === 'admin' && user.status === 'active').length;
   let queued = Promise.resolve();
   t.mock.method(pool, 'query', async (sql, args) => {
@@ -46,7 +47,10 @@ test('account deletion requires admin and CSRF, preserves mailboxes and never re
           users.set(userId, user);
           return { rows: [user] };
         }
-        if (sql === 'DELETE FROM sessions WHERE user_id=$1') return {};
+        if (/^(?:UPDATE api_keys SET revoked_at|DELETE FROM (?:telegram_links|telegram_link_trash|telegram_bind_codes|sessions) WHERE)/.test(sql)) {
+          revoked.push([id, sql.split(' ')[sql.startsWith('UPDATE') ? 1 : 2]]);
+          return {};
+        }
         assert.fail(`Unexpected query, account deletion must not delete mailbox data: ${sql}`);
       }
     };
@@ -74,7 +78,10 @@ test('account deletion requires admin and CSRF, preserves mailboxes and never re
   assert.equal((await request(carol, { role: 'user' })).status, 403);
   assert.equal((await request(carol, { csrf: false })).status, 403);
   assert.equal((await (await request(alice)).json()).code, 'self_delete');
+  assert.equal((await (await request(alice.toUpperCase(), { body: { role: 'user' } })).json()).code, 'self_demote');
   assert.equal((await request(carol)).status, 200);
+  assert.deepEqual(revoked.filter(([id]) => id === carol).map(([, table]) => table),
+    ['api_keys', 'telegram_bind_codes', 'telegram_links', 'telegram_link_trash', 'sessions']);
   assert.equal((await request(carol)).status, 404);
   assert.equal((await (await fetch(`${base}?search=no-match`)).json()).data.activeAdmins, 2);
 

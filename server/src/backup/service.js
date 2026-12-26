@@ -12,8 +12,9 @@ import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
 import { createGunzip } from 'node:zlib';
 import { config } from '../config.js';
-import { migrate, query } from '../db.js';
-import { getSetting, setSetting } from '../settings.js';
+import { isDeepStrictEqual } from 'node:util';
+import { migrate, query, transaction } from '../db.js';
+import { getSetting, getSettings, setSetting } from '../settings.js';
 import { decryptSecret, backupManifestSignature, verifyBackupManifestSignature } from '../security.js';
 import { assertPublicIp } from '../net-utils.js';
 import { ApiError } from '../http.js';
@@ -236,7 +237,8 @@ function scanSqlStatement(sql, { customDump = false } = {}) {
     [/\bCOPY\b[\s\S]*\b(?:FROM|TO)\s+PROGRAM\b/i, '备份包含 COPY PROGRAM'],
     [/\bALTER\s+SYSTEM\b/i, '备份包含 ALTER SYSTEM'],
     [/\b(?:CREATE|ALTER|DROP)\s+(?:ROLE|USER|DATABASE|TABLESPACE)\b/i, '备份包含数据库账户或表空间操作'],
-    [/\b(?:SET|RESET)\s+(?:ROLE|SESSION\s+AUTHORIZATION)\b/i, '备份包含角色切换操作'],
+    [/\b(?:SET|RESET)\s+(?:(?:LOCAL|SESSION)\s+)?(?:ROLE|SESSION\s+AUTHORIZATION)\b/i, '备份包含角色切换操作'],
+    [/^\s*(?:END|ABORT)\b/i, '备份包含自行管理的事务控制'],
     [/\b(?:BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|SAVEPOINT|RELEASE\s+SAVEPOINT)\b/i, '备份包含自行管理的事务控制'],
     [/\bDO\b/i, '备份包含 DO 代码块'],
     [/\bLOAD\b/i, '备份包含动态库加载'],
@@ -703,10 +705,8 @@ async function discardResponse(response) {
 }
 
 async function webdavConfig() {
-  const [url, username, passwordEnc, allowHttp] = await Promise.all([
-    getSetting('webdav_url', ''), getSetting('webdav_username', ''),
-    getSetting('webdav_password_enc', ''), getSetting('webdav_allow_http', false)
-  ]);
+  const { webdav_url: url, webdav_username: username = '', webdav_password_enc: passwordEnc, webdav_allow_http: allowHttp } =
+    await getSettings(['webdav_url', 'webdav_username', 'webdav_password_enc', 'webdav_allow_http']);
   if (!url) throw new Error('尚未配置 WebDAV');
   const resolved = await resolvePublicUrl(url, { allowHttp: Boolean(allowHttp) });
   return { base: resolved.url, username, password: decryptSecret(passwordEnc), allowHttp: Boolean(allowHttp) };
@@ -867,7 +867,17 @@ export function webdavResponseIsFile(xml) {
       && /<(?:[a-z0-9_-]+:)?resourcetype\s*(?:\/>|>\s*<\/(?:[a-z0-9_-]+:)?resourcetype\s*>)/i.test(propstat));
 }
 
-function encryptionKey(password, salt) { return crypto.scryptSync(String(password), salt, 32); }
+const KDF = Object.freeze({ algorithm: 'scrypt', version: 1, N: 65536, r: 8, p: 1 });
+function encryptionKey(password, salt, kdf) {
+  if (kdf !== undefined && !isDeepStrictEqual(kdf, KDF)) throw new Error('备份 KDF 参数无效');
+  return crypto.scryptSync(String(password), salt, 32, { N: kdf ? KDF.N : 16384, r: 8, p: 1, maxmem: 96 * 1024 * 1024 });
+}
+
+export function validateBackupPassword(password) {
+  if (password && (password.trim().length < 12 || new Set(password.trim()).size < 5)) {
+    throw new ApiError(400, '新备份密码需至少 12 位，包含至少 5 种不同字符', 'weak_backup_password');
+  }
+}
 
 async function encryptFile(source, target, password) {
   const salt = crypto.randomBytes(16);
@@ -950,6 +960,7 @@ export function validateBackupEnvelopeHeader(header, { filename = null } = {}) {
   if (header.encrypted) {
     if (!header.encryption || header.encryption.algorithm !== 'aes-256-gcm' ||
         !decodeBase64Url(header.encryption.salt, 16) || !decodeBase64Url(header.encryption.iv, 12) ||
+        (header.encryption.kdf !== undefined && !isDeepStrictEqual(header.encryption.kdf, KDF)) ||
         header.encryption.tagLength !== 16) {
       throw new Error('备份信封加密参数无效');
     }
@@ -1013,6 +1024,7 @@ export async function writeBackupEnvelope(source, target, { filename, encryption
     iv = crypto.randomBytes(12);
     fields.encryption = {
       algorithm: 'aes-256-gcm',
+      kdf: KDF,
       salt: salt.toString('base64url'),
       iv: iv.toString('base64url'),
       tagLength: 16
@@ -1027,7 +1039,7 @@ export async function writeBackupEnvelope(source, target, { filename, encryption
   try { await handle.write(prefix, 0, prefix.length, 0); }
   finally { await handle.close(); }
   if (encryptionPassword) {
-    const cipher = crypto.createCipheriv('aes-256-gcm', encryptionKey(encryptionPassword, salt), iv);
+    const cipher = crypto.createCipheriv('aes-256-gcm', encryptionKey(encryptionPassword, salt, KDF), iv);
     await pipeline(fs.createReadStream(source), cipher, fs.createWriteStream(target, { flags: 'a', mode: 0o600 }));
     await fsPromises.appendFile(target, cipher.getAuthTag());
   } else {
@@ -1063,7 +1075,7 @@ export async function extractBackupEnvelopePayload(source, target, envelope, pas
     } finally { await handle.close(); }
     const decipher = crypto.createDecipheriv(
       'aes-256-gcm',
-      encryptionKey(password, Buffer.from(header.encryption.salt, 'base64url')),
+      encryptionKey(password, Buffer.from(header.encryption.salt, 'base64url'), header.encryption.kdf),
       Buffer.from(header.encryption.iv, 'base64url')
     );
     decipher.setAuthTag(tag);
@@ -1119,6 +1131,10 @@ function timestampName() {
 }
 
 export async function createBackup({ createdBy = null, destination = 'local', encryptionPassword = '', safetySnapshot = false } = {}) {
+  if (safetySnapshot && !encryptionPassword) {
+    throw new ApiError(400, '必须提供安全快照密码或先配置备份加密', 'snapshot_password_required');
+  }
+  if (!safetySnapshot) validateBackupPassword(encryptionPassword);
   if (backupRunning || cleanupRunning || (!safetySnapshot && (restoreRunning || remoteRestoreRunning))) {
     throw new ApiError(409, '已有备份、恢复或清理任务正在运行，请稍后重试', 'backup_busy');
   }
@@ -1324,22 +1340,25 @@ async function backupEncryptionPassword() {
   return password;
 }
 
-async function createSafetyBackup(createdBy) {
-  return createBackup({
-    createdBy,
-    destination: 'local',
-    safetySnapshot: true,
-    encryptionPassword: await backupEncryptionPassword()
-  });
+async function createSafetyBackup(createdBy, password) {
+  const encryptionPassword = password || await backupEncryptionPassword();
+  return createBackup({ createdBy, destination: 'local', safetySnapshot: true, encryptionPassword });
+}
+
+export async function revokeRestoredCredentials(client) {
+  await client.query('DELETE FROM sessions');
+  await client.query('DELETE FROM site_access_sessions');
+  await client.query('UPDATE api_keys SET revoked_at=now() WHERE revoked_at IS NULL');
+  await client.query('DELETE FROM telegram_bind_codes');
+  await client.query('DELETE FROM telegram_links');
+  await client.query('DELETE FROM telegram_link_trash');
+  await client.query("UPDATE mailboxes SET deleted_by_id='' WHERE deleted_by_type='telegram'");
 }
 
 async function finishRestore(createdBy, sourceBytes, safetyBackup) {
-  // Restored sessions are untrusted historical credentials. Force every
-  // account to authenticate again after a database restore.
-  await query('DELETE FROM sessions');
-  // A dump recreates the schema as it existed at backup time. Upgrade it
-  // before returning success so older backups can be used without a restart.
+  // Upgrade legacy schemas before touching tables introduced after the dump.
   await migrate();
+  await transaction(revokeRestoredCredentials);
   await query(
     `INSERT INTO audit_logs(actor_type,actor_id,action,target_type,metadata)
      VALUES($1,$2,$3,$4,$5::jsonb)`,
@@ -1365,7 +1384,7 @@ async function restoreLegacyFile(source, {
     await validateRestoreSqlFile(sanitizedFile);
     // Keep a known-good snapshot before any destructive import. If this fails,
     // the restore is aborted before the current database is touched.
-    const safetyBackup = await createSafetyBackup(createdBy);
+    const safetyBackup = await createSafetyBackup(createdBy, password);
     await restoreSqlFile(removedStatements > 0 ? sanitizedFile : sqlFile);
     await finishRestore(createdBy, stat.size, safetyBackup.filename);
     return { restored: true, safetyBackup: safetyBackup.filename, legacy: true };
@@ -1413,7 +1432,7 @@ async function restoreBackupFile(source, {
     await validateCustomDumpFile(dumpFile);
     await writeCustomDumpRestoreList(dumpFile, restoreListFile);
     await assertSafeRestoreRole();
-    const safetyBackup = await createSafetyBackup(createdBy);
+    const safetyBackup = await createSafetyBackup(createdBy, password);
     await restoreArchiveFile(dumpFile, restoreListFile);
     await finishRestore(createdBy, stat.size, safetyBackup.filename);
     return { restored: true, safetyBackup: safetyBackup.filename, format: 'v2' };

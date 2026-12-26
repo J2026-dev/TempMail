@@ -42,7 +42,7 @@ export const config = {
   // Trusting a fixed number of hops lets a client spoof X-Forwarded-For when
   // requests can reach the app through a shorter path. If explicit proxy IPs
   // are not configured, index.js limits trust to local/private proxy ranges.
-  trustProxy: bool(process.env.TRUST_PROXY, true),
+  trustProxy: bool(process.env.TRUST_PROXY, false),
   webRoot: path.resolve(process.env.WEB_ROOT || '../web/dist'),
   backupDir: path.resolve(process.env.BACKUP_DIR || './backups'),
   migrationDir: path.resolve(process.env.MIGRATION_DIR || path.join(process.env.BACKUP_DIR || './backups', '.migration')),

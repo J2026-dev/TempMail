@@ -383,6 +383,21 @@ test('rate limiter bounds its in-memory bucket map', () => {
   clearRateLimitBuckets();
 });
 
+test('rate limit buckets use explicit actions rather than raw request paths', () => {
+  clearRateLimitBuckets();
+  const auth = rateLimit({ action: 'auth.login', limit: 1, key: req => req.ip });
+  const register = rateLimit({ action: 'auth.register', limit: 1, key: req => req.ip });
+  const run = (guard, path) => {
+    let error = null;
+    guard({ method: 'POST', path, ip: '198.51.100.33' }, {}, value => { error = value || null; });
+    return error;
+  };
+  assert.equal(run(auth, '/api/auth/login'), null);
+  assert.equal(run(auth, '/API/AUTH/LOGIN/').code, 'rate_limited');
+  assert.equal(run(register, '/api/auth/register'), null);
+  clearRateLimitBuckets();
+});
+
 test('mailbox password hashes are salted and legacy hashes remain verifiable', async () => {
   const first = await hashAddressPassword('mailbox-password');
   const second = await hashAddressPassword('mailbox-password');

@@ -1,7 +1,7 @@
 import { query, transaction } from '../db.js';
 import { deliverMessage } from './mailer.js';
 import { eventBus } from '../events.js';
-import { mailboxSendBlockReason } from '../mailbox-permissions.js';
+import { mailboxSendBlockReason, resolveAuthorizedSender } from '../mailbox-permissions.js';
 
 let activeRun;
 let stopping = false;
@@ -87,7 +87,7 @@ async function processOne() {
               d.id AS domain_id, d.name AS domain_name, d.status AS domain_status,
               d.dkim_selector, d.dkim_private_key_enc
          FROM sent_messages sm JOIN mailboxes m ON m.id=sm.mailbox_id
-         LEFT JOIN domains d ON d.name = split_part(sm.from_address, '@', 2)
+         JOIN domains d ON d.id=m.domain_id
         WHERE sm.id=$1`,
       [job.sent_message_id]
     );
@@ -95,6 +95,7 @@ async function processOne() {
     if (!sent) throw new Error('待发送邮件不存在');
     const blocked = mailboxSendBlockReason(sent);
     if (blocked) throw new Error(blocked.message);
+    await resolveAuthorizedSender(sent, sent.from_address);
     const { rows: attachments } = await query(
       'SELECT filename, content_type, content_id, data FROM attachments WHERE sent_message_id=$1',
       [sent.id]

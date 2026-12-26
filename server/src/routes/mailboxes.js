@@ -70,8 +70,8 @@ const claimable = `m.owner_user_id IS NULL AND m.deleted_at IS NULL AND m.disabl
   AND (m.expires_at IS NULL OR m.expires_at>now())`;
 const dummyClaimHash = hashAddressPassword('unavailable mailbox');
 router.post('/claim', requireUser,
-  rateLimit({ limit: 15, windowMs: 15 * 60_000 }),
-  rateLimit({ limit: 8, windowMs: 15 * 60_000, key: (req) => `user:${req.session.userId}` }), asyncRoute(async (req, res) => {
+  rateLimit({ action: 'mailboxes.claim.ip', limit: 15, windowMs: 15 * 60_000 }),
+  rateLimit({ action: 'mailboxes.claim.user', limit: 8, windowMs: 15 * 60_000, key: (req) => `user:${req.session.userId}` }), asyncRoute(async (req, res) => {
   const { address, password } = z.object({ address: z.string().trim().email().max(320), password: z.string().min(1).max(128) }).parse(req.body || {});
   const failure = () => new ApiError(403, '邮箱地址或密码不正确，或该邮箱当前不可绑定', 'mailbox_claim_denied');
   const { rows: [mailbox] } = await query(`SELECT m.id,m.password_hash FROM mailboxes m JOIN domains d ON d.id=m.domain_id
@@ -112,7 +112,10 @@ router.patch('/:id', asyncRoute(async (req, res) => {
   const updated = await transaction(async (client) => {
     const { rows } = await client.query(`UPDATE mailboxes SET ${fields.join(',')},updated_at=now() WHERE id=$${i} AND deleted_at IS NULL RETURNING id,address,label,expires_at,disabled,can_send,can_receive`, values);
     if (!rows[0]) throw new ApiError(404, '邮箱不存在', 'not_found');
-    if (revokeMailboxSessions) await client.query('DELETE FROM sessions WHERE mailbox_id=$1', [req.params.id]);
+    if (revokeMailboxSessions) {
+      await client.query('DELETE FROM sessions WHERE mailbox_id=$1', [req.params.id]);
+      await client.query('UPDATE api_keys SET revoked_at=COALESCE(revoked_at,now()) WHERE mailbox_id=$1', [req.params.id]);
+    }
     return rows[0];
   });
   await audit(req, 'mailbox.update', { targetType: 'mailbox', targetId: req.params.id });
@@ -133,6 +136,7 @@ router.delete('/:id', asyncRoute(async (req, res) => {
     if (!rows[0]) throw new ApiError(404, '邮箱不存在', 'not_found');
     await client.query('UPDATE domains SET catch_all_mailbox_id=NULL,updated_at=now() WHERE catch_all_mailbox_id=$1', [req.params.id]);
     await client.query('DELETE FROM sessions WHERE mailbox_id=$1', [req.params.id]);
+    await client.query('UPDATE api_keys SET revoked_at=now() WHERE mailbox_id=$1 AND revoked_at IS NULL', [req.params.id]);
   });
   await audit(req, 'mailbox.delete', { targetType: 'mailbox', targetId: req.params.id });
   sendData(res, { deleted: true });
@@ -169,7 +173,15 @@ router.get('/:id/members', asyncRoute(async (req, res) => {
   });
 }));
 
-router.post('/:id/members', asyncRoute(async (req, res) => {
+async function revokeMemberLinks(client, mailboxId, userId) {
+  // Lock/delete outstanding codes before links: a concurrent bind locks its code first.
+  const params = [mailboxId, userId];
+  await client.query('DELETE FROM telegram_bind_codes WHERE mailbox_id=$1 AND created_by=$2 AND used_at IS NULL', params);
+  await client.query('DELETE FROM telegram_links WHERE mailbox_id=$1 AND created_by=$2', params);
+  await client.query('DELETE FROM telegram_link_trash WHERE mailbox_id=$1 AND created_by=$2', params);
+}
+
+router.post('/:id/members', rateLimit({ action: 'mailbox.invite', limit: 60, key: req => req.session?.userId || req.ip }), asyncRoute(async (req, res) => {
   await requireMemberManager(req);
   const input = z.object({
     email: z.string().trim().email().max(320).transform((value) => value.toLowerCase()),
@@ -203,6 +215,7 @@ router.post('/:id/members', asyncRoute(async (req, res) => {
        ON CONFLICT(mailbox_id,user_id) DO UPDATE SET permission=EXCLUDED.permission`,
       [req.params.id, user.id, input.permission]
     );
+    if (input.permission !== 'manage' && existing) await revokeMemberLinks(client, req.params.id, user.id);
   });
   await audit(req, 'mailbox.member.upsert', {
     targetType: 'mailbox', targetId: req.params.id,
@@ -216,10 +229,14 @@ router.patch('/:id/members/:userId', asyncRoute(async (req, res) => {
   const memberId = z.string().uuid().safeParse(req.params.userId);
   if (!memberId.success) throw new ApiError(400, '成员 ID 格式无效', 'invalid_member_id');
   const input = z.object({ permission: z.enum(['read', 'write', 'manage']) }).parse(req.body || {});
-  const { rows } = await query(
-    'UPDATE mailbox_members SET permission=$1 WHERE mailbox_id=$2 AND user_id=$3 RETURNING user_id,permission',
-    [input.permission, req.params.id, memberId.data]
-  );
+  const { rows } = await transaction(async (client) => {
+    const result = await client.query(
+      'UPDATE mailbox_members SET permission=$1 WHERE mailbox_id=$2 AND user_id=$3 RETURNING user_id,permission',
+      [input.permission, req.params.id, memberId.data]
+    );
+    if (result.rows.length && input.permission !== 'manage') await revokeMemberLinks(client, req.params.id, memberId.data);
+    return result;
+  });
   if (!rows[0]) throw new ApiError(404, '成员不存在', 'member_not_found');
   await audit(req, 'mailbox.member.update', {
     targetType: 'mailbox', targetId: req.params.id,
@@ -232,11 +249,14 @@ router.delete('/:id/members/:userId', asyncRoute(async (req, res) => {
   await requireMemberManager(req);
   const memberId = z.string().uuid().safeParse(req.params.userId);
   if (!memberId.success) throw new ApiError(400, '成员 ID 格式无效', 'invalid_member_id');
-  const { rows } = await query(
-    'DELETE FROM mailbox_members WHERE mailbox_id=$1 AND user_id=$2 RETURNING user_id',
-    [req.params.id, memberId.data]
-  );
-  if (!rows[0]) throw new ApiError(404, '成员不存在', 'member_not_found');
+  await transaction(async (client) => {
+    const { rows } = await client.query(
+      'DELETE FROM mailbox_members WHERE mailbox_id=$1 AND user_id=$2 RETURNING user_id',
+      [req.params.id, memberId.data]
+    );
+    if (!rows[0]) throw new ApiError(404, '成员不存在', 'member_not_found');
+    await revokeMemberLinks(client, req.params.id, memberId.data);
+  });
   await audit(req, 'mailbox.member.remove', {
     targetType: 'mailbox', targetId: req.params.id, metadata: { memberId: memberId.data }
   });

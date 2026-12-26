@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 umask 077
+source "$(dirname "${BASH_SOURCE[0]}")/source.sh"
 
 ROOT_DIR="${TEMPMAIL_DIR:-/opt/tempmail}"
 REPO_SLUG="${TEMPMAIL_REPO:-J2026-dev/TempMail}"
-REPO_REF="${TEMPMAIL_REF:-main}"
+REPO_REF="${TEMPMAIL_REF:-}"
 WORK_DIR=""
 MODE="${1:-update}"
 [[ $# -gt 0 ]] && shift || true
@@ -307,12 +308,21 @@ restore_snapshot() {
   verify_snapshot "$snapshot"
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
   failed_dir="$SNAPSHOT_ROOT/failed-$stamp-$$"
+  # Keep the current recovery plus four previous attempts, including early failures.
+  local -a prior=()
+  local old
+  mapfile -t prior < <(find "$SNAPSHOT_ROOT" -mindepth 1 -maxdepth 1 -type d -name 'failed-*' -printf '%f\n' | sort -r)
+  for old in "${prior[@]:4}"; do
+    [[ "$old" =~ ^failed-[0-9]{8}T[0-9]{6}Z-[0-9]+$ ]] || continue
+    rm -rf -- "$SNAPSHOT_ROOT/$old" || return 1
+  done
   mkdir -p "$failed_dir/staged" || return 1
   chmod 700 "$failed_dir" || return 1
   staged="$failed_dir/staged"
   # Validate and unpack before stopping mail or changing live source files.
   tar -xzf "$snapshot/source.tar.gz" -C "$staged" || return 1
   [[ -f "$staged/.env" && -f "$staged/docker-compose.yml" ]] || { warn "回滚源码缺少配置文件"; return 1; }
+  disable_admin_reset "$staged/.env" || return 1
   warn "正在回滚到：$(basename "$snapshot")"
   if [[ "$TEST_MODE" != "1" ]]; then
     local image
@@ -371,7 +381,8 @@ case "$MODE" in
     ;;
   rollback|--rollback)
     target="${1:-latest}"
-    if [[ "${2:-}" != "--yes" && -t 0 ]]; then
+    if [[ "${2:-}" != "--yes" ]]; then
+      [[ -t 0 ]] || die "非交互回滚必须显式传入 --yes"
       printf '回滚会覆盖当前源码、配置和数据库。输入 ROLLBACK 继续：' >&2
       read -r answer || die "已取消"
       [[ "$answer" == "ROLLBACK" ]] || die "已取消"
@@ -396,41 +407,24 @@ esac
 WORK_DIR="$(mktemp -d)"
 SOURCE_DIR="${TEMPMAIL_SOURCE_DIR:-}"
 
+if [[ -z "$SOURCE_DIR" ]]; then
+  [[ "$REPO_REF" =~ ^[0-9a-f]{40}$ && "${TEMPMAIL_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] \
+    || die "请指定可信完整提交 TEMPMAIL_REF 和归档 TEMPMAIL_SHA256，或提供已验证的 TEMPMAIL_SOURCE_DIR"
+  log "下载固定版本 $REPO_SLUG@$REPO_REF"
+  retry curl -fL --connect-timeout 20 --max-time 180 \
+    "https://codeload.github.com/$REPO_SLUG/tar.gz/$REPO_REF" -o "$WORK_DIR/repo.tar.gz" || die "下载失败"
+  (cd "$WORK_DIR" && printf '%s  repo.tar.gz\n' "$TEMPMAIL_SHA256" | sha256sum -c -) || die "归档摘要不匹配，更新已中止"
+  SOURCE_DIR="$WORK_DIR/source"
+  mkdir -p "$SOURCE_DIR"
+  tar -xzf "$WORK_DIR/repo.tar.gz" -C "$SOURCE_DIR" --no-same-owner --strip-components=1
+fi
+SOURCE_DIR="$(cd "$SOURCE_DIR" && pwd -P)" || die "更新目录无效"
+[[ -f "$SOURCE_DIR/docker-compose.yml" && -f "$SOURCE_DIR/scripts/install.sh" ]] || die "更新源不完整"
+[[ "$SOURCE_DIR" != "$(cd "$ROOT_DIR" && pwd -P)" ]] || die "更新源必须独立于安装目录"
 SNAPSHOT_DIR=""
+disable_admin_reset "$ROOT_DIR/.env" || die "无法清除旧的管理员重置标记"
 create_snapshot
 export TEMPMAIL_ROLLBACK_DIR="$SNAPSHOT_DIR"
-
-update_source() {
-  if [[ -n "$SOURCE_DIR" ]]; then
-    SOURCE_DIR="$(cd "$SOURCE_DIR" && pwd)" || return 1
-    if [[ ! -f "$SOURCE_DIR/docker-compose.yml" || ! -f "$SOURCE_DIR/scripts/install.sh" ]]; then
-      warn "本地更新源不完整：$SOURCE_DIR"
-      return 1
-    fi
-    log "使用本地更新源：$SOURCE_DIR"
-    if [[ "$(cd "$SOURCE_DIR" && pwd -P)" != "$(cd "$ROOT_DIR" && pwd -P)" ]]; then
-      cp -a "$SOURCE_DIR"/. "$ROOT_DIR"/ || return 1
-    fi
-  elif [[ -d "$ROOT_DIR/.git" ]] && command -v git >/dev/null 2>&1; then
-    log "从 Git 更新 $REPO_SLUG@$REPO_REF"
-    retry git -C "$ROOT_DIR" pull --ff-only origin "$REPO_REF" || return 1
-  else
-    command -v curl >/dev/null 2>&1 || { warn "缺少 curl"; return 1; }
-    command -v tar >/dev/null 2>&1 || { warn "缺少 tar"; return 1; }
-    log "从 GitHub 下载 $REPO_SLUG@$REPO_REF"
-    retry curl -fL --connect-timeout 20 \
-      "https://codeload.github.com/$REPO_SLUG/tar.gz/$REPO_REF" -o "$WORK_DIR/repo.tar.gz" \
-      || return 1
-    mkdir -p "$WORK_DIR/source"
-    tar -xzf "$WORK_DIR/repo.tar.gz" -C "$WORK_DIR/source" --strip-components=1 || return 1
-    if [[ ! -f "$WORK_DIR/source/docker-compose.yml" || ! -f "$WORK_DIR/source/scripts/install.sh" ]]; then
-      warn "更新包结构不完整"
-      return 1
-    fi
-    SOURCE_DIR="$WORK_DIR/source"
-    cp -a "$SOURCE_DIR"/. "$ROOT_DIR"/ || return 1
-  fi
-}
 
 rollback_after_failure() {
   local reason="$1"
@@ -452,7 +446,7 @@ rollback_after_failure() {
   die "更新失败且自动回滚未完成；请保留服务器现场并检查 $SNAPSHOT_DIR"
 }
 
-if ! update_source; then
+if ! copy_project "$SOURCE_DIR" "$ROOT_DIR"; then
   rollback_after_failure "源码下载或覆盖失败"
 fi
 

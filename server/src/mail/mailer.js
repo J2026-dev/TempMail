@@ -1,4 +1,5 @@
 import dns from 'node:dns/promises';
+import { addAbortListener } from 'node:events';
 import net from 'node:net';
 import nodemailer from 'nodemailer';
 import { config } from '../config.js';
@@ -35,13 +36,23 @@ async function resolvePublicAddress(host) {
   return addresses[0].address;
 }
 
-export async function resolveMailExchangers(domain) {
+async function boundedLookup(lookup, signal) {
+  signal.throwIfAborted();
+  let handle;
+  try {
+    return await Promise.race([lookup, new Promise((_, reject) => {
+      handle = addAbortListener(signal, () => reject(signal.reason));
+    })]);
+  } finally { handle?.[Symbol.dispose](); }
+}
+
+export async function resolveMailExchangers(domain, signal = AbortSignal.timeout(30_000)) {
   const name = String(domain || '').toLowerCase().replace(/\.$/, '');
   if (!name || net.isIP(name) || BLOCKED_SUFFIXES.some((suffix) => name.endsWith(suffix)) || name === 'localhost') {
     throw new Error('目标邮件域名不允许投递');
   }
   let records = [];
-  try { records = await dns.resolveMx(name); }
+  try { records = await boundedLookup(dns.resolveMx(name), signal); }
   catch (error) { if (error.code !== 'ENOTFOUND' && error.code !== 'ENODATA') throw error; }
   let hosts;
   if (records.length) {
@@ -51,7 +62,10 @@ export async function resolveMailExchangers(domain) {
   }
   if (!hosts.length) throw new Error('收件域名没有可用的 MX 记录');
   const resolved = [];
-  for (const host of hosts) resolved.push({ host, address: await resolvePublicAddress(host) });
+  for (const host of hosts.slice(0, 10)) {
+    signal.throwIfAborted();
+    resolved.push({ host, address: await boundedLookup(resolvePublicAddress(host), signal) });
+  }
   return resolved;
 }
 
@@ -96,9 +110,11 @@ export async function deliverMessage({
   sent, domain, attachments = [], skipDomains = new Set(), skipRecipients = new Set(), onRecipientsDelivered = null,
   onDomainDelivered = null, onDomainFailed = null
 }) {
+  const signal = AbortSignal.timeout(180_000);
   const recipients = [...(sent.to_addresses || []), ...(sent.cc_addresses || []), ...(sent.bcc_addresses || [])]
     .map(normalizeEmail).filter(Boolean);
   if (!recipients.length) throw new Error('收件人地址无效');
+  if (new Set(recipients).size > 20) throw new Error('单封邮件最多允许 20 位收件人');
   const { rows: localDomains } = await query("SELECT lower(name) AS name FROM domains WHERE status='active'");
   const local = new Set(localDomains.map((row) => row.name));
   const groups = new Map();
@@ -129,12 +145,14 @@ export async function deliverMessage({
   } : undefined;
   const delivered = [];
   for (const [recipientDomain, envelopeRecipients] of groups) {
+    signal.throwIfAborted();
     if (skipDomains.has(recipientDomain)) continue;
     try {
-      const mxHosts = await resolveMailExchangers(recipientDomain);
+      const mxHosts = await resolveMailExchangers(recipientDomain, signal);
       let lastError;
       let pending = envelopeRecipients;
       for (const target of mxHosts) {
+        signal.throwIfAborted();
         let info;
         try {
           const transporter = nodemailer.createTransport({
@@ -142,8 +160,8 @@ export async function deliverMessage({
             port: 25,
             secure: false,
             name: config.smtpHostname || (config.mailDomain ? `mail.${config.mailDomain}` : config.defaultDomain) || 'tempmail.local',
-            connectionTimeout: 15000,
-            greetingTimeout: 15000,
+            connectionTimeout: 10000,
+            greetingTimeout: 10000,
             socketTimeout: 30000,
             disableFileAccess: true,
             disableUrlAccess: true,
@@ -151,6 +169,7 @@ export async function deliverMessage({
             tls: { servername: target.host, rejectUnauthorized: config.smtpTlsRejectUnauthorized }
           });
           info = await transporter.sendMail({
+            signal,
             ...messagePayload(sent, attachments),
             envelope: { from: sent.from_address, to: pending }
           });

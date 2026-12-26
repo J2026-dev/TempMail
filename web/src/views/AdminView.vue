@@ -6,7 +6,7 @@ import {
   Activity, ArrowLeftRight, AtSign, Bot, CheckCircle2, ChevronLeft, ChevronRight,
   CircleAlert, Cloud, Copy, DatabaseBackup, Download, ExternalLink, Eye, Globe2, Inbox,
   KeyRound, LoaderCircle, LockKeyhole, Mail, MailOpen, Play, Plus, Power, RefreshCw, RotateCcw, Save,
-  ScrollText, Send, ShieldCheck, SlidersHorizontal, Sparkles, Trash2, Upload, UserRound,
+  ScrollText, Send, ShieldAlert, ShieldCheck, SlidersHorizontal, Sparkles, Trash2, Upload, UserRound,
   Users, X
 } from 'lucide-vue-next';
 import ConsoleFrame from '../components/ConsoleFrame.vue';
@@ -31,6 +31,7 @@ const tabs = [
   { id: 'domains', label: '域名与 DNS', icon: Globe2 },
   { id: 'mailboxes', label: '邮箱', icon: Mail },
   { id: 'messages', label: '邮件管控', icon: Inbox },
+  { id: 'spam', label: '垃圾邮件识别', icon: ShieldAlert },
   { id: 'queue', label: '发件队列', icon: Send },
   { id: 'audit', label: '审计日志', icon: ScrollText },
   { id: 'settings', label: '系统设置', icon: SlidersHorizontal },
@@ -72,6 +73,9 @@ const mailboxRows = ref([]); const mailboxTotal = ref(0); const mailboxPage = re
 const deletedMailboxRows = ref([]); const deletedMailboxTotal = ref(0); const deletedMailboxPage = ref(1);
 const queueRows = ref([]); const queueTotal = ref(0); const queuePage = ref(1); const queueStatus = ref('');
 const auditRows = ref([]); const auditTotal = ref(0); const auditPage = ref(1); const auditSearch = ref('');
+const spamPolicy = reactive({ enabled: true, threshold: 6 });
+const spamPolicyBusy = ref(false);
+const markingMessageId = ref('');
 const allMailRows = ref([]); const allMailTotal = ref(0); const allMailPage = ref(1);
 const allMailFilters = reactive({ recipient: '', sender: '', keyword: '', from: '', to: '', folder: 'all' });
 const selectedAllMailIds = ref([]);
@@ -448,6 +452,46 @@ function folderLabel(value) {
   return ({ inbox: '收件箱', spam: '垃圾邮件', trash: '回收站' })[value] || value || '—';
 }
 async function loadSettings() { return readLatest('settings', signal => api('/api/admin/settings', { signal }), hydrateSettings); }
+async function loadSpamPolicy() {
+  return readLatest('spam-policy', signal => api('/api/admin/spam-policy', { signal }), data => {
+    spamPolicy.enabled = data.enabled !== false;
+    spamPolicy.threshold = Number(data.threshold || 6);
+  });
+}
+async function saveSpamPolicy() {
+  if (spamPolicyBusy.value) return;
+  spamPolicyBusy.value = true;
+  try {
+    const saved = await api('/api/admin/spam-policy', { method: 'PATCH', body: { ...spamPolicy } });
+    spamPolicy.enabled = saved.enabled;
+    spamPolicy.threshold = saved.threshold;
+    toast('垃圾邮件识别策略已保存');
+  } catch (error) { toastError(error); }
+  finally { spamPolicyBusy.value = false; }
+}
+async function setAdminMessageSpam(isSpam) {
+  const id = selectedAllMessage.value?.id;
+  if (!id || allMailBusy.value || markingMessageId.value) return;
+  markingMessageId.value = id;
+  try {
+    const { folder } = await api('/api/admin/messages/' + id + '/spam', {
+      method: 'PATCH', body: { isSpam }
+    });
+    if (selectedAllMessage.value?.id === id) selectedAllMessage.value.folder = folder;
+    const row = allMailRows.value.find(item => item.id === id);
+    const filter = appliedAllMailFilters.folder;
+    const leavesFolder = ['inbox', 'spam'].includes(filter) && filter !== folder;
+    if (row && leavesFolder) {
+      allMailRows.value = allMailRows.value.filter(item => item.id !== id);
+      selectedAllMailIds.value = selectedAllMailIds.value.filter(itemId => itemId !== id);
+      allMailTotal.value = Math.max(0, allMailTotal.value - 1);
+      allMailPage.value = Math.min(allMailPage.value, allMailPages.value);
+    } else if (row && row.folder !== 'trash') row.folder = folder;
+    toast(isSpam ? '邮件已标记为垃圾邮件' : '邮件已恢复为正常邮件');
+    if (activeTab.value === 'messages' && (leavesFolder || allMailSearching.value || allMailPolling)) await loadAllMail();
+  } catch (error) { toastError(error); }
+  finally { markingMessageId.value = ''; }
+}
 async function loadBackups() {
   return readLatest('backups', signal => api('/api/admin/backups', { signal }), data => {
     backups.value = data;
@@ -521,6 +565,7 @@ async function loadCurrent() {
     else if (activeTab.value === 'domains') await loadDomains();
     else if (activeTab.value === 'mailboxes') await loadMailboxes();
     else if (activeTab.value === 'messages') await loadAllMail();
+    else if (activeTab.value === 'spam') await loadSpamPolicy();
     else if (activeTab.value === 'queue') await loadQueue();
     else if (activeTab.value === 'audit') await loadAudit();
     else if (activeTab.value === 'settings' || activeTab.value === 'telegram') await loadSettings();
@@ -1346,6 +1391,18 @@ onMounted(loadCurrent);
           <div class="pager"><button class="btn sm" type="button" :disabled="allMailSearching || allMailPage <= 1" @click="changeAllMailPage(-1)"><ChevronLeft :size="14" />上一页</button><span>{{ allMailPage }} / {{ allMailPages }}</span><button class="btn sm" type="button" :disabled="allMailSearching || allMailPage >= allMailPages" @click="changeAllMailPage(1)">下一页<ChevronRight :size="14" /></button></div>
         </div>
       </section>
+      <section v-else-if="activeTab === 'spam'" class="stack">
+        <section class="card settings-card spam-policy-card">
+          <div class="panel-head"><div><h2>入站垃圾邮件识别</h2><p>使用 Rspamd 的评分和身份信誉信号进行初筛；此策略只影响新收到的邮件，管理员仍可在邮件总览中纠正单封邮件。</p></div><ShieldAlert :size="20" /></div>
+          <form class="form-stack" @submit.prevent="saveSpamPolicy">
+            <label class="toggle-row"><span><strong>启用内容自动识别</strong><small>关闭后仍扫描并记录分数，但不按评分或 Rspamd 建议动作分流。身份验证失败、黑名单和异常扫描上下文仍会触发隔离。</small></span><input v-model="spamPolicy.enabled" type="checkbox" class="switch"></label>
+            <label class="field"><span>垃圾邮件评分阈值</span><input v-model.number="spamPolicy.threshold" class="input" type="number" min="1" max="20" step="1" required><small>启用内容识别时，达到阈值或收到垃圾邮件判定即归入垃圾邮件夹。</small></label>
+            <div class="alert"><strong>注意：</strong>未配置或暂不可用的扫描器仍按现有安全策略接收邮件；人工标记会立即更新邮件文件夹，并写入管理员审计日志。</div>
+            <div class="form-actions"><button class="btn primary" type="submit" :disabled="spamPolicyBusy"><LoaderCircle v-if="spamPolicyBusy" class="spin" :size="15" /><Save v-else :size="15" />保存识别策略</button></div>
+          </form>
+        </section>
+      </section>
+
       <section v-else-if="activeTab === 'queue'" class="stack">
         <div class="card panel-head admin-panel-head">
           <div><h2>发件队列</h2><p>系统通过本机 25 端口直投收件方 MX。失败任务会按退避策略自动重试。</p></div>
@@ -1520,7 +1577,7 @@ onMounted(loadCurrent);
       </section>
 
       <section v-else-if="activeTab === 'backup'" class="stack">
-        <div class="alert danger backup-warning"><CircleAlert :size="18" /><span><strong>恢复会覆盖当前数据库，当前会话可能失效。</strong> 导入前会自动创建本地安全快照；快照失败会中止恢复。恢复完成后请重新登录，并建议重启 <code>tempmail-app</code>。</span></div>
+        <div class="alert danger backup-warning"><CircleAlert :size="18" /><span><strong>恢复会覆盖当前数据库，所有登录会话、API Key 和 Telegram 绑定将失效。</strong> 导入前会自动创建本地安全快照；快照失败会中止恢复。恢复完成后请重新登录，并建议重启 <code>tempmail-app</code>。</span></div>
         <form class="backup-layout" @submit.prevent="saveBackupSettings">
           <section class="card settings-card">
             <div class="panel-head"><div><h2>自动备份</h2></div><DatabaseBackup :size="19" /></div>
@@ -1538,7 +1595,7 @@ onMounted(loadCurrent);
               </div>
               <label class="field"><span>备份目的地</span><ThemedSelect v-model="backupForm.location" class="select"><option value="local">本地磁盘</option><option value="webdav">WebDAV</option></ThemedSelect></label>
               <label class="toggle-row"><span><strong>加密备份</strong><small>使用 AES-256-GCM；恢复时必须输入备份密码。</small></span><input v-model="backupForm.encryptionEnabled" type="checkbox" class="switch"></label>
-              <label class="field"><span>备份密码 <span v-if="backupForm.backupPasswordConfigured" class="pill green">已配置</span></span><input v-model="backupForm.backupPassword" class="input" type="password" autocomplete="new-password" placeholder="留空则保持现有密码"></label>
+              <label class="field"><span>备份密码 <span v-if="backupForm.backupPasswordConfigured" class="pill green">已配置</span></span><input v-model="backupForm.backupPassword" class="input" type="password" autocomplete="new-password" minlength="12" placeholder="至少 12 位、5 种字符；留空不变"></label>
             </div>
           </section>
           <section class="card settings-card">
@@ -1649,6 +1706,9 @@ onMounted(loadCurrent);
           <div><span>收件人</span><strong>{{ recipientsLabel(selectedAllMessage.to_addresses) }}</strong></div>
           <div><span>收件时间</span><strong>{{ formatDate(selectedAllMessage.received_at) }}</strong></div>
           <div v-if="selectedAllMessage.verification_code"><span>识别到的验证码</span><strong class="mono verification-code">{{ selectedAllMessage.verification_code }}</strong></div>
+          <div v-if="Number.isFinite(selectedAllMessage.spam_score)"><span>垃圾邮件评分</span><strong>{{ selectedAllMessage.spam_score.toFixed(1) }}</strong></div>
+          <div v-if="selectedAllMessage.security_tags?.length"><span>识别标签 / 原因</span><strong>{{ selectedAllMessage.security_tags.join(' · ') }}</strong></div>
+          <div v-if="selectedAllMessage.auth_summary?.status"><span>安全扫描</span><strong>{{ selectedAllMessage.auth_summary.status === 'checked' ? '已完成' : selectedAllMessage.auth_summary.status === 'unavailable' ? '暂不可用' : '未配置 / 未扫描' }}<template v-if="selectedAllMessage.auth_summary.reason"> · {{ selectedAllMessage.auth_summary.reason }}</template></strong></div>
         </div>
         <MailHtmlBody v-if="selectedAllMessage.html_body" :key="selectedAllMessage.id" :html="selectedAllMessage.html_body" :text="selectedAllMessage.text_body" class="admin-message-body" />
         <pre v-else-if="selectedAllMessage.text_body" class="admin-message-body admin-message-text">{{ selectedAllMessage.text_body }}</pre>
@@ -1661,7 +1721,7 @@ onMounted(loadCurrent);
           </button>
         </div>
       </div>
-      <template #footer><button class="btn ghost" type="button" @click="closeAllMessage">关闭</button><button class="btn primary" type="button" :disabled="downloadingAllMail" @click="downloadAllMail(selectedAllMessage.id)"><Download :size="15" />下载 .eml</button></template>
+      <template #footer><button v-if="selectedAllMessage.folder !== 'trash'" class="btn" type="button" :disabled="Boolean(markingMessageId) || Boolean(allMailBusy)" @click="setAdminMessageSpam(selectedAllMessage.folder !== 'spam')"><LoaderCircle v-if="markingMessageId === selectedAllMessage.id" class="spin" :size="15" /><ShieldCheck v-else :size="15" />{{ selectedAllMessage.folder === 'spam' ? '标记为非垃圾邮件' : '标记为垃圾邮件' }}</button><button class="btn ghost" type="button" @click="closeAllMessage">关闭</button><button class="btn primary" type="button" :disabled="downloadingAllMail" @click="downloadAllMail(selectedAllMessage.id)"><Download :size="15" />下载 .eml</button></template>
     </BaseModal>
     <BaseModal v-if="selectedMailbox" wide title="邮箱管理" @close="closeMailboxManage">
       <div v-if="adminMailboxBusy === 'open'" class="admin-loading"><LoaderCircle class="spin" :size="18" />正在读取邮箱与邮件…</div>
@@ -1851,9 +1911,9 @@ onMounted(loadCurrent);
 
     <BaseModal v-if="restoreTarget" title="恢复数据库备份" :closeable="busy !== 'restore'" @close="closeRestore">
       <div class="form-stack">
-        <div class="alert danger backup-restore-alert"><CircleAlert :size="18" /><span><strong>恢复会覆盖当前数据库，当前会话可能失效。</strong><br>目标：{{ restoreTarget.file?.name || restoreTarget.filename }}<br>导入前会自动创建本地安全快照，快照失败会中止恢复。<br>恢复完成后建议重启 <code>tempmail-app</code>。</span></div>
+        <div class="alert danger backup-restore-alert"><CircleAlert :size="18" /><span><strong>恢复会覆盖当前数据库，所有登录会话、API Key 和 Telegram 绑定将失效。</strong><br>目标：{{ restoreTarget.file?.name || restoreTarget.filename }}<br>导入前会自动创建本地安全快照，快照失败会中止恢复。<br>恢复完成后建议重启 <code>tempmail-app</code>。</span></div>
         <p v-if="restoreTarget.kind === 'upload'" class="muted">仅支持由相同 MASTER_KEY 签名的 Temp Mail V2 .tmbackup 文件。大文件上传期间请保持页面打开。</p>
-        <label class="field"><span>备份密码</span><input v-model="restorePassword" class="input" type="password" autocomplete="current-password" placeholder="未加密备份可留空"><small>加密备份必须输入创建备份时设置的密码。</small></label>
+        <label class="field"><span>备份密码</span><input v-model="restorePassword" class="input" type="password" autocomplete="current-password" placeholder="原备份密码或安全快照密码"><small>此密码也用于加密恢复前的安全快照。未加密备份如已配置备份加密可留空。恢复后需重新登录、签发 API Key 并绑定 Telegram。</small></label>
       </div>
       <template #footer><button class="btn ghost" type="button" :disabled="busy === 'restore'" @click="closeRestore">取消</button><button class="btn danger" type="button" :disabled="busy === 'restore'" @click="executeRestore"><LoaderCircle v-if="busy === 'restore'" class="spin" :size="15" /><RotateCcw v-else :size="15" />{{ busy === 'restore' ? '正在恢复…' : '确认覆盖并恢复' }}</button></template>
     </BaseModal>

@@ -108,6 +108,8 @@ app.get('/api/meta', asyncRoute(async (req, res) => {
 
 // Static assets never need account data or a database connection.
 app.use('/api', loadSession);
+// Admin sessions also have implicit access to other mailboxes outside /admin.
+app.use('/api', (req, res, next) => req.session?.role === 'admin' ? adminNetworkGuard(req, res, next) : next());
 app.use('/api/site', siteRoutes);
 app.use('/api', siteAccessGuard);
 registerRemoteImageRoute(app);
@@ -118,7 +120,7 @@ app.use('/api/mailboxes', mailboxRoutes);
 app.use('/api/admin', adminNetworkGuard, adminRoutes);
 app.use('/api', messageRoutes);
 app.use('/api/telegram', telegramRoutes);
-app.use('/api/setup', setupRoutes);
+app.use('/api/setup', adminNetworkGuard, setupRoutes);
 app.use('/api/keys', keyRoutes);
 
 app.use('/api', (req, res) => res.status(404).json({ ok: false, error: { code: 'not_found', message: 'API 路由不存在' } }));

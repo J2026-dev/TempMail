@@ -8,7 +8,7 @@
 - 公网 IPv4，且服务商允许使用 25 端口
 - root 或 sudo 权限
 
-安装器会安装 Docker Engine、Docker Compose 插件和必要系统工具。已有 Docker 会被复用。
+请从可信软件源预装 Docker Engine 和 Docker Compose 插件。安装器通过系统软件源补齐必要工具，不再下载并运行外部安装脚本。
 
 ## 2. DNS 规划
 
@@ -44,11 +44,14 @@
 
 详细的分服务商写法、完整域名写法和验证命令见 [DNS 与邮件送达](dns.md)。
 
-## 3. 一键安装
+## 3. 安装已验证的版本
+
+从项目仓库取得独立、干净的源码目录，并通过可信发布渠道核对完整提交号（`git rev-parse HEAD`）。不要从有未审核改动、符号链接或本地凭据的目录安装。以 root 在该目录执行：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/J2026-dev/TempMail/main/scripts/install.sh -o /tmp/tempmail-install.sh
-bash /tmp/tempmail-install.sh
+# 先通过可信软件源安装 Docker Engine 与 Compose 插件。
+# 进入已核验完整提交的干净检出目录，不要直接执行在线脚本。
+bash scripts/install.sh
 ```
 
 安装器会提示输入邮箱域名、网页域名、SMTP 主机名、公网 IPv4、ACME 邮箱和管理员邮箱。管理员密码可手动输入；留空时自动生成。
@@ -147,9 +150,19 @@ HTTPS 申请要求：
 
 ## 8. 升级与排障
 
+示例中的 /srv/verified-tempmail 是独立于安装目录的已核验源码，请替换为实际路径。首次从旧版迁移时，请使用新版目录的更新器：
+
+```bash
+TEMPMAIL_DIR=/opt/tempmail TEMPMAIL_SOURCE_DIR="$PWD" bash scripts/update.sh update
+```
+
+新版也支持远程升级：从独立可信渠道取得完整 40 位提交号及对应 GitHub codeload tar.gz 的 64 位 SHA-256，设置 TEMPMAIL_REF、TEMPMAIL_SHA256 后运行 tempmail update。缺失或摘要不符时中止，不回退到 main。没有可信摘要时请使用已核验的本地检出。不要将生产 .env 放进更新源。升级会保留现有 .env；安装器在 Caddy 单一入口场景显式设置 TRUST_PROXY=1，其他场景默认关闭。建议设置 TRUSTED_PROXY_IPS，仅信任实际代理，并在升级后验证 ADMIN_IP_ALLOWLIST 与客户端地址。
+
+首次升级会停用无法确认创建者的旧 Telegram 绑定及绑定码；请提前确保仍可通过网页访问邮箱，升级后重新绑定。
+
 ```bash
 tempmail
-tempmail update
+TEMPMAIL_SOURCE_DIR=/srv/verified-tempmail tempmail update
 tempmail status
 tempmail logs
 tempmail diagnose
@@ -165,10 +178,10 @@ cd /opt/tempmail
 
 升级不会删除 PostgreSQL、备份、上传文件或 Caddy 证书卷。更新器会先切换到 `/tmp` 下的独立进程，避免新版覆盖正在运行的脚本；随后创建包含源码、`.env` 和 PostgreSQL 自定义格式导出的回滚快照，再同步源码并调用安装器。
 
-默认保留最近 5 份回滚快照：
+默认保留最近 5 份回滚快照及 5 个失败现场目录。非交互回滚必须显式使用 `tempmail rollback latest --yes`。快照和现场包含配置、数据库及可能有效的凭据，必须限制访问并加密存储；运维回滚不同于应用备份恢复，回滚后需人工复查并撤销旧凭据。
 
 ```bash
-tempmail update
+TEMPMAIL_SOURCE_DIR=/srv/verified-tempmail tempmail update
 tempmail updates
 tempmail rollback latest
 tempmail rollback rollback-20261204T120000Z-1234

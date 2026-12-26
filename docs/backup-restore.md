@@ -86,13 +86,13 @@ cd /opt/tempmail
 
 ## 加密格式
 
-设置加密密码后，PostgreSQL custom dump 使用 AES-256-GCM 加密，密钥由 scrypt 从密码和随机盐派生。GCM 认证标签用于检测密文篡改。
+新建加密备份需至少 12 个字符且至少 5 个不同字符。新信封记录 scrypt 版本和参数，仍可读取旧信封。设置加密密码后，PostgreSQL custom dump 使用 AES-256-GCM 加密，密钥由 scrypt 从密码和随机盐派生。GCM 认证标签用于检测密文篡改。
 
 请把备份密码和 `MASTER_KEY` 分别保存在密码管理器中。密码或 `MASTER_KEY` 丢失后无法解密和恢复，项目没有后门恢复方式。
 
 ## 恢复
 
-网页恢复时，点击「上传备份并恢复」，选择 V2 `.tmbackup` 文件，填写备份密码（若已加密），再确认覆盖。只接受使用同一 `MASTER_KEY` 签名的备份。Caddy 与应用使用 `.env` 的 `MAX_RESTORE_MB`（默认 2048 MiB）限制此入口；该设置不提高普通邮件附件的上传上限。如果前面另有反代，还需检查该层的请求体限制。
+网页恢复时，点击「上传备份并恢复」，选择 V2 `.tmbackup` 文件，填写恢复密码（也用于加密恢复前快照；未加密来源可使用后台已启用并保存的备份密码，否则也必须提供密码），再确认覆盖。只接受使用同一 `MASTER_KEY` 签名的备份。Caddy 与应用使用 `.env` 的 `MAX_RESTORE_MB`（默认 2048 MiB）限制此入口；该设置不提高普通邮件附件的上传上限。如果前面另有反代，还需检查该层的请求体限制。
 
 先列出可用备份：
 
@@ -119,9 +119,9 @@ WebDAV 恢复：
 2. 按需解密并校验 SHA-256 与 GCM 标签
 3. 检查解压后大小上限
 4. 使用 `pg_restore` 预检 custom dump
-5. 自动创建一份本地安全快照；快照失败则中止恢复
+5. 自动创建一份加密的本地安全快照；快照失败则中止恢复
 6. 使用固定参数 `pg_restore --no-owner --no-privileges --clean --if-exists --single-transaction --exit-on-error` 导入
-7. 清除全部历史登录会话
+7. 应用迁移后清除登录及私密站点会话、Telegram 绑定、绑定码和回收站授权，吊销已有 API Key；需要重新登录、签发 Key 和绑定 Telegram
 8. 重启应用
 
 恢复不会执行备份中任意 SQL 文本，custom dump 由 `pg_restore` 解析；固定的 `--no-owner`、`--no-privileges` 避免把源库角色和权限带入目标库，`--single-transaction` 与 `--exit-on-error` 确保失败时整体回滚。

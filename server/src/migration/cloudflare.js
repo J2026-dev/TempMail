@@ -1,4 +1,6 @@
 import fs from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { promisify } from 'node:util';
@@ -37,7 +39,7 @@ const SQLITE_DENIED_ACTIONS = new Set([
   sqliteConstants.SQLITE_DROP_VTABLE
 ]);
 const SQLITE_DENIED_FUNCTIONS = new Set([
-  'load_extension', 'readfile', 'writefile', 'edit', 'fts3_tokenizer', 'zipfile'
+  'load_extension', 'readfile', 'writefile', 'edit', 'zeroblob', 'randomblob', 'fts3_tokenizer', 'zipfile'
 ]);
 const SQLITE_SAFE_PRAGMAS = new Set([
   'foreign_keys', 'legacy_alter_table', 'defer_foreign_keys', 'recursive_triggers'
@@ -83,10 +85,11 @@ export function unsafeSqliteSqlReason(sql) {
   if (text.length > MAX_SQL_CHARS) return 'SQL 导出超过大小限制';
   const masked = maskSqliteLiterals(text);
   const rules = [
+    [/\b(?:WITH\s+RECURSIVE|randomblob|zeroblob)\b/i, 'SQL 导出包含不支持的高开销表达式'],
     [/\bATTACH\b/i, 'SQL 导出包含 ATTACH'],
     [/\bDETACH\b/i, 'SQL 导出包含 DETACH'],
     [/\bPRAGMA\b(?!\s+(?:foreign_keys|legacy_alter_table|defer_foreign_keys|recursive_triggers)\b)/i, 'SQL 导出包含未获允许的 PRAGMA'],
-    [/\bVACUUM\s+INTO\b/i, 'SQL 导出包含 VACUUM INTO'],
+    [/\bVACUUM\b/i, 'SQL 导出包含 VACUUM INTO'],
     [/\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?VIRTUAL\s+TABLE\b/i, 'SQL 导出包含虚拟表'],
     [/\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?TRIGGER\b/i, 'SQL 导出包含触发器'],
     [/\b(?:load_extension|readfile|writefile|fts3_tokenizer|zipfile)\s*\(/i, 'SQL 导出包含危险 SQLite 函数']
@@ -121,6 +124,22 @@ function parseDate(value, fallback) {
   const date = new Date(typeof value === 'string' && /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?$/.test(value)
     ? `${value.replace(' ', 'T')}Z` : value);
   return Number.isNaN(date.getTime()) ? fallback : date;
+}
+
+// DatabaseSync.exec cannot be interrupted from its own event loop. Keep it
+// outside the HTTP process and discard incomplete imports on any failure.
+async function materializeSql(sql, dbPath) {
+  const input = dbPath + '.sql';
+  await fs.writeFile(input, sql, { mode: 0o600, flag: 'wx' });
+  const worker = fileURLToPath(new URL('../cli/import-sql.js', import.meta.url));
+  await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--max-old-space-size=768', worker, input, dbPath], {
+      windowsHide: true, stdio: 'ignore', timeout: 30_000, killSignal: 'SIGKILL'
+    });
+    const fail = () => reject(new CloudflareSourceError('SQL 导出解析失败或超出资源限制，请检查导出文件'));
+    child.once('error', fail);
+    child.once('close', code => code === 0 ? resolve() : fail());
+  });
 }
 
 function createSqliteSource(kind, fileName, db, tempDir) {
@@ -210,9 +229,9 @@ async function openSource(input, fileName) {
       if (!/CREATE\s+TABLE/i.test(normalizedText)) throw new CloudflareSourceError('仅支持 Cloudflare Temp Email 的 SQLite 数据库、SQL 导出或 JSON 导出；Cloudflare Dashboard 导出请在 Export 中选择“Schema + Data”后重新下载');
       const unsafe = unsafeSqliteSqlReason(normalizedText);
       if (unsafe) throw new CloudflareSourceError(`SQL 安全检查失败: ${unsafe}`);
-      db = new DatabaseSync(':memory:', { allowExtension: false });
+      await materializeSql(normalizedText, dbPath);
+      db = new DatabaseSync(dbPath, { readOnly: true, allowExtension: false });
       hardenSqliteDatabase(db);
-      try { db.exec(normalizedText); } catch { throw new CloudflareSourceError('SQL 导出解析失败，请检查是否为完整的 D1 或 SQLite 导出'); }
       // Cloudflare Dashboard 和 wrangler 的 D1 导出都会先写入这个 PRAGMA。
       const isCloudflareD1Export = /^\s*PRAGMA\s+defer_foreign_keys\s*=\s*(?:TRUE|ON)\s*;\s*$/im.test(normalizedText);
       return createSqliteSource(isCloudflareD1Export ? 'cloudflare-d1-sql' : 'sql', fileName, db, tempDir);
@@ -326,8 +345,7 @@ function hasAttachmentPayload(value) {
   return value != null && typeof value === 'object' && Object.keys(value).length > 0;
 }
 
-async function prepareMail(row, sent) {
-  const raw = await decodeMail(row);
+async function prepareMail(row, sent, raw) {
   if (sent && raw.subarray(0, 128).toString('utf8').trimStart().startsWith('{')) {
     let data;
     try { data = JSON.parse(raw.toString('utf8')); }
@@ -398,6 +416,7 @@ export async function migrateCloudflareBackup(input, { fileName = 'cloudflare-ex
     existingMailboxes: 0, missingMailboxes: 0, oversizedAttachments: 0, sentJsonWithUnimportedAttachments: 0, hasFailures: false,
     warnings: [], errors: [], domains: []
   };
+  let decodedBytes = 0;
   const knownAddresses = new Set();
   const missingAddresses = new Set();
   const domainCounts = new Map();
@@ -441,7 +460,10 @@ export async function migrateCloudflareBackup(input, { fileName = 'cloudflare-ex
         try {
           const parts = splitAddress(row?.address);
           if (!parts) throw new InvalidMigrationRow('邮件对应的邮箱地址无效');
-          const mail = await prepareMail(row, sent);
+          const raw = await decodeMail(row);
+          decodedBytes += raw.length;
+          if (decodedBytes > 512 * 1024 * 1024) throw new CloudflareSourceError('迁移累计邮件大小超过 512 MiB，请分批导入');
+          const mail = await prepareMail(row, sent, raw);
           if (mail.unimportedJsonAttachments) report.sentJsonWithUnimportedAttachments++;
           report.oversizedAttachments += (mail.parsed?.attachments || []).filter((item) => item.content?.length > 20 * 1024 * 1024).length;
           if (register(parts)) missingAddresses.add(parts.address);
@@ -456,7 +478,10 @@ export async function migrateCloudflareBackup(input, { fileName = 'cloudflare-ex
             });
           if (result) report.imported[key]++;
           else report.skipped[duplicateKey]++;
-        } catch (error) { skip(key, row, error); }
+        } catch (error) {
+          if (error instanceof CloudflareSourceError) throw error;
+          skip(key, row, error);
+        }
       }
     }
     report.missingMailboxes = missingAddresses.size;

@@ -8,7 +8,7 @@ ROOT_DIR="$(cd "$ROOT_DIR" && pwd)"
 ENV_FILE="$ROOT_DIR/.env"
 COMPOSE=(docker compose --project-directory "$ROOT_DIR" --env-file "$ENV_FILE")
 REPO_SLUG="${TEMPMAIL_REPO:-J2026-dev/TempMail}"
-REPO_REF="${TEMPMAIL_REF:-main}"
+REPO_REF="${TEMPMAIL_REF:-}"
 
 log() { printf '\033[1;32m[tempmail]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[tempmail]\033[0m %s\n' "$*" >&2; }
@@ -252,14 +252,10 @@ run_updater() {
   updater_dir="$(mktemp -d)"
   updater="$updater_dir/update.sh"
 
-  if [[ -f "$ROOT_DIR/scripts/update.sh" ]]; then
-    cp -- "$ROOT_DIR/scripts/update.sh" "$updater"
-  else
-    command -v curl >/dev/null 2>&1 || { rm -rf -- "$updater_dir"; die "缺少 curl"; }
-    curl -fL --retry 10 --retry-delay 2 --connect-timeout 20 \
-      "https://raw.githubusercontent.com/$REPO_SLUG/$REPO_REF/scripts/update.sh" -o "$updater" \
-      || { rm -rf -- "$updater_dir"; die "下载更新器失败"; }
-  fi
+  cp -- "$ROOT_DIR/scripts/"{update,source}.sh "$updater_dir/" || {
+    rm -rf -- "$updater_dir"
+    die "缺少本地更新器，请从已验证的发布包修复"
+  }
   chmod 700 "$updater"
   log "切换到独立运维进程，避免覆盖正在运行的脚本"
   TEMPMAIL_DIR="$ROOT_DIR" TEMPMAIL_REPO="$REPO_SLUG" TEMPMAIL_REF="$REPO_REF" \
@@ -303,7 +299,7 @@ run_backup() {
       [[ "$password" == "RESTORE" ]] || die "已取消"
       password=""
       if [[ -t 0 ]]; then
-        read -r -s -p "备份密码（未加密可留空）: " password
+        read -r -s -p "恢复及安全快照密码（未加密源也需提供，除非已配置备份加密）: " password
         printf '\n'
       fi
       if [[ -n "$password" ]]; then
@@ -366,33 +362,22 @@ show_information() {
 }
 
 reset_admin_password() {
-  local password confirm backup_file
+  local password confirm
   require_root
   require_install
   echo "此操作会重置全部 role=admin 账户的密码，并使现有登录会话失效。"
-  read -r -s -p "新管理员密码（至少 10 位）: " password || die "已取消"
+  read -r -s -p "新管理员密码（10 至 256 个字符）: " password || die "已取消"
   printf '\n'
   read -r -s -p "再次输入新密码: " confirm || die "已取消"
   printf '\n'
-  [[ ${#password} -ge 10 ]] || die "管理员密码至少需要 10 个字符"
+  [[ ${#password} -ge 10 && ${#password} -le 256 ]] || die "管理员密码长度须为 10 至 256 个字符"
   [[ "$password" == "$confirm" ]] || die "两次输入的密码不一致"
-  backup_file="$ENV_FILE.before-admin-reset.$(date -u +%Y%m%dT%H%M%SZ)"
-  cp -a "$ENV_FILE" "$backup_file"
-  chmod 600 "$backup_file"
-  set_env ADMIN_PASSWORD "$password"
-  set_env ADMIN_FORCE_RESET 1
-  log "正在重置管理员密码并重建应用"
-  "${COMPOSE[@]}" up -d --no-deps --force-recreate tempmail-app
-  if ! wait_healthy; then
-    warn "密码重置后应用健康检查失败；.env 已备份到 $backup_file"
+  log "正在重置管理员密码并吊销原有登录会话及 API Key"
+  if ! printf '%s' "$password" | docker exec -i tempmail-app node server/src/cli/reset-admin.js; then
+    warn "重置失败，请检查应用和数据库状态；未改动 .env 或重启服务"
     return 1
   fi
-  set_env ADMIN_PASSWORD ""
-  set_env ADMIN_FORCE_RESET 0
-  "${COMPOSE[@]}" up -d --no-deps --force-recreate tempmail-app
-  wait_healthy || { warn "清理临时密码后应用健康检查失败，请运行 tempmail logs"; return 1; }
-  rm -f -- "$backup_file"
-  log "管理员密码已更新，临时密码已从 .env 清除"
+  log "管理员密码已更新"
   warn "请在管理后台再次确认管理员邮箱和其他安全设置"
 }
 
@@ -545,7 +530,7 @@ usage() {
   up                         启动或更新容器
   down                       停止容器（保留数据库和证书卷）
   restart                    重启所有容器
-  update                     拉取代码并执行安装/升级（带数据库快照和自动回滚）
+  update                     使用已验证的本地目录或固定提交及摘要升级（带数据库快照和自动回滚）
   rollback [快照|latest]     回滚源码、配置和数据库；普通执行会要求确认
   updates                    列出可用的更新回滚快照
   logs [服务名]              查看日志

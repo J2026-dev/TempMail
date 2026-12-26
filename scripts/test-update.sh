@@ -9,6 +9,7 @@ make_root() {
   local root="$1"
   mkdir -p "$root/scripts"
   printf 'TEMPMAIL_TEST=1\n' > "$root/.env"
+  if [[ -n "${2:-}" ]]; then printf 'ADMIN_FORCE_RESET=%s\n' "$2" >> "$root/.env"; fi
   printf 'services: {}\n' > "$root/docker-compose.yml"
   printf '#!/usr/bin/env bash\nexit 0\n' > "$root/scripts/manage.sh"
   chmod +x "$root/scripts/manage.sh"
@@ -26,19 +27,25 @@ make_source() {
 # 成功更新：创建快照、执行安装器并保留可供手动回滚的快照。
 ROOT_DIR="$TEST_DIR/root-success"
 SOURCE_DIR="$TEST_DIR/source-success"
-make_root "$ROOT_DIR"
+make_root "$ROOT_DIR" 1
 make_source "$SOURCE_DIR"
+printf 'test-source-only\n' > "$SOURCE_DIR/.env"
+mkdir -p "$SOURCE_DIR/.updates" "$SOURCE_DIR/server/src/.tmp-test"
+touch "$SOURCE_DIR/.updates/test" "$SOURCE_DIR/server/src/.tmp-test/sample" "$SOURCE_DIR/server/src/.env.local"
+printf 'app\n' > "$SOURCE_DIR/server/src/index.js"
 # 运维菜单的分页等待函数不能被主菜单函数覆盖。
 grep -q "^pause_menu()" "$SOURCE_DIR/scripts/manage.sh"
 cat > "$SOURCE_DIR/scripts/install.sh" <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 bash -n "$TEMPMAIL_DIR/scripts/manage.sh"
+[[ "$ADMIN_FORCE_RESET" == 0 ]]
+grep -qx ADMIN_FORCE_RESET=0 "$TEMPMAIL_DIR/.env"
 printf 'upgraded\n' > "$TEMPMAIL_DIR/update-test-result"
 printf 'new\n' > "$TEMPMAIL_DIR/version-marker"
 EOF
 
-TEMPMAIL_DIR="$ROOT_DIR" TEMPMAIL_SOURCE_DIR="$SOURCE_DIR" TEMPMAIL_UPDATE_TEST_MODE=1 \
+ADMIN_FORCE_RESET=1 TEMPMAIL_DIR="$ROOT_DIR" TEMPMAIL_SOURCE_DIR="$SOURCE_DIR" TEMPMAIL_UPDATE_TEST_MODE=1 \
   bash "$REPO_DIR/scripts/update.sh"
 grep -qx 'upgraded' "$ROOT_DIR/update-test-result"
 grep -qx 'new' "$ROOT_DIR/version-marker"
@@ -48,6 +55,15 @@ snapshot="$(find "$ROOT_DIR/.updates" -mindepth 1 -maxdepth 1 -type d -name 'rol
 grep -qx 'state=applied' "$snapshot/metadata.env"
 (cd "$snapshot" && sha256sum -c SHA256SUMS >/dev/null)
 
+grep -qx TEMPMAIL_TEST=1 "$ROOT_DIR/.env"
+grep -qx ADMIN_FORCE_RESET=0 "$ROOT_DIR/.env"
+grep -qx app "$ROOT_DIR/server/src/index.js"
+[[ ! -e "$ROOT_DIR/server/src/.tmp-test" && ! -e "$ROOT_DIR/server/src/.env.local" && ! -e "$ROOT_DIR/.updates/test" ]]
+if TEMPMAIL_DIR="$ROOT_DIR" TEMPMAIL_UPDATE_TEST_MODE=1 bash "$REPO_DIR/scripts/update.sh" rollback latest </dev/null; then
+  echo 'Unattended rollback must require confirmation' >&2
+  exit 1
+fi
+grep -qx 'new' "$ROOT_DIR/version-marker"
 # 手动回滚：恢复源码与配置，保留失败现场。
 TEMPMAIL_DIR="$ROOT_DIR" TEMPMAIL_UPDATE_TEST_MODE=1 \
   bash "$REPO_DIR/scripts/update.sh" rollback latest --yes
@@ -74,6 +90,7 @@ if TEMPMAIL_DIR="$ROOT_FAIL" TEMPMAIL_SOURCE_DIR="$SOURCE_FAIL" TEMPMAIL_UPDATE_
   exit 1
 fi
 grep -qx 'old' "$ROOT_FAIL/version-marker"
+grep -qx ADMIN_FORCE_RESET=0 "$ROOT_FAIL/.env"
 [[ ! -e "$ROOT_FAIL/partial-update-file" ]]
 find "$ROOT_FAIL/.updates" -mindepth 1 -maxdepth 1 -type d -name 'failed-*' | grep -q .
 failed_snapshot="$(find "$ROOT_FAIL/.updates" -mindepth 1 -maxdepth 1 -type d -name 'rollback-*' | head -n 1)"

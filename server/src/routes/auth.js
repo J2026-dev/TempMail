@@ -29,12 +29,19 @@ export async function createSession(res, { userId = null, mailboxId = null, req 
   return csrf;
 }
 
-router.post('/login', rateLimit({ windowMs: 15 * 60_000, limit: 20 }), asyncRoute(async (req, res) => {
+const dummyLoginHash = hashAddressPassword('unavailable mailbox');
+async function rejectLogin(req, type) {
+  await audit(req, 'auth.login_failed', { actorType: 'anonymous', metadata: { type } });
+  throw new ApiError(401, '账户或密码错误', 'invalid_credentials');
+}
+
+router.post('/login', rateLimit({ action: 'auth.login.identity', windowMs: 15 * 60_000, limit: 30,
+  key: req => String(req.body?.email || '').trim().toLowerCase().slice(0, 320) }), rateLimit({ action: 'auth.login', windowMs: 15 * 60_000, limit: 20 }), asyncRoute(async (req, res) => {
   const input = z.object({ type: z.enum(['user', 'mailbox']).default('user'), email: z.string().trim().min(3).max(320), password: z.string().min(1).max(256) }).parse(req.body || {});
   let session;
   if (input.type === 'user') {
     const user = await authenticateUser(input.email, input.password);
-    if (!user) throw new ApiError(401, '账户或密码错误', 'invalid_credentials');
+    if (!user) return rejectLogin(req, input.type);
     const csrf = await createSession(res, { userId: user.id, req });
     await query('UPDATE users SET last_login_at=now() WHERE id=$1', [user.id]);
     session = { userId: user.id, role: user.role, email: user.email, csrf };
@@ -47,7 +54,8 @@ router.post('/login', rateLimit({ windowMs: 15 * 60_000, limit: 20 }), asyncRout
       [address]
     );
     const mailbox = rows[0];
-    if (!mailbox || !(await verifyAddressPassword(input.password, mailbox.password_hash))) throw new ApiError(401, '邮箱或密码错误', 'invalid_credentials');
+    const valid = await verifyAddressPassword(input.password, mailbox?.password_hash || await dummyLoginHash);
+    if (!mailbox?.password_hash || !valid) return rejectLogin(req, input.type);
     if (!String(mailbox.password_hash).startsWith('scrypt$')) {
       await query('UPDATE mailboxes SET password_hash=$2,updated_at=now() WHERE id=$1', [mailbox.id, await hashAddressPassword(input.password)]);
     }
@@ -58,7 +66,7 @@ router.post('/login', rateLimit({ windowMs: 15 * 60_000, limit: 20 }), asyncRout
   sendData(res, session);
 }));
 
-router.post('/register', rateLimit({ windowMs: 60 * 60_000, limit: 5 }), asyncRoute(async (req, res) => {
+router.post('/register', rateLimit({ action: 'auth.register', windowMs: 60 * 60_000, limit: 5 }), asyncRoute(async (req, res) => {
   const enabled = await getSetting('registration_enabled', false);
   if (!enabled) throw new ApiError(403, '当前未开放账户注册', 'registration_disabled');
   const input = z.object({ email: z.string().email().max(320), password: z.string().min(10).max(256), displayName: z.string().max(80).optional() }).parse(req.body || {});
@@ -74,7 +82,7 @@ router.post('/register', rateLimit({ windowMs: 60 * 60_000, limit: 5 }), asyncRo
   sendData(res, { userId: rows[0].id, email: rows[0].email, role: rows[0].role, csrf }, 201);
 }));
 
-router.post('/temp', rateLimit({ windowMs: 60 * 60_000, limit: 15 }), asyncRoute(async (req, res) => {
+router.post('/temp', rateLimit({ action: 'auth.temp', windowMs: 60 * 60_000, limit: 15 }), asyncRoute(async (req, res) => {
   if (!canCreateMailboxFromSession(req.session)) {
     throw new ApiError(403, '邮箱专用会话不能创建新邮箱，请退出后以匿名访客身份创建，或使用账户登录', 'mailbox_session_create_forbidden');
   }
@@ -137,7 +145,8 @@ router.get('/me', asyncRoute(async (req, res) => {
 
 router.post('/logout', asyncRoute(async (req, res) => {
   if (req.session) await query('DELETE FROM sessions WHERE id=$1', [req.session.id]);
-  res.clearCookie('tm_session', sessionCookieOptions());
+  const { maxAge, ...options } = sessionCookieOptions();
+  res.clearCookie('tm_session', options);
   sendData(res, { loggedOut: true });
 }));
 

@@ -78,9 +78,9 @@
         <tr><td><code>/inbox [地址或序号]</code></td><td>查看最新邮件；<code>/mails</code> 为兼容别名。</td></tr>
         <tr><td><code>/code [地址或序号]</code></td><td>提取最新邮件中的验证码。</td></tr>
         <tr><td><code>/ai [地址或序号] [邮件序号]</code></td><td>使用后台 AI 配置总结指定邮件；也可回复某条新邮件通知并发送 <code>/ai</code>，只总结该封邮件。命令不区分大小写。</td></tr>
-        <tr><td><code>/send 收件人|主题|正文</code></td><td>通过当前邮箱发送邮件，多个收件人用逗号分隔。</td></tr>
+        <tr><td><code>/send 收件人|主题|正文</code></td><td>只在私聊发信，每封最多 20 个收件人，用逗号分隔。</td></tr>
         <tr><td><code>/status [地址或序号]</code></td><td>查看绑定、有效期和发件额度。</td></tr>
-        <tr><td><code>/delete [地址或序号]</code></td><td>把 Bot 创建的邮箱移入 30 天回收站，需要确认。</td></tr>
+        <tr><td><code>/delete [地址或序号]</code></td><td>仅原创建者可将有创建记录且未归属网页账户的 Bot 邮箱移入 30 天回收站。</td></tr>
         <tr><td><code>/trash</code> / <code>/restore</code></td><td>查看删除项，并恢复邮箱或失效绑定。</td></tr>
         <tr><td><code>/cleaninvalidaddress</code></td><td>清理当前 Telegram 的失效绑定，记录进入回收站。</td></tr>
         <tr><td><code>/unbind [地址或序号|all]</code></td><td>解除一个或全部绑定。</td></tr>
@@ -108,7 +108,7 @@
       <li>识别到的验证码（如有）</li>
       <li>8 位邮件编号与“回复本消息并发送 /ai”提示</li>
     </ul>
-    <p>附件内容不会直接发送到 Telegram。敏感邮件建议启用私密站点、限制 Bot 使用者，并在阅读后删除 Telegram 消息。</p>
+    <p>首次升级到记录绑定来源的版本后请重新绑定。成员失去管理权时其绑定一并撤销，域名停用期间不可读信。敏感邮件建议启用私密站点、限制 Bot 使用者，并在阅读后删除 Telegram 消息。</p>
 
     <h2>6. AI 摘要</h2>
     <ol class="steps">

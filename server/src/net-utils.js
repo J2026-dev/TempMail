@@ -31,6 +31,7 @@ for (const [address, prefix] of [
   ['3fff::', 20],
   ['fc00::', 7],
   ['fe80::', 10],
+  ['fec0::', 10],
   ['ff00::', 8]
 ]) blockedIpv6.addSubnet(address, prefix, 'ipv6');
 

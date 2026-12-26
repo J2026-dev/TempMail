@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { query, transaction } from '../db.js';
 import { pageNumber, queryInteger, pageTotal } from '../query-pagination.js';
 import { config } from '../config.js';
-import { asyncRoute, sendData, ApiError } from '../http.js';
+import { asyncRoute, sendData, ApiError, boundRequestBody } from '../http.js';
 import { requireAdmin } from '../auth.js';
 import { getSetting, getSettings, setSetting, setSettings } from '../settings.js';
 import { applyPrivateSiteChange, preparePrivateSiteChange } from '../private-site.js';
@@ -14,11 +14,12 @@ import { normalizeDomain, normalizeMailboxLocalPart, generateDkim, encryptedDkim
 import { encryptSecret, decryptSecret, hashUserPassword, hashAddressPassword, randomToken } from '../security.js';
 import { audit } from '../audit.js';
 import { assertMailboxCanSend, getDefaultMailboxPermissions } from '../mailbox-permissions.js';
+import { requireSameCredentialOrigin } from '../credential-origin.js';
 import { listAiModels, testAiConnection, validateAiBaseUrl } from '../ai.js';
 import { TELEGRAM_COMMANDS, normalizeTelegramUserIds } from '../telegram-policy.js';
 import { telegramApi } from '../telegram-api.js';
 import {
-  backupStatus, createBackup, listLocalBackups, listRemoteBackups,
+  backupStatus, createBackup, validateBackupPassword, listLocalBackups, listRemoteBackups,
   readLocalBackup, restoreBackupPath, restoreLocalBackup, restoreRemoteBackup,
   testWebdavConnection, isPublicUrl, deleteBackups, safeBackupName, MAX_RESTORE_BYTES, LOCAL_BACKUP_RETENTION_DAYS
 } from '../backup/service.js';
@@ -62,6 +63,7 @@ function receiveBackup(req, res, next) {
   }
   if (backupUploadInProgress) return next(new ApiError(429, '已有备份上传或恢复任务正在进行', 'backup_busy'));
   backupUploadInProgress = true;
+  boundRequestBody(req, res, 15 * 60_000);
   backupUpload.single('backup')(req, res, (error) => {
     if (error || !req.file?.path) backupUploadInProgress = false;
     next(error);
@@ -171,6 +173,25 @@ router.get('/messages', asyncRoute(async (req, res) => {
   );
   const total = await pageTotal(rows, input.page, 'messages m JOIN mailboxes mb ON mb.id=m.mailbox_id JOIN domains d ON d.id=mb.domain_id', where, params);
   sendData(res, { items: rows, total, page: input.page, limit: input.limit });
+}));
+
+router.patch('/messages/:id/spam', asyncRoute(async (req, res) => {
+  const id = z.uuid().parse(req.params.id);
+  const { isSpam } = z.object({ isSpam: z.boolean() }).parse(req.body || {});
+  const folder = isSpam ? 'spam' : 'inbox';
+  const { rows } = await query(
+    "UPDATE messages SET folder=$2 WHERE id=$1 AND folder IN ('inbox','spam') RETURNING id,folder",
+    [id, folder]
+  );
+  if (!rows[0]) {
+    const existing = await query('SELECT folder FROM messages WHERE id=$1', [id]);
+    if (!existing.rows[0]) throw new ApiError(404, '邮件不存在', 'not_found');
+    throw new ApiError(409, '回收站邮件不能设置垃圾邮件状态', 'message_in_trash');
+  }
+  await audit(req, isSpam ? 'admin.message.mark_spam' : 'admin.message.mark_not_spam', {
+    targetType: 'message', targetId: id
+  });
+  sendData(res, rows[0]);
 }));
 
 router.get('/messages/:id/download', asyncRoute(async (req, res) => {
@@ -300,6 +321,7 @@ router.post('/users', asyncRoute(async (req, res) => {
 }));
 
 router.patch('/users/:id', asyncRoute(async (req, res) => {
+  req.params.id = z.string().uuid().parse(req.params.id).toLowerCase();
   const input = z.object({
     role: z.enum(['admin', 'user']).optional(),
     status: z.enum(['active', 'disabled']).optional(),
@@ -329,7 +351,15 @@ router.patch('/users/:id', asyncRoute(async (req, res) => {
     }
     const { rows } = await client.query(`UPDATE users SET ${fields.join(',')},updated_at=now() WHERE id=$${i} RETURNING id,email,role,status,display_name`, values);
     if (!rows[0]) throw new ApiError(404, '用户不存在', 'not_found');
-    if (revokeSessions) await client.query('DELETE FROM sessions WHERE user_id=$1', [req.params.id]);
+    if (revokeSessions) {
+      await client.query('DELETE FROM sessions WHERE user_id=$1', [req.params.id]);
+      await client.query('UPDATE api_keys SET revoked_at=COALESCE(revoked_at,now()) WHERE user_id=$1', [req.params.id]);
+    }
+    if (input.status === 'disabled' || input.role === 'user') {
+      await client.query('DELETE FROM telegram_bind_codes WHERE created_by=$1 AND used_at IS NULL', [req.params.id]);
+      await client.query('DELETE FROM telegram_links WHERE created_by=$1', [req.params.id]);
+      await client.query('DELETE FROM telegram_link_trash WHERE created_by=$1', [req.params.id]);
+    }
     return rows[0];
   });
   await audit(req, 'admin.user.update', { targetType: 'user', targetId: req.params.id, metadata: { role: input.role, status: input.status, passwordReset: Boolean(input.password) } });
@@ -344,8 +374,12 @@ router.delete('/users/:id', asyncRoute(async (req, res) => {
     if (!target) throw new ApiError(404, '用户不存在', 'not_found');
     await requireRemainingAdmin(client, target);
     if (id === req.session.userId) throw new ApiError(400, '不能删除当前登录账户，请使用另一位管理员账户操作', 'self_delete');
-    // Foreign keys revoke account sessions/keys and detach owned mailboxes;
-    // the mailboxes and their stored mail are not deleted.
+    await client.query('UPDATE api_keys SET revoked_at=COALESCE(revoked_at,now()) WHERE user_id=$1 OR mailbox_id IN (SELECT id FROM mailboxes WHERE owner_user_id=$1)', [id]);
+    await client.query('DELETE FROM telegram_bind_codes WHERE created_by=$1 OR mailbox_id IN (SELECT id FROM mailboxes WHERE owner_user_id=$1)', [id]);
+    await client.query('DELETE FROM telegram_links WHERE created_by=$1 OR mailbox_id IN (SELECT id FROM mailboxes WHERE owner_user_id=$1)', [id]);
+    await client.query('DELETE FROM telegram_link_trash WHERE created_by=$1 OR mailbox_id IN (SELECT id FROM mailboxes WHERE owner_user_id=$1)', [id]);
+    await client.query('DELETE FROM sessions WHERE user_id=$1 OR mailbox_id IN (SELECT id FROM mailboxes WHERE owner_user_id=$1)', [id]);
+    // Foreign keys detach owned mailboxes; the mailboxes and stored mail remain.
     await client.query('DELETE FROM users WHERE id=$1', [id]);
     return target;
   });
@@ -596,7 +630,7 @@ router.get('/mailboxes/:id', asyncRoute(async (req, res) => {
             (SELECT count(*)::int FROM messages x WHERE x.mailbox_id=m.id AND x.is_unread=true) AS unread_count,
             (SELECT count(*)::int FROM sent_messages x WHERE x.mailbox_id=m.id) AS sent_count,
             (SELECT count(*)::int FROM aliases x WHERE x.mailbox_id=m.id) AS alias_count,
-            (SELECT count(*)::int FROM telegram_links x WHERE x.mailbox_id=m.id) AS telegram_link_count
+            (SELECT count(*)::int FROM telegram_links x WHERE x.mailbox_id=m.id AND x.verified_binding) AS telegram_link_count
        FROM mailboxes m JOIN domains d ON d.id=m.domain_id LEFT JOIN users u ON u.id=m.owner_user_id
       WHERE m.id=$1 AND m.deleted_at IS NULL`,
     [req.params.id]
@@ -636,7 +670,10 @@ router.patch('/mailboxes/:id', asyncRoute(async (req, res) => {
       values
     );
     if (!rows[0]) throw new ApiError(404, '邮箱不存在', 'not_found');
-    if (revokeSessions) await client.query('DELETE FROM sessions WHERE mailbox_id=$1', [req.params.id]);
+    if (revokeSessions) {
+      await client.query('DELETE FROM sessions WHERE mailbox_id=$1', [req.params.id]);
+      await client.query('UPDATE api_keys SET revoked_at=now() WHERE mailbox_id=$1 AND revoked_at IS NULL', [req.params.id]);
+    }
     return rows[0];
   });
   await audit(req, 'admin.mailbox.update', {
@@ -776,6 +813,7 @@ router.delete('/mailboxes/:id', asyncRoute(async (req, res) => {
     if (!rows[0]) throw new ApiError(404, '邮箱不存在', 'not_found');
     await client.query('UPDATE domains SET catch_all_mailbox_id=NULL,updated_at=now() WHERE catch_all_mailbox_id=$1', [req.params.id]);
     await client.query('DELETE FROM sessions WHERE mailbox_id=$1', [req.params.id]);
+    await client.query('UPDATE api_keys SET revoked_at=now() WHERE mailbox_id=$1 AND revoked_at IS NULL', [req.params.id]);
     return rows[0];
   });
   await audit(req, 'admin.mailbox.delete', { targetType: 'mailbox', targetId: req.params.id, metadata: { address: deleted.address } });
@@ -853,18 +891,24 @@ router.get('/audit', asyncRoute(async (req, res) => {
 }));
 
 router.delete('/audit', asyncRoute(async (req, res) => {
-  const result = await query('DELETE FROM audit_logs');
-  await audit(req, 'admin.audit.clear', { targetType: 'audit_logs', metadata: { deleted: result.rowCount } });
+  const result = await transaction(async client => {
+    const result = await client.query('DELETE FROM audit_logs');
+    await audit(req, 'admin.audit.clear', { targetType: 'audit_logs', metadata: { deleted: result.rowCount } }, client);
+    return result;
+  });
   sendData(res, { deleted: result.rowCount });
 }));
 
 router.delete('/audit/older', asyncRoute(async (req, res) => {
   const input = z.object({ days: z.coerce.number().int().min(1).max(3650) }).parse(req.query || {});
-  const result = await query(
-    "DELETE FROM audit_logs WHERE created_at < now() - ($1 || ' days')::interval",
-    [String(input.days)]
-  );
-  await audit(req, 'admin.audit.prune', { targetType: 'audit_logs', metadata: { days: input.days, deleted: result.rowCount } });
+  const result = await transaction(async client => {
+    const result = await client.query(
+      "DELETE FROM audit_logs WHERE created_at < now() - ($1 || ' days')::interval",
+      [String(input.days)]
+    );
+    await audit(req, 'admin.audit.prune', { targetType: 'audit_logs', metadata: { days: input.days, deleted: result.rowCount } }, client);
+    return result;
+  });
   sendData(res, { deleted: result.rowCount, days: input.days });
 }));
 
@@ -877,6 +921,22 @@ const settingKeys = [
   'webdav_allow_http', 'backup_schedule', 'backup_location', 'backup_retention_days', 'backup_local_retention_days', 'web_domain', 'public_ip',
   'private_site_enabled', 'ai_enabled', 'ai_base_url', 'ai_model', 'ai_system_prompt'
 ];
+
+router.get('/spam-policy', asyncRoute(async (req, res) => {
+  const stored = await getSetting('spam_policy', {});
+  const policy = {
+    enabled: typeof stored?.enabled === 'boolean' ? stored.enabled : true,
+    threshold: Number.isInteger(stored?.threshold) && stored.threshold >= 1 && stored.threshold <= 20 ? stored.threshold : 6
+  };
+  sendData(res, policy);
+}));
+
+router.patch('/spam-policy', asyncRoute(async (req, res) => {
+  const policy = z.object({ enabled: z.boolean(), threshold: z.number().int().min(1).max(20) }).strict().parse(req.body || {});
+  await setSetting('spam_policy', policy);
+  await audit(req, 'admin.spam_policy.update', { targetType: 'settings', metadata: policy });
+  sendData(res, policy);
+}));
 
 router.get('/settings', asyncRoute(async (req, res) => {
   const values = await getSettings([
@@ -958,8 +1018,12 @@ router.patch('/settings', asyncRoute(async (req, res) => {
   }
   if (input.webdav_username !== undefined) values.webdav_username = input.webdav_username;
   if (input.webdav_password !== undefined) values.webdav_password_enc = input.webdav_password ? encryptSecret(input.webdav_password) : null;
+  validateBackupPassword(input.backup_password);
   if (input.backup_password !== undefined) values.backup_password_enc = input.backup_password ? encryptSecret(input.backup_password) : null;
-  if (input.ai_base_url !== undefined) values.ai_base_url = input.ai_base_url ? await validateAiBaseUrl(input.ai_base_url) : '';
+  if (input.ai_base_url !== undefined) {
+    const nextBaseUrl = input.ai_base_url ? await validateAiBaseUrl(input.ai_base_url) : '';
+    values.ai_base_url = nextBaseUrl;
+  }
   if (input.ai_api_key !== undefined) values.ai_api_key_enc = input.ai_api_key ? encryptSecret(input.ai_api_key) : null;
 
   if (values.telegram_enabled === true) {
@@ -988,6 +1052,16 @@ router.patch('/settings', asyncRoute(async (req, res) => {
   if (privateSite.passwordHash !== undefined) updated.push('private_site_password');
   const revokeSiteSessions = await transaction(async (client) => {
     const revoked = await applyPrivateSiteChange(client, privateSite);
+    for (const [service, urlKey, secretKey] of [['ai', 'ai_base_url', 'ai_api_key'], ['webdav', 'webdav_url', 'webdav_password']]) {
+      if (input[urlKey] === undefined && input[secretKey] === undefined) continue;
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['settings.' + service]);
+      const encKey = secretKey + '_enc';
+      if (values[urlKey] !== undefined && input[secretKey] !== '') {
+        const { rows } = await client.query('SELECT key,value FROM settings WHERE key=ANY($1::text[])', [[urlKey, encKey]]);
+        const saved = Object.fromEntries(rows.map(row => [row.key, row.value]));
+        requireSameCredentialOrigin(saved[urlKey], values[urlKey], saved[encKey], input[secretKey], service);
+      }
+    }
     if (Object.keys(values).length) await setSettings(values, client);
     return revoked;
   });
@@ -1084,16 +1158,18 @@ router.post('/webdav/test', asyncRoute(async (req, res) => {
     username: z.string().max(200).optional(),
     password: z.string().max(500).optional()
   }).parse(req.body || {});
-  const rawUrl = input.url || await getSetting('webdav_url', '');
+  const stored = await getSettings(['webdav_url', 'webdav_username', 'webdav_password_enc', 'webdav_allow_http']);
+  const rawUrl = input.url || stored.webdav_url;
   if (!rawUrl) throw new ApiError(400, '尚未配置 WebDAV 地址', 'webdav_required');
-  const username = input.username ?? await getSetting('webdav_username', '');
-  const password = input.password ?? decryptSecret(await getSetting('webdav_password_enc', ''));
+  requireSameCredentialOrigin(stored.webdav_url, rawUrl, stored.webdav_password_enc, input.password, 'webdav');
+  const username = input.username ?? stored.webdav_username ?? '';
+  const password = input.password ?? decryptSecret(stored.webdav_password_enc);
   try {
     const result = await testWebdavConnection({
       url: rawUrl,
       username,
       password,
-      allowHttp: Boolean(await getSetting('webdav_allow_http', false))
+      allowHttp: Boolean(stored.webdav_allow_http)
     });
     sendData(res, result);
   } catch (error) {
@@ -1152,7 +1228,7 @@ router.post('/backups/local/:filename/restore', asyncRoute(async (req, res) => {
   sendData(res, {
     restored: true,
     safetyBackup: result.safetyBackup,
-    message: '恢复完成。当前会话可能已失效，请重新登录，并建议重启 tempmail-app。'
+    message: '恢复完成。旧会话、API Key 和 Telegram 绑定已撤销，请重新登录，并建议重启 tempmail-app。'
   });
 }));
 
@@ -1165,7 +1241,7 @@ router.post('/backups/webdav/:filename/restore', asyncRoute(async (req, res) => 
   sendData(res, {
     restored: true,
     safetyBackup: result.safetyBackup,
-    message: '恢复完成。当前会话可能已失效，请重新登录，并建议重启 tempmail-app。'
+    message: '恢复完成。旧会话、API Key 和 Telegram 绑定已撤销，请重新登录，并建议重启 tempmail-app。'
   });
 }));
 router.post('/backups/restore', receiveBackup, asyncRoute(async (req, res) => {
@@ -1213,8 +1289,12 @@ const cloudflareMigrationHandler = (dryRun) => asyncRoute(async (req, res) => {
   }
 });
 
-router.post('/migration/analyze', upload.single('file'), cloudflareMigrationHandler(true));
-router.post('/migration/import', upload.single('file'), cloudflareMigrationHandler(false));
+function boundMigration(req, res, next) {
+  boundRequestBody(req, res, 5 * 60_000);
+  next();
+}
+router.post('/migration/analyze', boundMigration, upload.single('file'), cloudflareMigrationHandler(true));
+router.post('/migration/import', boundMigration, upload.single('file'), cloudflareMigrationHandler(false));
 
 router.get('/migration/jobs', asyncRoute(async (req, res) => {
   const { rows } = await query('SELECT id,source,filename,status,report,created_at,completed_at FROM migration_jobs ORDER BY created_at DESC LIMIT 30');

@@ -10,7 +10,7 @@ import { encryptSecret } from '../src/security.js';
 
 const startUpdate = (text = '/start') => ({
   update_id: 100,
-  message: { text, chat: { id: 12345 }, from: { id: 12345 } }
+  message: { text, chat: { id: 12345, type: 'private' }, from: { id: 12345 } }
 });
 
 test('a new polling instance skips an update already claimed by the same bot', async (t) => {
@@ -60,6 +60,17 @@ test('bind and start consume private one-time codes by their actual primary key'
   await bot.handleUpdate(startUpdate(`/bind ${code}`));
   assert.match(replies[0], /绑定成功/);
   assert.match(replies[1], /绑定码无效/);
+});
+
+test('Telegram refuses commands in groups before reading mailbox data', async t => {
+  const bot = new TelegramService();
+  const replies = [];
+  bot.send = async (chatId, text) => replies.push({ chatId, text });
+  t.mock.method(pool, 'query', async () => { throw new Error('group command must not query mailbox data'); });
+  await bot.handleUpdate({ message: { text: '/code', chat: { id: -100987, type: 'supergroup' }, from: { id: 12345 } } });
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].chatId, '-100987');
+  assert.match(replies[0].text, /私聊/);
 });
 
 test('Telegram executes commands even when menu sync is pending or fails', async () => {

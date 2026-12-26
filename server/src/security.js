@@ -5,13 +5,18 @@ import { config } from './config.js';
 const scrypt = promisify(crypto.scrypt);
 const ALGO = 'aes-256-gcm';
 
+let ephemeralKey;
 function masterKey() {
   if (config.masterKey) {
     const key = Buffer.from(config.masterKey, 'base64');
     if (key.length === 32) return key;
   }
   if (config.isProduction) throw new Error('MASTER_KEY 无效');
-  return crypto.createHash('sha256').update('tempmail-development-only-master-key').digest();
+  if (!ephemeralKey) {
+    console.warn('[security] 未配置有效 MASTER_KEY，开发模式使用临时密钥，重启后无法解密。');
+    ephemeralKey = crypto.randomBytes(32);
+  }
+  return ephemeralKey;
 }
 
 export function randomToken(bytes = 32) {

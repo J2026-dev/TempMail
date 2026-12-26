@@ -319,7 +319,7 @@ onMounted(refreshAll);
             <div class="section-heading"><div><h2>会话保护</h2></div><Settings2 :size="22" /></div>
             <div class="security-list">
               <div><Check :size="15" /><span><strong>HttpOnly 会话 Cookie</strong><small>登录令牌不会暴露给页面脚本。</small></span></div>
-              <div><Check :size="15" /><span><strong>CSRF Token</strong><small>所有写操作必须携带一次性请求令牌。</small></span></div>
+              <div><Check :size="15" /><span><strong>CSRF Token</strong><small>登录后的网页写请求使用会话级请求令牌。</small></span></div>
               <div><Check :size="15" /><span><strong>登录限流与审计</strong><small>异常频率会受限，身份操作保留审计记录。</small></span></div>
             </div>
           </div>

@@ -60,6 +60,10 @@ for (const mode of ['forward', 'reply']) {
     let queued;
     const query = async (sql, values = []) => {
       if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(sql) || sql.includes('INSERT INTO audit_logs')) return {};
+      if (sql.includes('FROM aliases')) return { rows: [] };
+      if (sql.includes("status<>'draft'")) return { rows: [saved] };
+      if (sql.startsWith('SELECT pg_advisory_xact_lock')) { assert.deepEqual(values, ['draft:' + mailbox]); return {}; }
+      if (sql.startsWith('SELECT count(*) AS drafts')) { assert.deepEqual(values, [mailbox]); return { rows: [{ drafts: 1, bytes: 100 }] }; }
       if (sql.includes('LEFT JOIN mailbox_members')) return { rows: [{ id: mailbox, owner_user_id: 'owner', domain_status: 'active' }] };
       if (sql.includes('SELECT m.*,d.name AS domain')) return { rows: [{ id: mailbox, address, domain: 'example.net' }] };
       if (sql.includes('FROM settings')) return { rows: [] };
@@ -104,6 +108,12 @@ for (const mode of ['forward', 'reply']) {
     const direct = await request('/' + mode + '/' + message, 'POST', { to: 'reader@example.net', [noteField]: 'Direct <reply>', html: '<p>untrusted override</p>' });
     assert.equal(direct.status, 201, await direct.text());
     assert.equal(saved.forward_draft, null);
+    saved.from_address = 'revoked@example.net';
+    for (const path of ['/drafts/' + sent + '/send', '/sent/' + sent + '/resend']) {
+      const rejected = await request(path, 'POST', {});
+      assert.equal(rejected.status, 403);
+      assert.match((await rejected.json()).message, /发件地址/);
+    }
     assert.match(saved.text_body, /^Direct <reply>[\s\S]+Original plain$/);
     assert.match(saved.html_body, /^<p>Direct &lt;reply&gt;<\/p>[\s\S]+<table>/);
     assert.match(saved.html_body, /background-color:#ddeeff/);

@@ -2,8 +2,8 @@
 set -Eeuo pipefail
 umask 077
 
-REPO_SLUG="${TEMPMAIL_REPO:-J2026-dev/TempMail}"
-REPO_REF="${TEMPMAIL_REF:-main}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/source.sh"
 INSTALL_DIR="${TEMPMAIL_DIR:-/opt/tempmail}"
 ENV_FILE="$INSTALL_DIR/.env"
 COMPOSE=(docker compose --project-directory "$INSTALL_DIR" --env-file "$ENV_FILE")
@@ -72,40 +72,19 @@ install_docker() {
     ubuntu|debian) ;;
     *) die "当前一键脚本仅支持 Ubuntu/Debian；检测到 ${ID:-unknown}" ;;
   esac
-  log "安装系统依赖与 Docker Engine"
+  log "安装系统依赖并检查 Docker Compose"
   apt-get update
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates curl tar gzip openssl dnsutils iproute2
-  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-    return
-  fi
-  if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
-    curl -fsSL --retry 3 --connect-timeout 15 https://get.docker.com | sh
-  fi
-  systemctl enable --now docker >/dev/null 2>&1 || true
-  docker compose version >/dev/null 2>&1 || die "Docker Compose 插件安装失败"
+  docker compose version >/dev/null 2>&1 || die "请先通过可信软件源安装 Docker Engine 和 Compose 插件"
 }
 
 prepare_source() {
-  local script_dir="" source_dir="" temp_dir="" launcher_tmp=""
-  if [[ -n ${BASH_SOURCE[0]:-} && -f ${BASH_SOURCE[0]} ]]; then
-    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  fi
-  if [[ -n "$script_dir" && -f "$script_dir/../docker-compose.yml" ]]; then
-    source_dir="$(cd "$script_dir/.." && pwd)"
-  else
-    command -v curl >/dev/null 2>&1 || die "缺少 curl"
-    command -v tar >/dev/null 2>&1 || die "缺少 tar"
-    temp_dir="$(mktemp -d)"
-    log "从 GitHub 下载 ${REPO_SLUG}@${REPO_REF}"
-    curl -fL --retry 3 --connect-timeout 20 "https://codeload.github.com/${REPO_SLUG}/tar.gz/${REPO_REF}" -o "$temp_dir/repo.tar.gz"
-    mkdir -p "$temp_dir/source"
-    tar -xzf "$temp_dir/repo.tar.gz" -C "$temp_dir/source" --strip-components=1
-    source_dir="$temp_dir/source"
-  fi
+  local source_dir launcher_tmp
+  source_dir="$(cd "$SCRIPT_DIR/.." && pwd -P)"
   mkdir -p "$INSTALL_DIR"
-  if [[ "$(cd "$source_dir" && pwd -P)" != "$(cd "$INSTALL_DIR" && pwd -P)" ]]; then
-    cp -a "$source_dir"/. "$INSTALL_DIR"/
+  if [[ "$source_dir" != "$(cd "$INSTALL_DIR" && pwd -P)" ]]; then
+    copy_project "$source_dir" "$INSTALL_DIR" || die "复制项目文件失败"
   fi
   chmod +x "$INSTALL_DIR"/scripts/*.sh "$INSTALL_DIR"/docker/postgres-init/*.sh 2>/dev/null || true
   launcher_tmp="$(mktemp)"
@@ -113,7 +92,6 @@ prepare_source() {
     "$INSTALL_DIR" "$INSTALL_DIR/scripts/manage.sh" > "$launcher_tmp"
   install -m 0755 "$launcher_tmp" /usr/local/sbin/tempmail
   rm -f "$launcher_tmp"
-  if [[ -n "$temp_dir" ]]; then rm -rf "$temp_dir"; fi
 }
 
 detect_ip() {
@@ -274,6 +252,7 @@ main() {
   [[ -n "${DB_PASSWORD:-}" && -n "${POSTGRES_ADMIN_PASSWORD:-}" && -n "${MASTER_KEY:-}" ]] && reinstall=1
 
   read_install_settings
+  if [[ -f "$ENV_FILE" && $reinstall -eq 0 ]]; then die "已有 .env 密钥不完整，拒绝覆盖"; fi
 
   if [[ $reinstall -eq 0 ]]; then
     MASTER_KEY="$(openssl rand -base64 32 | tr -d '\n')"
@@ -282,13 +261,13 @@ main() {
     ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"
     if [[ -z "$ADMIN_PASSWORD" ]]; then
       if [[ -t 3 ]]; then
-        ADMIN_PASSWORD="$(prompt_secret ADMIN_PASSWORD '管理员初始密码（留空则自动生成，至少 10 位）' 1)"
+        ADMIN_PASSWORD="$(prompt_secret ADMIN_PASSWORD '管理员初始密码（留空则自动生成，10 至 256 个字符）' 1)"
         [[ -n "$ADMIN_PASSWORD" ]] || ADMIN_PASSWORD="$(openssl rand -hex 12)"
       else
         ADMIN_PASSWORD="$(openssl rand -hex 12)"
       fi
     fi
-    [[ ${#ADMIN_PASSWORD} -ge 10 ]] || die "管理员密码至少需要 10 个字符"
+    [[ ${#ADMIN_PASSWORD} -ge 10 && ${#ADMIN_PASSWORD} -le 256 ]] || die "管理员密码长度须为 10 至 256 个字符"
     admin_password_to_show="$ADMIN_PASSWORD"
   elif [[ -n "${ADMIN_PASSWORD:-}" ]]; then
     # 上一次安装可能已创建管理员但在收尾阶段中断。保留并明确显示 .env
@@ -300,8 +279,9 @@ main() {
 
   check_ports
 
-  log "写入 $ENV_FILE"
-  cat > "$ENV_FILE" <<ENV
+  if [[ ! -f "$ENV_FILE" ]]; then
+    log "写入 $ENV_FILE"
+    cat > "$ENV_FILE" <<ENV
 NODE_ENV=production
 APP_NAME=Temp Mail
 PUBLIC_URL=https://$WEB_DOMAIN
@@ -338,6 +318,10 @@ SMTP_TLS_KEY_PATH=/run/tempmail-tls/tls.key
 SMTP_TLS_CERT_PATH=/run/tempmail-tls/tls.crt
 LOG_LEVEL=info
 ENV
+  fi
+  if [[ "${TEMPMAIL_UPGRADE:-0}" == 1 ]]; then
+    disable_admin_reset "$ENV_FILE" || die "无法清除旧的管理员重置标记"
+  fi
   chmod 600 "$ENV_FILE"
 
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
@@ -393,6 +377,7 @@ ENV
 
   # 管理员已确认存在后再清空密码，避免容器启动失败时丢失唯一初始密码。
   if [[ -n "${ADMIN_PASSWORD:-}" ]]; then
+    unset ADMIN_PASSWORD
     sed -i 's/^ADMIN_PASSWORD=.*/ADMIN_PASSWORD=/' "$ENV_FILE"
     (cd "$INSTALL_DIR" && "${COMPOSE[@]}" up -d --no-deps --force-recreate tempmail-app)
     for attempt in $(seq 1 30); do
@@ -400,6 +385,7 @@ ENV
       [[ "$health" == "healthy" ]] && break
       sleep 3
     done
+    [[ "$health" == "healthy" ]] || die "清理初始密码后应用健康检查失败"
   fi
 
   local dkim_selector="" dkim_key="" cert_state="待 DNS 生效" tls_state="待 DNS 生效"
@@ -481,5 +467,4 @@ SMTP STARTTLS：$tls_state
 SUMMARY
 }
 
-# Also run when the installer is supplied on stdin (`curl … | bash`).
-if [[ -z ${BASH_SOURCE[0]:-} || ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

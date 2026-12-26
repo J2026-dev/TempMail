@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { bootstrap } from '../src/bootstrap.js';
+import { bootstrap, resetAdminPasswords } from '../src/bootstrap.js';
 import { loadSession } from '../src/auth.js';
 import { config } from '../src/config.js';
 import { pool } from '../src/db.js';
@@ -26,7 +26,7 @@ test('bootstrap revokes sessions only for users whose passwords it changes', asy
     if (sql.startsWith('SELECT id FROM users WHERE role')) return { rows: users.filter((u) => u.role === args[0]).slice(0, 1) };
     if (sql.startsWith('SELECT id FROM users WHERE lower(email)')) return { rows: [users[0]] };
     if (sql.includes('FROM sessions s')) return { rows: [...sessions].filter(([id]) => hashSessionToken(id) === args[0]).map(([, row]) => row) };
-    assert.match(sql, /RETURNING id\s*\) DELETE FROM sessions WHERE user_id IN \(SELECT id FROM changed\)/);
+    assert.match(sql, /RETURNING id\s*\), revoked AS \(UPDATE api_keys SET revoked_at=now\(\) WHERE user_id IN \(SELECT id FROM changed\) AND revoked_at IS NULL\)\s*DELETE FROM sessions WHERE user_id IN \(SELECT id FROM changed\)/);
     const targets = /WHERE role='admin'/.test(sql) ? users.filter((u) => u.role === 'admin') : users.filter((u) => u.id === args[0]);
     assert.ok(await verifyUserPassword(config.adminPassword, args.at(-1)));
     for (const user of targets) {
@@ -63,4 +63,14 @@ test('bootstrap revokes sessions only for users whose passwords it changes', asy
   assert.equal(await hasSession('a'), false);
   assert.ok(await hasSession('c'));
   assert.ok(await hasSession('m'));
+});
+
+test('admin reset enforces login password limits before writing', async t => {
+  const query = t.mock.method(pool, 'query', async () => ({ rows: [] }));
+  for (const value of [null, 'a'.repeat(9), 'a'.repeat(257)]) {
+    await assert.rejects(resetAdminPasswords(value), /10 至 256/);
+  }
+  assert.equal(query.mock.callCount(), 0);
+  for (const size of [10, 256]) await resetAdminPasswords('a'.repeat(size));
+  assert.equal(query.mock.callCount(), 2);
 });

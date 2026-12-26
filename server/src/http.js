@@ -33,11 +33,11 @@ function sweepRateLimitBuckets(now, force = false) {
   }
 }
 
-export function rateLimit({ windowMs = 60000, limit = 30, key = (req) => clientIp(req) } = {}) {
+export function rateLimit({ action = 'default', windowMs = 60000, limit = 30, key = (req) => clientIp(req) } = {}) {
   return (req, res, next) => {
     const now = Date.now();
     sweepRateLimitBuckets(now);
-    const id = sha256(`${req.method}:${req.path}:${key(req)}`);
+    const id = sha256(`${req.method}:${action}:${key(req)}`);
     let bucket = buckets.get(id);
     if (!bucket || now >= bucket.reset) bucket = { count: 0, reset: now + windowMs };
     if (!buckets.has(id) && buckets.size >= MAX_RATE_LIMIT_BUCKETS) {
@@ -61,6 +61,7 @@ export function rateLimitBucketCount() {
 
 export function originGuard(req, res, next) {
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
+  if (req.get('sec-fetch-site') === 'cross-site') return next(new ApiError(403, '拒绝跨站写请求', 'origin_denied'));
   const origin = req.get('origin');
   if (!origin) return next();
   try {
@@ -90,4 +91,14 @@ export function csrfGuard(req, res, next) {
 
 export function asyncHandler(handler) {
   return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
+}
+
+export function boundRequestBody(req, res, timeoutMs = 120_000) {
+  if (req.complete || req.readableEnded) return;
+  const timer = setTimeout(() => req.destroy(), timeoutMs);
+  timer.unref();
+  const stop = () => clearTimeout(timer);
+  req.once('end', stop);
+  req.once('close', stop);
+  res.once('close', stop);
 }

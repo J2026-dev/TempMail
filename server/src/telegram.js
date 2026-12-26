@@ -292,6 +292,7 @@ export class TelegramService {
     this.commandsSynced = false;
     this.nextMenuSync = 0;
     this.activeAutoSummaries = 0;
+    this.activeManualSummaries = 0;
     this.activeImageForwards = 0;
     this.waitingImageForwards = [];
   }
@@ -330,9 +331,11 @@ export class TelegramService {
 
   async linkedMailboxes(telegramUserId) {
     const { rows } = await query(
-      `SELECT m.id,m.address,m.expires_at,m.owner_user_id,m.can_send,m.can_receive,l.notify_enabled,l.updated_at
+      `SELECT m.id,m.address,m.expires_at,m.owner_user_id,m.created_by_type,m.created_by_id,m.can_send,m.can_receive,l.notify_enabled,l.updated_at
          FROM telegram_links l JOIN mailboxes m ON m.id=l.mailbox_id
-        WHERE l.telegram_user_id=$1 AND m.deleted_at IS NULL AND m.disabled=false
+         JOIN domains d ON d.id=m.domain_id
+        WHERE l.telegram_user_id=$1 AND l.verified_binding AND m.deleted_at IS NULL AND m.disabled=false
+          AND d.status='active'
           AND (m.expires_at IS NULL OR m.expires_at>now())
         ORDER BY l.updated_at DESC, m.address ASC`,
       [String(telegramUserId)]
@@ -366,14 +369,14 @@ export class TelegramService {
     return selection.mailbox;
   }
 
-  async linkMailbox(telegramUserId, username, mailboxId, client = null) {
+  async linkMailbox(telegramUserId, username, mailboxId, client = null, createdBy = null) {
     const run = client ? client.query.bind(client) : query;
     await run(
-      `INSERT INTO telegram_links(telegram_user_id,telegram_username,mailbox_id)
-       VALUES($1,$2,$3)
+      `INSERT INTO telegram_links(telegram_user_id,telegram_username,mailbox_id,created_by)
+       VALUES($1,$2,$3,$4)
        ON CONFLICT(telegram_user_id,mailbox_id)
-       DO UPDATE SET telegram_username=EXCLUDED.telegram_username,notify_enabled=true,updated_at=now()`,
-      [String(telegramUserId), String(username || ''), mailboxId]
+       DO UPDATE SET telegram_username=EXCLUDED.telegram_username,notify_enabled=true,updated_at=now(),verified_binding=true,created_by=EXCLUDED.created_by`,
+      [String(telegramUserId), String(username || ''), mailboxId, createdBy || null]
     );
   }
 
@@ -391,7 +394,7 @@ export class TelegramService {
 
   async notifyNewMessage(item) {
     if (!this.token) return;
-    const { rows } = await query('SELECT telegram_user_id FROM telegram_links WHERE mailbox_id=$1 AND notify_enabled=true', [item.mailboxId]);
+    const { rows } = await query('SELECT telegram_user_id FROM telegram_links WHERE mailbox_id=$1 AND verified_binding AND notify_enabled=true', [item.mailboxId]);
     const settings = await getSettings(['telegram_enabled', 'telegram_global_chat_id', 'telegram_auto_summarize_long_mail', 'telegram_forward_remote_images', 'ai_enabled']);
     if (settings.telegram_enabled !== true) return;
     const global = settings.telegram_global_chat_id;
@@ -403,10 +406,13 @@ export class TelegramService {
       `SELECT msg.id,msg.subject,msg.from_address,msg.from_name,msg.text_body,msg.html_body,
               msg.verification_code,msg.received_at,msg.folder,msg.security_tags,msg.spam_score,m.address
          FROM messages msg JOIN mailboxes m ON m.id=msg.mailbox_id
-        WHERE msg.id=$1 AND msg.mailbox_id=$2 LIMIT 1`,
+        JOIN domains d ON d.id=m.domain_id AND d.status='active'
+        WHERE msg.id=$1 AND msg.mailbox_id=$2 AND m.deleted_at IS NULL AND NOT m.disabled
+          AND (m.expires_at IS NULL OR m.expires_at>now()) LIMIT 1`,
       [item.id, item.mailboxId]
     );
-    const message = messageRows[0] || item;
+    const message = messageRows[0];
+    if (!message) return;
     const code = extractStoredVerificationCode(message.subject, message.text_body, message.html_body)
       || message.verification_code
       || item.code
@@ -516,6 +522,9 @@ export class TelegramService {
     if (!parsed) return;
     const { command, args, target } = parsed;
     if (target && this.botName && target !== this.botName.toLowerCase()) return;
+    if (message.chat.type !== 'private' || chatId !== userId) {
+      return this.send(chatId, '为保护邮箱内容和验证码，请与 Bot 私聊后再使用命令。');
+    }
     if (!this.allowCommand(`all:${userId}`, 40, 60_000)) {
       return this.send(chatId, '命令过于频繁，请稍后再试。');
     }
@@ -554,7 +563,16 @@ export class TelegramService {
     if (command === 'address') return this.handleAddress(chatId, userId);
     if (command === 'use') return this.handleUse(chatId, userId, args);
     if (command === 'code') return this.handleCode(chatId, userId, args);
-    if (command === 'ai') return this.handleAi(chatId, userId, args, replyText);
+    if (command === 'ai') {
+      if (this.activeManualSummaries >= 4) return this.send(chatId, 'AI 服务繁忙，请稍后再试。');
+      this.activeManualSummaries++;
+      void this.send(chatId, '正在处理摘要请求，请稍候。')
+        .then(() => this.handleAi(chatId, userId, args, replyText))
+        .catch(() => this.send(chatId, 'AI 总结失败，请稍后重试。'))
+        .catch(() => {})
+        .finally(() => { this.activeManualSummaries--; });
+      return;
+    }
     if (command === 'send') return this.handleSend(chatId, userId, args);
     if (command === 'admin') return this.handleAdmin(chatId, userId);
     if (command === 'delete') return this.handleDelete(chatId, userId, args).catch((error) => this.send(chatId, `删除失败：${escapeHtml(error.message)}`));
@@ -572,18 +590,23 @@ export class TelegramService {
     if (!this.allowCommand(`bind:${userId}`, 8, 10 * 60_000)) return this.send(chatId, '绑定尝试过于频繁，请稍后再试。');
     const mailbox = await transaction(async (client) => {
       const { rows } = await client.query(
-        `SELECT c.code,c.mailbox_id,m.address
+        `SELECT c.code,c.mailbox_id,c.created_by,m.address
            FROM telegram_bind_codes c
            JOIN mailboxes m ON m.id=c.mailbox_id
            JOIN domains d ON d.id=m.domain_id
           WHERE c.code=$1 AND c.used_at IS NULL AND c.expires_at>now()
+            AND (c.created_by IS NULL OR EXISTS (
+              SELECT 1 FROM users u LEFT JOIN mailbox_members mm ON mm.user_id=u.id AND mm.mailbox_id=m.id
+               WHERE u.id=c.created_by AND u.status='active'
+                 AND (u.role='admin' OR m.owner_user_id=u.id OR mm.permission='manage')
+            ))
             AND m.deleted_at IS NULL AND m.disabled=false
             AND (m.expires_at IS NULL OR m.expires_at>now()) AND d.status='active'
           FOR UPDATE OF c`,
         [code.trim().toUpperCase()]
       );
       if (!rows[0]) return null;
-      await this.linkMailbox(userId, username, rows[0].mailbox_id, client);
+      await this.linkMailbox(userId, username, rows[0].mailbox_id, client, rows[0].created_by);
       await client.query('UPDATE telegram_bind_codes SET used_at=now() WHERE code=$1', [rows[0].code]);
       return rows[0];
     });
@@ -723,11 +746,11 @@ export class TelegramService {
         continue;
       }
       const inserted = await query(
-        `INSERT INTO mailboxes(address,local_part,domain_id,password_hash,label,expires_at,can_send,can_receive)
-         VALUES($1,$2,$3,$4,'Telegram',$5::timestamptz,$6,$7)
+        `INSERT INTO mailboxes(address,local_part,domain_id,password_hash,label,expires_at,can_send,can_receive,created_by_type,created_by_id)
+         VALUES($1,$2,$3,$4,'Telegram',$5::timestamptz,$6,$7,'telegram',$8)
          ON CONFLICT DO NOTHING
          RETURNING id,address,expires_at,can_send,can_receive`,
-        [address, local, domainResult.rows[0].id, passwordHash, expiresAt, permissions.canSend, permissions.canReceive]
+        [address, local, domainResult.rows[0].id, passwordHash, expiresAt, permissions.canSend, permissions.canReceive, String(userId)]
       );
       if (inserted.rows[0]) {
         created = inserted.rows[0];
@@ -771,16 +794,17 @@ export class TelegramService {
   }
 
   replyMailReference(replyText = '') {
-    const match = String(replyText || '').match(/邮件编号[：:]\s*([a-f0-9]{8,36})/i);
+    const match = [...String(replyText || '').matchAll(/邮件编号[：:]\s*([a-f0-9]{8,36})/gi)].at(-1);
     return match ? match[1].toLowerCase() : '';
   }
 
   async findAiReplyMail(chatId, userId, reference) {
     const { rows } = await query(
-      `SELECT msg.id,msg.mailbox_id,msg.from_address,msg.subject,msg.text_body,msg.html_body,msg.received_at,m.address
+        `SELECT msg.id,msg.mailbox_id,msg.from_address,msg.subject,msg.text_body,msg.html_body,msg.received_at,m.address
          FROM messages msg JOIN mailboxes m ON m.id=msg.mailbox_id
+         JOIN domains d ON d.id=m.domain_id
         WHERE msg.id::text LIKE $1 AND msg.folder='inbox'
-          AND m.deleted_at IS NULL AND m.disabled=false
+          AND m.deleted_at IS NULL AND m.disabled=false AND d.status='active'
           AND (m.expires_at IS NULL OR m.expires_at>now())
         ORDER BY msg.received_at DESC LIMIT 2`,
       [`${reference}%`]
@@ -793,7 +817,12 @@ export class TelegramService {
     const privileged = globalChatId && String(userId) === globalChatId && String(chatId) === globalChatId;
     if (!privileged) {
       const link = await query(
-        'SELECT 1 FROM telegram_links WHERE telegram_user_id=$1 AND mailbox_id=$2 LIMIT 1',
+        `SELECT 1 FROM telegram_links l
+           JOIN mailboxes m ON m.id=l.mailbox_id
+           JOIN domains d ON d.id=m.domain_id
+          WHERE l.telegram_user_id=$1 AND l.verified_binding AND l.mailbox_id=$2
+            AND m.deleted_at IS NULL AND m.disabled=false AND d.status='active'
+            AND (m.expires_at IS NULL OR m.expires_at>now()) LIMIT 1`,
         [String(userId), message.mailbox_id]
       );
       if (!link.rows[0]) return { error: '这个邮箱没有绑定到当前 Telegram 账户，不能读取其邮件。' };
@@ -841,8 +870,8 @@ export class TelegramService {
         chatId,
         `<b>AI 邮件总结</b> · <code>${escapeHtml(mailbox.address)}</code>\n<b>${escapeHtml(message.subject || '(无主题)')}</b>\n来自 ${escapeHtml(message.from_address || '未知')}\n\n${escapeHtml(summary || 'AI 没有返回可显示的内容。')}`
       );
-    } catch (error) {
-      return this.send(chatId, `AI 总结失败：${escapeHtml(error.message)}`);
+    } catch {
+      return this.send(chatId, 'AI 总结失败，请稍后重试。');
     }
   }
 
@@ -852,6 +881,7 @@ export class TelegramService {
         `SELECT id,address,deleted_at,deleted_at + interval '30 days' AS restore_until
            FROM mailboxes
           WHERE deleted_by_type='telegram' AND deleted_by_id=$1
+            AND created_by_type='telegram' AND created_by_id=$1 AND owner_user_id IS NULL
             AND deleted_at IS NOT NULL AND deleted_at > now() - interval '30 days'
           ORDER BY deleted_at DESC LIMIT 10`,
         [userId]
@@ -859,7 +889,7 @@ export class TelegramService {
       query(
         `SELECT id,address,reason,deleted_at,restore_until
            FROM telegram_link_trash
-          WHERE telegram_user_id=$1 AND restored_at IS NULL AND restore_until > now()
+          WHERE telegram_user_id=$1 AND verified_binding AND restored_at IS NULL AND restore_until > now()
           ORDER BY deleted_at DESC LIMIT 10`,
         [userId]
       )
@@ -888,6 +918,7 @@ export class TelegramService {
         `SELECT m.id,m.address,m.domain_id,d.status AS domain_status
            FROM mailboxes m JOIN domains d ON d.id=m.domain_id
           WHERE m.deleted_by_type='telegram' AND m.deleted_by_id=$1
+            AND m.created_by_type='telegram' AND m.created_by_id=$1 AND m.owner_user_id IS NULL
             AND m.deleted_at IS NOT NULL AND m.deleted_at > now() - interval '30 days'
             AND (lower(m.address)=lower($2) OR ($3::text IS NOT NULL AND (m.id::text=$3 OR left(m.id::text,8)=$3)))
           ORDER BY m.deleted_at DESC LIMIT 1`,
@@ -910,12 +941,12 @@ export class TelegramService {
         return restored.rows[0];
       }
       const linkMatch = await client.query(
-        `SELECT t.id,t.mailbox_id,t.address,m.deleted_at,m.disabled,m.expires_at,d.status AS domain_status
+        `SELECT t.id,t.mailbox_id,t.created_by,t.address,m.deleted_at,m.disabled,m.expires_at,d.status AS domain_status
            FROM telegram_link_trash t LEFT JOIN mailboxes m ON m.id=t.mailbox_id
            LEFT JOIN domains d ON d.id=m.domain_id
-          WHERE t.telegram_user_id=$1 AND t.restored_at IS NULL AND t.restore_until > now()
+          WHERE t.telegram_user_id=$1 AND t.verified_binding AND t.restored_at IS NULL AND t.restore_until > now()
             AND (lower(t.address)=lower($2) OR ($3::text IS NOT NULL AND (t.id::text=$3 OR left(t.id::text,8)=$3)))
-          ORDER BY t.deleted_at DESC LIMIT 1`,
+          ORDER BY t.deleted_at DESC LIMIT 1 FOR UPDATE OF t`,
         [userId, key, idKey]
       );
       const item = linkMatch.rows[0];
@@ -924,7 +955,7 @@ export class TelegramService {
         throw new Error('该绑定对应的邮箱仍然失效，请先在网页或管理后台恢复邮箱');
       }
       await client.query('UPDATE telegram_link_trash SET restored_at=now() WHERE id=$1', [item.id]);
-      await this.linkMailbox(userId, username, item.mailbox_id, client);
+      await this.linkMailbox(userId, username, item.mailbox_id, client, item.created_by);
       return { id: item.id, address: item.address };
     });
     return this.send(chatId, `已恢复：<code>${escapeHtml(result.address)}</code>`);
@@ -933,8 +964,8 @@ export class TelegramService {
   async handleDelete(chatId, userId, args) {
     const mailbox = await this.selectMailbox(chatId, userId, args);
     if (!mailbox) return;
-    if (mailbox.owner_user_id) {
-      return this.send(chatId, '该邮箱归属网页账户，为防止误删，请登录网页或联系管理员删除。');
+    if (mailbox.owner_user_id || mailbox.created_by_type !== 'telegram' || String(mailbox.created_by_id) !== String(userId)) {
+      return this.send(chatId, '该邮箱不属于当前 Telegram 创建者，为防止误删，请由创建者或管理员操作。');
     }
     await transaction(async (client) => {
       const { rows } = await client.query(
@@ -942,12 +973,14 @@ export class TelegramService {
             SET deleted_at=now(),disabled=true,deleted_reason='telegram_delete',
                 deleted_by_type='telegram',deleted_by_id=$2,updated_at=now()
           WHERE id=$1 AND deleted_at IS NULL AND owner_user_id IS NULL
+            AND created_by_type='telegram' AND created_by_id=$2
           RETURNING id,address`,
         [mailbox.id, userId]
       );
       if (!rows[0]) throw new Error('邮箱状态已变化，请稍后重试');
       await client.query('UPDATE domains SET catch_all_mailbox_id=NULL,updated_at=now() WHERE catch_all_mailbox_id=$1', [mailbox.id]);
       await client.query('DELETE FROM sessions WHERE mailbox_id=$1', [mailbox.id]);
+      await client.query('UPDATE api_keys SET revoked_at=now() WHERE mailbox_id=$1 AND revoked_at IS NULL', [mailbox.id]);
       await client.query('DELETE FROM telegram_links WHERE telegram_user_id=$1 AND mailbox_id=$2', [userId, mailbox.id]);
     });
     return this.send(chatId, `邮箱已移入回收站：<code>${escapeHtml(mailbox.address)}</code>\n30 天内可发送 /restore ${escapeHtml(mailbox.address)} 恢复。`);
@@ -956,19 +989,19 @@ export class TelegramService {
   async handleCleanInvalidAddress(chatId, userId) {
     const cleaned = await transaction(async (client) => {
       const { rows } = await client.query(
-        `SELECT l.id,l.telegram_username,l.mailbox_id,m.address,m.deleted_at,m.disabled,m.expires_at,d.status AS domain_status
+        `SELECT l.id,l.created_by,l.telegram_username,l.mailbox_id,m.address,m.deleted_at,m.disabled,m.expires_at,d.status AS domain_status
            FROM telegram_links l JOIN mailboxes m ON m.id=l.mailbox_id JOIN domains d ON d.id=m.domain_id
-          WHERE l.telegram_user_id=$1
-          ORDER BY l.updated_at DESC`,
+          WHERE l.telegram_user_id=$1 AND l.verified_binding
+          ORDER BY l.updated_at DESC FOR UPDATE OF l`,
         [userId]
       );
       const invalid = rows.filter((row) => row.deleted_at || row.disabled || (row.expires_at && new Date(row.expires_at) <= new Date()) || row.domain_status !== 'active');
       for (const row of invalid) {
         const reason = row.deleted_at ? '邮箱已删除' : row.disabled ? '邮箱已停用' : (row.expires_at && new Date(row.expires_at) <= new Date()) ? '邮箱已过期' : '邮箱域名不可用';
         await client.query(
-          `INSERT INTO telegram_link_trash(telegram_user_id,telegram_username,mailbox_id,address,reason)
-           VALUES($1,$2,$3,$4,$5)`,
-          [userId, row.telegram_username || '', row.mailbox_id, row.address, reason]
+          `INSERT INTO telegram_link_trash(telegram_user_id,telegram_username,mailbox_id,address,reason,created_by)
+           VALUES($1,$2,$3,$4,$5,$6)`,
+          [userId, row.telegram_username || '', row.mailbox_id, row.address, reason, row.created_by]
         );
         await client.query('DELETE FROM telegram_links WHERE id=$1', [row.id]);
       }
@@ -1009,6 +1042,7 @@ export class TelegramService {
     const [toPart, subjectPart, ...bodyParts] = segments;
     const to = parseAddressList(toPart);
     if (!to.length) return this.send(chatId, '用法：/send 收件人|主题|正文，或 /send #2 | 收件人|主题|正文');
+    if (to.length > 20) return this.send(chatId, '单封邮件最多允许 20 位收件人。');
     const subject = (subjectPart || '').trim().slice(0, 500);
     const body = bodyParts.join('|').trim().slice(0, 200000);
     if (!subject && !body) return this.send(chatId, '邮件主题和正文不能同时为空。');
@@ -1041,8 +1075,13 @@ export class TelegramService {
 
   async notifyOutbound(item, failed) {
     if (!item?.mailboxId) return;
+    const active = await query(
+      `SELECT 1 FROM mailboxes m JOIN domains d ON d.id=m.domain_id
+        WHERE m.id=$1 AND NOT m.disabled AND m.deleted_at IS NULL AND d.status='active'
+          AND (m.expires_at IS NULL OR m.expires_at>now())`, [item.mailboxId]);
+    if (!active.rows.length) return;
     const targets = new Set();
-    const { rows } = await query('SELECT telegram_user_id FROM telegram_links WHERE mailbox_id=$1 AND notify_enabled=true', [item.mailboxId]);
+    const { rows } = await query('SELECT telegram_user_id FROM telegram_links WHERE mailbox_id=$1 AND verified_binding AND notify_enabled=true', [item.mailboxId]);
     for (const row of rows) targets.add(row.telegram_user_id);
     const global = await getSetting('telegram_global_chat_id', '');
     if (global) targets.add(global);

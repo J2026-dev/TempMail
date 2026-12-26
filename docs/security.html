@@ -34,7 +34,7 @@
       <li>用户与邮箱密码使用 scrypt 加盐哈希；兼容的旧 SHA-256 在成功登录后升级。</li>
       <li>会话令牌只以哈希形式存储在数据库。</li>
       <li>Cookie 使用 <code>HttpOnly</code>、<code>SameSite=Lax</code>，生产环境启用 <code>Secure</code>。</li>
-      <li>写操作同时校验 Origin 与 CSRF Token。</li>
+      <li>拒绝跨站写入，有 Origin 时检查同源；受会话保护的写接口还验证会话级 CSRF Token。</li>
       <li>恢复数据库后强制清除全部登录会话。</li>
       <li>管理员 IP allowlist 可按需启用。</li>
     </ul>
@@ -43,7 +43,7 @@
     <ul>
       <li>CSP、HSTS、<code>X-Frame-Options</code>、<code>nosniff</code>、Referrer Policy 与 Permissions Policy。</li>
       <li>登录、API、Bot 命令和发信均有频率限制。</li>
-      <li>私密站点使用独立密码页面和 7 天站点会话 Cookie，不依赖浏览器原生 Basic Auth。</li>
+      <li>私密站点保护业务 API，静态资源仍公开。使用独立密码页面和 7 天站点会话 Cookie，不依赖浏览器原生 Basic Auth。</li>
       <li>修改或关闭私密站点密码会使现有站点访问会话失效。</li>
       <li>外部 HTML 邮件经过清洗，默认阻止远程追踪图片。</li>
     </ul>
@@ -81,7 +81,7 @@
       <li>v1 清单同样必须签名；无签名清单不能通过界面自动恢复。</li>
       <li>AES-256-GCM 加密，密钥由 scrypt 从密码和随机盐派生。</li>
       <li>恢复使用固定的 <code>pg_restore</code> 安全参数，并在单事务内完成，失败整体回滚。</li>
-      <li>恢复前自动创建安全快照；快照失败则中止。</li>
+      <li>恢复前自动创建加密安全快照；快照失败则中止。恢复后需重新登录、签发 Key 和绑定 Telegram。</li>
       <li>SQLite 迁移启用 authorizer，拒绝扩展加载、ATTACH、危险 PRAGMA、触发器和危险函数。</li>
       <li>迁移与恢复临时文件使用随机名称，流程结束后清理。</li>
     </ul>

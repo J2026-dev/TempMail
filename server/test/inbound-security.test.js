@@ -54,7 +54,7 @@ test('checkv2 receives byte-identical MIME and real SMTP headers including repea
   assert.equal(verdict.folder, 'spam'); assert.equal(verdict.spamScore, 9);
 });
 
-test('timeouts, unavailable scanner, malformed response and missing context fail open without a safe verdict', async t => {
+test('scanner failures allow delivery without a safe verdict, but invalid SMTP context is quarantined', async t => {
   let mode = 'timeout';
   const server = http.createServer((req, res) => {
     req.resume();
@@ -68,7 +68,19 @@ test('timeouts, unavailable scanner, malformed response and missing context fail
     const verdict = await scanInboundMail(Buffer.from('raw'), context, { url, timeoutMs: 50 });
     assert.equal(verdict.folder, 'inbox'); assert.equal(verdict.spamScore, null); assert.deepEqual(verdict.securityTags, ['SCAN_UNAVAILABLE']); assert.equal(verdict.authSummary.status, 'unavailable');
   }
-  assert.equal((await scanInboundMail(Buffer.from('raw'), {}, { url })).authSummary.reason, 'missing_context');
+  const invalidContext = await scanInboundMail(Buffer.from('raw'), {}, { url });
+  assert.equal(invalidContext.authSummary.reason, 'missing_context');
+  assert.equal(invalidContext.folder, 'spam');
+  assert.deepEqual(invalidContext.securityTags, ['SCAN_CONTEXT_INVALID']);
+  for (const invalid of [
+    { ...context, helo: 'mx.邮件.example' },
+    { ...context, mailFrom: '发件人@example.net' },
+    { ...context, rcptTo: [{ address: '收件人@example.net' }] }
+  ]) {
+    const quarantined = await scanInboundMail(Buffer.from('raw'), invalid, { url });
+    assert.equal(quarantined.folder, 'spam');
+    assert.equal(quarantined.authSummary.reason, 'missing_context');
+  }
   assert.equal((await scanInboundMail(Buffer.from('raw'), context, { url: '' })).authSummary.status, 'disabled');
   assert.equal((await scanInboundMail(Buffer.from('raw'), context, { url: 'http://127.0.0.1:1', timeoutMs: 50 })).folder, 'inbox');
 });
@@ -198,4 +210,28 @@ test('whitelist and not-spam enforce mailbox write permission and foreign messag
   permission = 'write';
   assert.equal((await write(foreignPath)).status, 404);
   assert.equal(mutations, 0);
+});
+
+test('configured threshold and content switch preserve authentication, reputation and context checks', async t => {
+  let reply = result(8);
+  const url = await listen(http.createServer((req, res) => {
+    req.resume();
+    res.end(JSON.stringify(reply));
+  }), t);
+  const scan = (enabled, threshold = 8, envelope = context) => scanInboundMail(Buffer.from('raw'), envelope, {
+    url, policy: { enabled, threshold }
+  });
+  assert.equal((await scan(true, 9)).folder, 'inbox');
+  assert.equal((await scan(true)).folder, 'spam');
+  reply = result(16, 'reject', { R_SPF_ALLOW: { score: -1 } });
+  const unfiltered = await scan(false);
+  assert.equal(unfiltered.folder, 'inbox');
+  assert.equal(unfiltered.spamScore, 16);
+  assert.equal(unfiltered.authSummary.status, 'checked');
+  assert.ok(unfiltered.authSummary.spf.R_SPF_ALLOW);
+  for (const name of ['R_SPF_FAIL', 'RBL_BARRACUDA']) {
+    reply = result(0, 'no action', { [name]: { score: 1 } });
+    assert.equal((await scan(false)).folder, 'spam');
+  }
+  assert.deepEqual((await scan(false, 9, {})).securityTags, ['SCAN_CONTEXT_INVALID']);
 });

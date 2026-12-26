@@ -44,7 +44,7 @@ router.get('/status', asyncRoute(async (req, res) => {
   sendData(res, state);
 }));
 
-router.post('/unlock', rateLimit({ windowMs: 15 * 60_000, limit: 10 }), asyncRoute(async (req, res) => {
+router.post('/unlock', rateLimit({ action: 'site.unlock', windowMs: 15 * 60_000, limit: 10 }), asyncRoute(async (req, res) => {
   const input = z.object({ password: z.string().min(1).max(256) }).parse(req.body || {});
   const { enabled, passwordHash } = await readPrivateSite();
   if (!enabled) return sendData(res, { unlocked: true });
@@ -69,11 +69,12 @@ router.post('/unlock', rateLimit({ windowMs: 15 * 60_000, limit: 10 }), asyncRou
   sendData(res, { unlocked: true, expiresAt: expiresAt.toISOString() });
 }));
 
-router.post('/lock', asyncRoute(async (req, res) => {
+router.post('/lock', rateLimit({ action: 'site.lock', windowMs: 15 * 60_000, limit: 30 }), asyncRoute(async (req, res) => {
   const token = String(req.cookies?.[COOKIE_NAME] || '');
-  if (token) await query('DELETE FROM site_access_sessions WHERE token_hash=$1', [hashSessionToken(token)]);
-  res.clearCookie(COOKIE_NAME, { ...cookieOptions(), maxAge: undefined });
-  await audit(req, 'site.lock', { metadata: {} });
+  const revoked = token && await query('DELETE FROM site_access_sessions WHERE token_hash=$1 AND expires_at>now()', [hashSessionToken(token)]);
+  const { maxAge, ...options } = cookieOptions();
+  res.clearCookie(COOKIE_NAME, options);
+  if (revoked?.rowCount) await audit(req, 'site.lock', { metadata: {} });
   sendData(res, { locked: true });
 }));
 

@@ -2,7 +2,12 @@ name: tempmail
 
 services:
   rspamd:
-    image: rspamd/rspamd:latest
+    image: rspamd/rspamd:4.3@sha256:2a58b9e2dd2fdae4a0540ea01f14ed62e2f07f08287260626f8148b693dcd546
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /run/rspamd:size=8m,uid=11333,gid=11333,mode=0750
     restart: unless-stopped
     expose:
       - "11333"
@@ -45,10 +50,35 @@ services:
     image: tempmail-app:1.0.0
     container_name: tempmail-app
     restart: unless-stopped
-    env_file:
-      - .env
     environment:
       NODE_ENV: production
+      APP_NAME: "${APP_NAME:-Temp Mail}"
+      PUBLIC_URL: "${PUBLIC_URL:-}"
+      WEB_DOMAIN: "${WEB_DOMAIN:-}"
+      DEFAULT_DOMAIN: "${DEFAULT_DOMAIN:-}"
+      MAIL_DOMAIN: "${MAIL_DOMAIN:-}"
+      PUBLIC_IP: "${PUBLIC_IP:-}"
+      SMTP_HOSTNAME: "${SMTP_HOSTNAME:-}"
+      ADMIN_EMAIL: "${ADMIN_EMAIL:-}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
+      ADMIN_FORCE_RESET: "${ADMIN_FORCE_RESET:-0}"
+      MASTER_KEY: "${MASTER_KEY:-}"
+      ADMIN_IP_ALLOWLIST: "${ADMIN_IP_ALLOWLIST:-}"
+      TRUST_PROXY: "${TRUST_PROXY:-0}"
+      TRUSTED_PROXY_IPS: "${TRUSTED_PROXY_IPS:-}"
+      SESSION_TTL_HOURS: "${SESSION_TTL_HOURS:-168}"
+      MAX_UPLOAD_MB: "${MAX_UPLOAD_MB:-30}"
+      MAX_CONCURRENT_UPLOADS: "${MAX_CONCURRENT_UPLOADS:-}"
+      MAX_MIGRATION_MB: "${MAX_MIGRATION_MB:-256}"
+      MAX_RESTORE_MB: "${MAX_RESTORE_MB:-2048}"
+      WEBDAV_ALLOW_INSECURE_HTTP: "${WEBDAV_ALLOW_INSECURE_HTTP:-0}"
+      SMTP_MAX_MESSAGE_MB: "${SMTP_MAX_MESSAGE_MB:-25}"
+      SMTP_MAX_CLIENTS: "${SMTP_MAX_CLIENTS:-100}"
+      SMTP_MAX_CLIENTS_PER_IP: "${SMTP_MAX_CLIENTS_PER_IP:-10}"
+      SMTP_MAX_RECIPIENTS: "${SMTP_MAX_RECIPIENTS:-50}"
+      SMTP_BANNER: "${SMTP_BANNER:-}"
+      SMTP_TLS_REJECT_UNAUTHORIZED: "${SMTP_TLS_REJECT_UNAUTHORIZED:-true}"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
       DATABASE_URL: postgres://tempmail:${DB_PASSWORD:?请在 .env 设置 DB_PASSWORD}@tempmail-db:5432/tempmail
       WEB_ROOT: /app/web/dist
       BACKUP_DIR: /app/backups

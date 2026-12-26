@@ -23,7 +23,7 @@ test('outbound shutdown drains delivery checkpoints and claims no additional mai
       return { rows: [{ id: 'queue', sent_message_id: 'mail', attempts: 0, max_attempts: 5 }] };
     }
     if (sql.includes('SELECT sm.*, m.label')) return { rows: [{ id: 'mail', mailbox_id: 'box',
-      from_address: 'sender@example.org', to_addresses: ['recipient@example.net'],
+      from_address: 'sender@example.org', mailbox_address: 'sender@example.org', to_addresses: ['recipient@example.net'],
       cc_addresses: [], bcc_addresses: [], subject: 'shutdown fixture', text_body: 'fixture',
       disabled: false, can_send: true, domain_status: 'active' }] };
     return { rows: [] };

@@ -1,11 +1,10 @@
 <script setup>
-import { computed, ref } from 'vue';
+import { ref } from 'vue';
 import { Check, ChevronDown, Copy } from 'lucide-vue-next';
 import { formatDate } from '../lib/format.js';
 
 const props = defineProps({ current: { type: Object, required: true }, boxes: { type: Array, required: true } });
 const emit = defineEmits(['switch', 'copy']);
-const address = computed(() => props.current.address.split(/(?=@)/));
 const expanded = ref(false);
 const toggle = ref(null);
 
@@ -31,7 +30,7 @@ function select(id) {
       <button ref="toggle" type="button" class="switcher-toggle" aria-controls="mailbox-options"
         :aria-expanded="expanded" :aria-label="'切换邮箱，当前邮箱 ' + current.address"
         @click="expanded = !expanded">
-        <span>{{ address[0] }}<wbr>{{ address[1] }}</span>
+        <span :title="current.address">{{ current.address }}</span>
         <ChevronDown :size="16" />
       </button>
       <button type="button" class="icon-button copy-mailbox" title="复制邮箱地址" aria-label="复制邮箱地址" @click="$emit('copy', current.address)">
@@ -58,8 +57,10 @@ function select(id) {
 .switcher-toggle, .switcher-controls .copy-mailbox { min-height: 42px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); }
 .switcher-toggle, .mailbox-item { min-width: 0; text-align: left; font-size: var(--font-control); padding: 8px; line-height: 1.45; }
 .switcher-toggle { gap: 4px; flex: 1; color: var(--ink); }
-.switcher-toggle span, .mailbox-item span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.switcher-toggle svg, .copy-mailbox { color: var(--muted); }
+.switcher-toggle span { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.mailbox-item span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.switcher-toggle > svg { flex: none; color: var(--muted); }
+.copy-mailbox { flex: none; color: var(--muted); }
 .switcher-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
 .switcher-toggle:hover, .switcher-toggle[aria-expanded="true"] { border-color: var(--primary); }
 .mailbox-stack { display: grid; margin-top: 6px; max-height: 34dvh; overflow-y: auto; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-sm); }

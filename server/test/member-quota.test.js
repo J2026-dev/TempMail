@@ -13,6 +13,7 @@ const candidates = [
 
 async function startApp(t, initialMembers) {
   const members = new Map(initialMembers.map((user) => [user.id, 'read']));
+  const revoked = [];
   let lockTail = Promise.resolve();
 
   t.mock.method(pool, 'query', async (sql, args = []) => {
@@ -50,6 +51,11 @@ async function startApp(t, initialMembers) {
         if (sql.startsWith('SELECT count(*)::int AS n FROM mailbox_members')) {
           return { rows: [{ n: members.size }] };
         }
+        if (sql.startsWith('DELETE FROM telegram_')) {
+          revoked.push([sql.split(' ')[2], ...args]);
+          return { rows: [] };
+        }
+        if (sql.startsWith('DELETE FROM mailbox_members')) return { rows: members.delete(args[1]) ? [{ user_id: args[1] }] : [] };
         if (sql.startsWith('INSERT INTO mailbox_members')) {
           members.set(args[1], args[2]);
           return { rows: [] };
@@ -70,7 +76,8 @@ async function startApp(t, initialMembers) {
   t.after(() => new Promise((resolve) => server.close(resolve)));
 
   return {
-    members,
+    members, revoked,
+    remove: user => fetch(`http://127.0.0.1:${server.address().port}/mailboxes/${mailboxId}/members/${user.id}`, { method: 'DELETE' }),
     invite: async (email, permission = 'read') => fetch(`http://127.0.0.1:${server.address().port}/mailboxes/${mailboxId}/members`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -101,4 +108,14 @@ test('updating an existing member permission succeeds when the mailbox is at the
   assert.equal(payload.data.permission, 'manage');
   assert.equal(members.size, 50, 'updating an existing member must not consume another slot');
   assert.equal(members.get(existing.id), 'manage');
+});
+
+test('downgrade and removal revoke only this member’s Telegram authorizations', async t => {
+  const user = candidates[0];
+  const { invite, remove, revoked } = await startApp(t, [user]);
+  for (const act of [() => invite(user.email, 'read'), () => remove(user)]) {
+    assert.equal((await invite(user.email, 'manage')).status, 201);
+    assert.ok((await act()).ok);
+    assert.deepEqual(revoked.splice(0), ['telegram_bind_codes', 'telegram_links', 'telegram_link_trash'].map(name => [name, mailboxId, user.id]));
+  }
 });
