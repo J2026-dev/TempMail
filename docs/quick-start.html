@@ -53,7 +53,7 @@
 # 进入已核验完整提交的干净检出目录，不要直接执行在线脚本。
 bash scripts/install.sh</code></pre>
     <p>安装器会交互询问邮箱域名、网页域名、SMTP 主机名、公网 IP、ACME 邮箱、管理员邮箱和密码。密码留空时自动生成，终端只显示一次，请立即保存。</p>
-    <p>安装结束后可以直接运行 <code>tempmail</code> 打开 root 运维菜单。常用命令包括 <code>tempmail status</code>、<code>tempmail diagnose</code>、<code>tempmail logs</code>、<code>TEMPMAIL_SOURCE_DIR=/srv/verified-tempmail tempmail update</code>、<code>tempmail updates</code>、<code>tempmail rollback latest</code> 和 <code>tempmail backup create local</code>。</p>
+    <p>安装结束后可以直接运行 <code>tempmail</code> 打开 root 运维菜单。常用命令包括 <code>tempmail status</code>、<code>tempmail diagnose</code>、<code>tempmail logs</code>、<code>tempmail update</code>（输入独立核验的固定 Git 提交或其他可信更新源并确认）、<code>tempmail updates</code>、<code>tempmail rollback latest</code> 和 <code>tempmail backup create local</code>。</p>
 
     <h2>4. 完成 DNS 与 HTTPS</h2>
     <p>主域 <code>@</code> 的 SPF 负责授权邮箱域名发信；<code>mail</code> 的 HELO SPF 是可选优化。邮件评分出现 <code>SPF_HELO_NONE</code> 只表示 SMTP 主机名没有独立 SPF，不等同于主域 <code>SPF_PASS</code> 失败。如果 <code>SMTP_HOSTNAME</code> 与邮箱域名相同，只能保留一条 SPF。</p>

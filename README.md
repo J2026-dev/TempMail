@@ -83,6 +83,8 @@ tempmail backup create webdav
 tempmail backup restore tempmail-20261202T030000Z.tmbackup
 ```
 
+`tempmail update` 或菜单第 8 项可交互选择固定 Git 提交、固定归档或已验证的本地源码。推荐从可信渠道取得完整提交号后输入并确认；`main` 查询结果仅供参考，不会直接执行。非交互方式为 `tempmail update --git-ref <可信完整40位提交号>`，也保留上述本地目录方式。旧版更新器需要先使用已核验源码升级一次。
+
 也可以进入安装目录后运行 `./scripts/manage.sh`：
 
 ```bash

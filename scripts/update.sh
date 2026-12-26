@@ -455,19 +455,47 @@ case "$MODE" in
     ;;
 esac
 
-WORK_DIR="$(mktemp -d)"
 SOURCE_DIR="${TEMPMAIL_SOURCE_DIR:-}"
+ARCHIVE_SHA256="${TEMPMAIL_SHA256:-}"
+GIT_REF=""
+if [[ $# -ne 0 ]]; then
+  [[ $# -eq 2 && "$1" == --git-ref ]] || die "用法：tempmail update [--git-ref <可信完整提交>]"
+  [[ -z "$SOURCE_DIR" && -z "$REPO_REF" && -z "$ARCHIVE_SHA256" ]] \
+    || die "--git-ref 不能与其他更新来源参数同时使用"
+  GIT_REF="$2"
+  [[ "$GIT_REF" =~ ^[0-9a-f]{40}$ ]] || die "必须指定完整的 40 位提交号"
+elif [[ -z "$SOURCE_DIR" && -z "$REPO_REF" && -z "$ARCHIVE_SHA256" && -t 0 ]]; then
+  choose_update_source
+fi
 
 if [[ -z "$SOURCE_DIR" ]]; then
-  [[ "$REPO_REF" =~ ^[0-9a-f]{40}$ && "${TEMPMAIL_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] \
-    || die "请指定可信完整提交 TEMPMAIL_REF 和归档 TEMPMAIL_SHA256，或提供已验证的 TEMPMAIL_SOURCE_DIR"
-  log "下载固定版本 $REPO_SLUG@$REPO_REF"
-  retry curl -fL --connect-timeout 20 --max-time 180 \
-    "https://codeload.github.com/$REPO_SLUG/tar.gz/$REPO_REF" -o "$WORK_DIR/repo.tar.gz" || die "下载失败"
-  (cd "$WORK_DIR" && printf '%s  repo.tar.gz\n' "$TEMPMAIL_SHA256" | sha256sum -c -) || die "归档摘要不匹配，更新已中止"
-  SOURCE_DIR="$WORK_DIR/source"
-  mkdir -p "$SOURCE_DIR"
-  tar -xzf "$WORK_DIR/repo.tar.gz" -C "$SOURCE_DIR" --no-same-owner --strip-components=1
+  valid_repo
+  if [[ -n "$GIT_REF" ]]; then
+    require_git
+    WORK_DIR="$(mktemp -d)"
+    SOURCE_DIR="$WORK_DIR/source"
+    log "核验并获取固定 Git 提交 $REPO_SLUG@$GIT_REF"
+    safe_git init --quiet --template= --object-format=sha1 "$SOURCE_DIR" || die "无法初始化独立 Git 目录"
+    safe_git -C "$SOURCE_DIR" fetch --quiet --no-tags --depth=1 --no-recurse-submodules \
+      "https://github.com/$REPO_SLUG.git" "$GIT_REF" || die "固定提交下载或对象校验失败"
+    [[ "$(safe_git -C "$SOURCE_DIR" rev-parse --verify 'FETCH_HEAD^{commit}')" == "$GIT_REF" ]] \
+      || die "下载的 Git 提交与可信提交号不匹配，更新已中止"
+    safe_git -C "$SOURCE_DIR" checkout --quiet --detach --no-recurse-submodules "$GIT_REF" \
+      || die "检出固定提交失败"
+    [[ "$(safe_git -C "$SOURCE_DIR" rev-parse --verify HEAD)" == "$GIT_REF" ]] \
+      || die "检出版本不匹配，更新已中止"
+  else
+    [[ "$REPO_REF" =~ ^[0-9a-f]{40}$ && "$ARCHIVE_SHA256" =~ ^[0-9a-f]{64}$ ]] \
+      || die "请使用交互更新、--git-ref <可信完整提交>、可信 TEMPMAIL_REF 和 TEMPMAIL_SHA256，或已验证的 TEMPMAIL_SOURCE_DIR"
+    WORK_DIR="$(mktemp -d)"
+    log "下载固定版本 $REPO_SLUG@$REPO_REF"
+    retry curl -fL --connect-timeout 20 --max-time 180 \
+      "https://codeload.github.com/$REPO_SLUG/tar.gz/$REPO_REF" -o "$WORK_DIR/repo.tar.gz" || die "下载失败"
+    (cd "$WORK_DIR" && printf '%s  repo.tar.gz\n' "$ARCHIVE_SHA256" | sha256sum -c -) || die "归档摘要不匹配，更新已中止"
+    SOURCE_DIR="$WORK_DIR/source"
+    mkdir -p "$SOURCE_DIR"
+    tar -xzf "$WORK_DIR/repo.tar.gz" -C "$SOURCE_DIR" --no-same-owner --strip-components=1
+  fi
 fi
 SOURCE_DIR="$(cd "$SOURCE_DIR" && pwd -P)" || die "更新目录无效"
 [[ -f "$SOURCE_DIR/docker-compose.yml" && -f "$SOURCE_DIR/scripts/install.sh" ]] || die "更新源不完整"

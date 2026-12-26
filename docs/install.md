@@ -156,7 +156,15 @@ HTTPS 申请要求：
 TEMPMAIL_DIR=/opt/tempmail TEMPMAIL_SOURCE_DIR="$PWD" bash scripts/update.sh update
 ```
 
-新版也支持远程升级：从独立可信渠道取得完整 40 位提交号及对应 GitHub codeload tar.gz 的 64 位 SHA-256，设置 TEMPMAIL_REF、TEMPMAIL_SHA256 后运行 tempmail update。缺失或摘要不符时中止，不回退到 main。没有可信摘要时请使用已核验的本地检出。不要将生产 .env 放进更新源。升级会保留现有 .env；安装器在 Caddy 单一入口场景显式设置 TRUST_PROXY=1，其他场景默认关闭。建议设置 TRUSTED_PROXY_IPS，仅信任实际代理，并在升级后验证 ADMIN_IP_ALLOWLIST 与客户端地址。
+新版运维菜单第 8 项（安全更新）和交互式 `tempmail update` 提供三种方式：
+
+- **GitHub 固定提交（推荐）**：显示 GitHub `main` 当前报告的提交仅供参考；输入从独立可信渠道确认的完整 40 位 Git 提交号，输入 `UPDATE` 确认。更新器通过 HTTPS 按提交号获取并校验 Git 对象、核对检出提交，而不是直接执行 `main`。此方式需要 Git（安装器会通过系统软件源安装）。
+- **GitHub 固定归档**：从独立可信渠道取得完整提交号及对应 GitHub codeload tar.gz 的 64 位 SHA-256，交互输入或设置 `TEMPMAIL_REF`、`TEMPMAIL_SHA256`。下载后校验摘要，不自行计算下载文件的摘要作为可信依据。
+- **已验证的本地目录**：交互输入或设置 `TEMPMAIL_SOURCE_DIR`；目录必须独立于安装目录。操作者负责事先验证来源。
+
+非交互升级也可使用 `tempmail update --git-ref <可信完整40位提交号>`。无可信输入、提交不匹配、摘要不符或查询失败时，不自动回退为执行 `main`；取消确认不会创建快照或修改安装。仓库本身的查询结果不能充当独立可信证明。
+
+已安装旧版更新器的实例需先按上面的已核验源码方式升级一次，之后才会出现新菜单。不要将生产 .env 放进更新源。升级会保留现有 .env；安装器在 Caddy 单一入口场景显式设置 TRUST_PROXY=1，其他场景默认关闭。建议设置 TRUSTED_PROXY_IPS，仅信任实际代理，并在升级后验证 ADMIN_IP_ALLOWLIST 与客户端地址。
 
 首次升级会停用无法确认创建者的旧 Telegram 绑定及绑定码；请提前确保仍可通过网页访问邮箱，升级后重新绑定。
 

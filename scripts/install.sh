@@ -75,7 +75,7 @@ install_docker() {
   log "安装系统依赖并检查 Docker Compose"
   apt-get update
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    ca-certificates curl tar gzip openssl dnsutils iproute2
+    ca-certificates curl tar gzip openssl dnsutils iproute2 git
   docker compose version >/dev/null 2>&1 || die "请先通过可信软件源安装 Docker Engine 和 Compose 插件"
 }
 

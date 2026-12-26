@@ -40,7 +40,7 @@ docker compose ps
 docker compose logs --tail=200</code></pre>
     <h3>如何升级？会删除数据吗？</h3>
     <pre><code>TEMPMAIL_SOURCE_DIR=/srv/verified-tempmail tempmail update</code></pre>
-    <p>请将上述路径替换为独立的已验证源码目录。升级不会删除 PostgreSQL、备份、上传或 Caddy 卷。升级前仍建议创建备份。更新器会从独立进程执行，避免覆盖正在读取的脚本。</p>
+    <p>也可以直接运行 <code>tempmail update</code> 或选择菜单第 8 项，输入独立核验的完整 Git 提交号并确认。不会直接执行 main；旧版更新器需要先从已核验的独立源码目录升级一次。请将上述路径替换为该目录。升级不会删除 PostgreSQL、备份、上传或 Caddy 卷。升级前仍建议创建备份。更新器会从独立进程执行，避免覆盖正在读取的脚本。</p>
 
     <h2>域名与 DNS</h2>
     <h3>网页是 mail.example.com，邮箱为什么是 name@example.com？</h3>
