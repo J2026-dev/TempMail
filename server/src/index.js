@@ -1,3 +1,4 @@
+import { initializeRestoreGuard, withLiveAccess, maintenanceMiddleware } from './restore-guard.js';
 import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -83,6 +84,7 @@ app.use((req, res, next) => {
 });
 app.use((req, res, next) => { req.cookies = parseCookies(req.get('cookie')); next(); });
 app.use(originGuard);
+app.use(['/api', '/health'], maintenanceMiddleware);
 
 app.get('/health', asyncRoute(async (req, res) => {
   await query('SELECT 1');
@@ -107,11 +109,11 @@ app.get('/api/meta', asyncRoute(async (req, res) => {
 }));
 
 // Static assets never need account data or a database connection.
-app.use('/api', loadSession);
+app.use('/api', asyncRoute(loadSession));
 // Admin sessions also have implicit access to other mailboxes outside /admin.
 app.use('/api', (req, res, next) => req.session?.role === 'admin' ? adminNetworkGuard(req, res, next) : next());
 app.use('/api/site', siteRoutes);
-app.use('/api', siteAccessGuard);
+app.use('/api', asyncRoute(siteAccessGuard));
 registerRemoteImageRoute(app);
 app.use('/api/agent', agentRoutes);
 app.use('/api', csrfGuard);
@@ -197,8 +199,8 @@ async function start() {
   const problems = validateConfig();
   if (config.isProduction && problems.length) throw new Error(`配置无效：${problems.join('；')}`);
   if (problems.length) console.warn(`[config] ${problems.join('；')}`);
-  await migrate();
-  await bootstrap();
+  await initializeRestoreGuard();
+  await withLiveAccess(async () => { await migrate(); await bootstrap(); });
 
   httpServer = http.createServer(app);
   httpServer.headersTimeout = 15_000;

@@ -1,3 +1,4 @@
+import { withLiveAccess } from './restore-guard.js';
 import { query } from './db.js';
 
 const BATCH_SIZE = 1000;
@@ -33,11 +34,11 @@ export function runExpiredSessionCleanup() {
   return activeRun;
 }
 
-export function startSessionMaintenance() {
+export function startSessionMaintenance({ access = withLiveAccess } = {}) {
   if (timer) return;
   stopping = false;
   const tick = () => {
-    runExpiredSessionCleanup().catch(error => console.error('[sessions] 过期凭据清理失败', error.message));
+    access(runExpiredSessionCleanup).catch(error => console.error('[sessions] 过期凭据清理失败', error.message));
   };
   startupTimer = setTimeout(() => { startupTimer = null; tick(); }, 5000);
   timer = setInterval(tick, INTERVAL_MS);

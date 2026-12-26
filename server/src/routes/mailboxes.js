@@ -1,3 +1,4 @@
+import { revokeMailboxClients } from '../mailbox-credentials.js';
 import express from 'express';
 import { z } from 'zod';
 import { query, transaction } from '../db.js';
@@ -112,7 +113,8 @@ router.patch('/:id', asyncRoute(async (req, res) => {
   const updated = await transaction(async (client) => {
     const { rows } = await client.query(`UPDATE mailboxes SET ${fields.join(',')},updated_at=now() WHERE id=$${i} AND deleted_at IS NULL RETURNING id,address,label,expires_at,disabled,can_send,can_receive`, values);
     if (!rows[0]) throw new ApiError(404, '邮箱不存在', 'not_found');
-    if (revokeMailboxSessions) {
+    if (input.password !== undefined) await revokeMailboxClients(client, req.params.id);
+    else if (revokeMailboxSessions) {
       await client.query('DELETE FROM sessions WHERE mailbox_id=$1', [req.params.id]);
       await client.query('UPDATE api_keys SET revoked_at=COALESCE(revoked_at,now()) WHERE mailbox_id=$1', [req.params.id]);
     }

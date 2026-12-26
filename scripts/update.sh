@@ -122,7 +122,7 @@ create_snapshot() {
     command -v docker >/dev/null 2>&1 || die "缺少 docker"
     log "创建更新前数据库快照"
     if ! docker exec tempmail-app sh -ec \
-      'pg_dump --format=custom --compress=9 --no-owner --no-privileges "$DATABASE_URL"' \
+      'pg_dump --exclude-schema=tempmail_runtime --format=custom --compress=9 --no-owner --no-privileges "$DATABASE_URL"' \
       > "$snapshot/database.dump"; then
       die "更新前数据库快照失败，已中止更新"
     fi
@@ -209,6 +209,7 @@ prepare_restore_list() {
     /^[0-9]+;[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+COMMENT[[:space:]]+-[[:space:]]+EXTENSION[[:space:]]+pgcrypto([[:space:]]|$)/ { print ";" $0; next }
     /^[0-9]+;[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+SCHEMA[[:space:]]+-[[:space:]]+public([[:space:]]|$)/ { print ";" $0; next }
     /^[0-9]+;[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+COMMENT[[:space:]]+-[[:space:]]+SCHEMA[[:space:]]+public([[:space:]]|$)/ { print ";" $0; next }
+    /tempmail_runtime/ { print ";" $0; next }
     { print }
   ' "$list.raw" > "$list" || return 1
 }
@@ -226,13 +227,54 @@ restore_database() {
   # all restored data share one transaction, so an error leaves the DB intact.
   # --no-owner plus SET ROLE ensures restored objects belong to the app role.
   {
-    printf '%s\n' 'BEGIN;' 'DROP SCHEMA public CASCADE;' 'CREATE SCHEMA public AUTHORIZATION postgres;' \
+    printf '%s\n' 'BEGIN;'
+    cat <<'SQL'
+DO $maintenance$
+BEGIN
+  IF NOT pg_try_advisory_xact_lock(1731843695, 741291037) OR NOT pg_try_advisory_xact_lock(1731843695, 741291038) THEN
+    RAISE EXCEPTION 'TEMPMAIL_RESTORE_MAINTENANCE_DENIED: database busy';
+  END IF;
+  IF to_regclass('tempmail_runtime.restore_guard') IS NOT NULL THEN
+    IF EXISTS (SELECT 1 FROM tempmail_runtime.restore_guard WHERE pending) THEN
+      RAISE EXCEPTION 'TEMPMAIL_RESTORE_MAINTENANCE_DENIED: Pending application restore requires explicit recovery';
+    END IF;
+    UPDATE tempmail_runtime.restore_guard SET generation=generation+1 WHERE id=1;
+  END IF;
+END;
+$maintenance$;
+SQL
+    printf '%s\n' 'DROP SCHEMA public CASCADE;' 'CREATE SCHEMA public AUTHORIZATION postgres;' \
       'CREATE EXTENSION pgcrypto WITH SCHEMA public;' \
       'REVOKE CREATE ON SCHEMA public FROM PUBLIC;' 'GRANT USAGE, CREATE ON SCHEMA public TO tempmail;' 'SET ROLE tempmail;'
     # A truncated/unreadable stream must never commit just the schema reset.
-    if cat "$sql"; then printf '\nCOMMIT;\n'; else return 1; fi
+    cat "$sql" || return 1
+    cat <<'SQL'
+DO $revoke$
+BEGIN
+  IF to_regclass('public.sessions') IS NOT NULL THEN DELETE FROM public.sessions; END IF;
+  IF to_regclass('public.site_access_sessions') IS NOT NULL THEN DELETE FROM public.site_access_sessions; END IF;
+  IF to_regclass('public.api_keys') IS NOT NULL THEN UPDATE public.api_keys SET revoked_at=now() WHERE revoked_at IS NULL; END IF;
+  IF to_regclass('public.telegram_bind_codes') IS NOT NULL THEN DELETE FROM public.telegram_bind_codes; END IF;
+  IF to_regclass('public.telegram_links') IS NOT NULL THEN DELETE FROM public.telegram_links; END IF;
+  IF to_regclass('public.telegram_link_trash') IS NOT NULL THEN DELETE FROM public.telegram_link_trash; END IF;
+  IF to_regclass('public.outbound_queue') IS NOT NULL THEN
+    UPDATE public.outbound_queue SET status='failed',locked_at=NULL,last_error='Restore: pending delivery cancelled' WHERE status IN ('queued','retry','sending');
+  END IF;
+  IF to_regclass('public.sent_messages') IS NOT NULL THEN
+    UPDATE public.sent_messages SET status='failed',error='Restore: pending delivery cancelled' WHERE status IN ('queued','sending');
+  END IF;
+  IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='mailboxes' AND column_name='deleted_by_type') THEN
+    UPDATE public.mailboxes SET deleted_by_id='' WHERE deleted_by_type='telegram';
+  END IF;
+END;
+$revoke$;
+COMMIT;
+SQL
   } | docker exec -i tempmail-db psql --username postgres --dbname tempmail \
-    -X --set ON_ERROR_STOP=1 || return 1
+    -X --set ON_ERROR_STOP=1 2>"$sql.error" || {
+      if grep -q 'TEMPMAIL_RESTORE_MAINTENANCE_DENIED:' "$sql.error"; then return 75; fi
+      return 1
+    }
 }
 
 image_override() {
@@ -263,7 +305,7 @@ perform_restore() {
     services_stopped=1
     "${COMPOSE[@]}" stop tempmail-app tempmail-caddy || return 1
     docker exec tempmail-db pg_dump --username postgres --dbname tempmail \
-      --format=custom --no-owner --no-privileges > "$failed_dir/database.dump" || return 1
+      --exclude-schema=tempmail_runtime --format=custom --no-owner --no-privileges > "$failed_dir/database.dump" || return 1
     [[ -s "$failed_dir/database.dump" ]] || return 1
     prepare_restore_list "$failed_dir/database.dump" "$failed_dir/recovery.list" || return 1
   fi
@@ -277,7 +319,12 @@ perform_restore() {
   if [[ "$TEST_MODE" != "1" ]]; then
     log "恢复快照数据库（应用角色 tempmail）"
     database_attempted=1
-    restore_database "$snapshot/database.dump" "$failed_dir/target.list" || return 1
+    local restore_status=0
+    restore_database "$snapshot/database.dump" "$failed_dir/target.list" || restore_status=$?
+    if [[ "$restore_status" == 75 ]]; then
+      maintenance_denied=1; database_attempted=0; return 1
+    fi
+    [[ "$restore_status" == 0 ]] || return 1
     log "使用保留的镜像启动回滚版本"
     start_saved_version "$target_image" "$failed_dir/target-image.yml" || return 1
   fi
@@ -295,6 +342,10 @@ recover_failed_rollback() {
     move_source "$failed_dir/source" "$ROOT_DIR" || return 1
   fi
   if [[ "$TEST_MODE" != "1" && "$services_stopped" == "1" ]]; then
+    if [[ "$maintenance_denied" == "1" ]]; then
+      warn '数据库维护拒绝回滚，保留停止状态；不得自动恢复旧数据或重启服务。'
+      return 1
+    fi
     if [[ "$database_attempted" == "1" ]]; then
       restore_database "$failed_dir/database.dump" "$failed_dir/recovery.list" || return 1
     fi
@@ -304,7 +355,7 @@ recover_failed_rollback() {
 
 restore_snapshot() {
   local snapshot="$1" failed_dir stamp staged target_image="" current_image=""
-  local source_changed=0 source_cleared=0 services_stopped=0 database_attempted=0
+  local source_changed=0 source_cleared=0 services_stopped=0 database_attempted=0 maintenance_denied=0
   verify_snapshot "$snapshot"
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
   failed_dir="$SNAPSHOT_ROOT/failed-$stamp-$$"

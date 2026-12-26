@@ -1,3 +1,4 @@
+import { assertLiveLease, currentRestoreLease, fenceBusinessTransaction } from './restore-guard.js';
 import fs from 'node:fs/promises';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -8,13 +9,20 @@ const { Pool } = pg;
 export const pool = new Pool({ connectionString: config.databaseUrl, max: 20, idleTimeoutMillis: 30000, connectionTimeoutMillis: 10000 });
 pool.on('error', (error) => console.error('[db] idle client error', error.message));
 
-export const query = (text, params = []) => pool.query(text, params);
+export const query = (text, params = []) => {
+  assertLiveLease();
+  const lease = currentRestoreLease();
+  return lease && !lease.exclusive ? transaction(client => client.query(text, params)) : pool.query(text, params);
+};
 
 export async function transaction(fn) {
+  assertLiveLease();
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    await fenceBusinessTransaction(client);
     const result = await fn(client);
+    assertLiveLease();
     await client.query('COMMIT');
     return result;
   } catch (error) {

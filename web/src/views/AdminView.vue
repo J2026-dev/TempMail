@@ -1502,7 +1502,7 @@ onMounted(loadCurrent);
               <div class="form-grid quota-fields">
                 <label class="field"><span>临时邮箱有效期（小时）</span><input v-model.number="system.temp_mailbox_ttl_hours" class="input" type="number" min="1" max="720" required></label>
                 <label class="field"><span>单用户邮箱上限</span><input v-model.number="system.max_mailbox_per_user" class="input" type="number" min="1" max="100" required></label>
-                <label class="field"><span>单封邮件大小上限（MB）</span><input v-model.number="system.max_message_size_mb" class="input" type="number" min="1" max="100" required></label>
+                <label class="field"><span>完整 MIME 邮件大小上限（MiB）</span><input v-model.number="system.max_message_size_mb" class="input" type="number" min="1" max="100" required><small>收发均包含邮件头、编码后的附件及正文；与 SMTP 环境硬上限取较小值。已排队邮件按实际投递时的上限检查。</small></label>
               </div>
             </div>
           </section>

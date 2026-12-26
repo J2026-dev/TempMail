@@ -1,3 +1,4 @@
+import { assertMimeSize } from './limits.js';
 import crypto from 'node:crypto';
 import { simpleParser } from 'mailparser';
 import { query, transaction } from '../db.js';
@@ -177,6 +178,7 @@ export async function resolveMailboxes(addresses) {
        SELECT r.address, 2, m.*, d.name, d.status
          FROM requested r JOIN aliases a ON lower(a.address)=r.address JOIN mailboxes m ON m.id=a.mailbox_id
          JOIN domains d ON d.id=m.domain_id
+         JOIN domains ad ON lower(ad.name)=regexp_replace(r.address, '^.*@', '') AND ad.status='active'
         WHERE a.enabled=true AND m.deleted_at IS NULL AND m.disabled=false AND m.can_receive=true AND d.status='active'
           AND (m.expires_at IS NULL OR m.expires_at>now())
        UNION ALL
@@ -210,10 +212,11 @@ export async function resolveMailbox(address) {
   const alias = await query(
     `SELECT m.*, d.name AS domain_name, d.status AS domain_status
        FROM aliases a JOIN mailboxes m ON m.id = a.mailbox_id JOIN domains d ON d.id = m.domain_id
+       JOIN domains ad ON lower(ad.name) = $2 AND ad.status = 'active'
       WHERE lower(a.address) = $1 AND a.enabled = true AND m.deleted_at IS NULL AND m.disabled = false AND d.status = 'active'
         AND m.can_receive = true
         AND (m.expires_at IS NULL OR m.expires_at > now())`,
-    [normalized]
+    [normalized, domainName]
   );
   if (alias.rows[0]) return { mailbox: alias.rows[0], originalAddress: normalized };
   const catchAll = await query(
@@ -247,7 +250,6 @@ function prepareReceivedMail(parsed, envelope, fallbackMessageId = '') {
   const headerObj = parsedHeaderObject(parsed.headers);
   const spam = /^(yes|true|spam)$/i.test(String(parsed.headers?.get?.('x-spam-status') || '')) || /\[(?:spam|广告|垃圾邮件)\]/i.test(subject);
   const toAddresses = addressList(parsed.to);
-  if (envelope.rcptTo?.length) toAddresses.push(...envelope.rcptTo.map((x) => ({ name: '', address: pgText(x.address).toLowerCase() })));
   return { subject, fromAddress, fromName, messageId, threadId, preview, text, html, code, magicLink,
     headerObj, spam, toAddresses, ccAddresses: addressList(parsed.cc), attachments: parsed.attachments, date: parsed.date };
 }
@@ -322,6 +324,7 @@ export async function parseAndStoreMail(rawBuffer, recipients, envelope = {}) {
 }
 
 export async function deliverReceivedMail(rawBuffer, recipients, envelope = {}, onAccepted = null) {
+  await assertMimeSize(rawBuffer.length);
   // Scan once per SMTP DATA transaction, before persistence. Historical imports
   // and internal delivery have no external SMTP peer to authenticate again.
   const security = envelope.remoteAddress ? await scanInboundMail(rawBuffer, { ...envelope,

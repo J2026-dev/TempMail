@@ -16,15 +16,27 @@ import { normalizeDomain, normalizeMailboxLocalPart } from '../domains.js';
 
 const router = express.Router();
 
-export async function createSession(res, { userId = null, mailboxId = null, req }) {
+export async function createSession(res, { userId = null, mailboxId = null, req, verifiedHash, upgradedHash }) {
   const token = randomToken(32);
   const csrf = newCsrfToken();
   const ttlHours = config.sessionTtlHours;
-  await query(
+  const insert = db => db(
     `INSERT INTO sessions (token_hash, csrf_token, user_id, mailbox_id, ip, user_agent, expires_at)
      VALUES ($1,$2,$3,$4,$5,$6,now()+($7 || ' hours')::interval)`,
     [hashSessionToken(token), csrf, userId, mailboxId, req.ip || '', String(req.get('user-agent') || '').slice(0, 500), String(ttlHours)]
   );
+  if (verifiedHash !== undefined) {
+    await transaction(async client => {
+      const current = userId
+        ? await client.query("SELECT password_hash FROM users WHERE id=$1 AND status='active' FOR UPDATE", [userId])
+        : await client.query(`SELECT m.password_hash FROM mailboxes m JOIN domains d ON d.id=m.domain_id
+          WHERE m.id=$1 AND m.deleted_at IS NULL AND NOT m.disabled AND d.status='active'
+            AND (m.expires_at IS NULL OR m.expires_at>now()) FOR UPDATE OF m`, [mailboxId]);
+      if (current.rows[0]?.password_hash !== verifiedHash) throw new ApiError(401, '账户或密码错误', 'invalid_credentials');
+      if (upgradedHash) await client.query(`UPDATE ${userId ? 'users' : 'mailboxes'} SET password_hash=$2,updated_at=now() WHERE id=$1`, [userId || mailboxId, upgradedHash]);
+      await insert(client.query.bind(client));
+    });
+  } else await insert(query);
   res.cookie('tm_session', token, sessionCookieOptions(ttlHours));
   return csrf;
 }
@@ -42,7 +54,8 @@ router.post('/login', rateLimit({ action: 'auth.login.identity', windowMs: 15 * 
   if (input.type === 'user') {
     const user = await authenticateUser(input.email, input.password);
     if (!user) return rejectLogin(req, input.type);
-    const csrf = await createSession(res, { userId: user.id, req });
+    const csrf = await createSession(res, { userId: user.id, req, verifiedHash: user.password_hash,
+      upgradedHash: String(user.password_hash).startsWith('scrypt$') ? null : await hashUserPassword(input.password) });
     await query('UPDATE users SET last_login_at=now() WHERE id=$1', [user.id]);
     session = { userId: user.id, role: user.role, email: user.email, csrf };
   } else {
@@ -56,10 +69,8 @@ router.post('/login', rateLimit({ action: 'auth.login.identity', windowMs: 15 * 
     const mailbox = rows[0];
     const valid = await verifyAddressPassword(input.password, mailbox?.password_hash || await dummyLoginHash);
     if (!mailbox?.password_hash || !valid) return rejectLogin(req, input.type);
-    if (!String(mailbox.password_hash).startsWith('scrypt$')) {
-      await query('UPDATE mailboxes SET password_hash=$2,updated_at=now() WHERE id=$1', [mailbox.id, await hashAddressPassword(input.password)]);
-    }
-    const csrf = await createSession(res, { mailboxId: mailbox.id, req });
+    const csrf = await createSession(res, { mailboxId: mailbox.id, req, verifiedHash: mailbox.password_hash,
+      upgradedHash: String(mailbox.password_hash).startsWith('scrypt$') ? null : await hashAddressPassword(input.password) });
     session = { mailboxId: mailbox.id, address: mailbox.address, csrf };
   }
   await audit(req, 'auth.login', { metadata: { type: input.type } });

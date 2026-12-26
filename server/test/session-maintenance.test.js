@@ -65,8 +65,8 @@ test('maintenance schedules a delayed first pass and 15-minute repeats, catches 
   let calls = 0;
   t.mock.method(pool, 'query', async () => { calls++; throw new Error('synthetic database outage'); });
   const maintenance = await fixture();
-  maintenance.startSessionMaintenance();
-  maintenance.startSessionMaintenance();
+  maintenance.startSessionMaintenance({ access: fn => fn() });
+  maintenance.startSessionMaintenance({ access: fn => fn() });
   assert.equal(calls, 0);
   assert.deepEqual(scheduled.map(({name,delay}) => [name,delay]), [['setTimeout',5000],['setInterval',900000]]);
   scheduled[0].callback();
@@ -81,7 +81,7 @@ test('maintenance schedules a delayed first pass and 15-minute repeats, catches 
   scheduled[1].callback();
   await settle();
   assert.equal(calls, 2);
-  maintenance.startSessionMaintenance();
+  maintenance.startSessionMaintenance({ access: fn => fn() });
   await maintenance.stopSessionMaintenance();
   assert.ok(cleared.includes(scheduled[2].handle), 'shutdown before first pass clears the startup timer');
   assert.ok(cleared.includes(scheduled[3].handle));

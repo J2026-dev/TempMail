@@ -1,4 +1,4 @@
-import { query } from './db.js';
+import { query, transaction } from './db.js';
 import { config } from './config.js';
 import { hashUserPassword, verifyUserPassword } from './security.js';
 import { normalizeDomain, generateDkim, encryptedDkim } from './domains.js';
@@ -10,12 +10,22 @@ function validateAdminPassword(password) {
   }
 }
 
+async function revokeChangedUsers(client, rows) {
+  const ids = rows.map(row => row.id);
+  if (!ids.length) return;
+  await client.query('UPDATE api_keys SET revoked_at=now() WHERE user_id=ANY($1::uuid[]) AND revoked_at IS NULL', [ids]);
+  await client.query('DELETE FROM sessions WHERE user_id=ANY($1::uuid[])', [ids]);
+}
+
 export async function resetAdminPasswords(password) {
   validateAdminPassword(password);
-  await query(`WITH changed AS (
-        UPDATE users SET password_hash=$1, updated_at=now() WHERE role='admin' RETURNING id
-      ), revoked AS (UPDATE api_keys SET revoked_at=now() WHERE user_id IN (SELECT id FROM changed) AND revoked_at IS NULL)
-      DELETE FROM sessions WHERE user_id IN (SELECT id FROM changed)`, [await hashUserPassword(password)]);
+  const hash = await hashUserPassword(password);
+  await transaction(async client => {
+    // UPDATE locks account rows. Subsequent statements get a fresh snapshot
+    // after a concurrent issuance transaction has completed.
+    const { rows } = await client.query("UPDATE users SET password_hash=$1, updated_at=now() WHERE role='admin' RETURNING id", [hash]);
+    await revokeChangedUsers(client, rows);
+  });
 }
 
 export async function bootstrap() {
@@ -47,13 +57,10 @@ export async function bootstrap() {
       const hash = await hashUserPassword(config.adminPassword);
       const existingEmail = await query('SELECT id FROM users WHERE lower(email)=lower($1) LIMIT 1', [config.adminEmail]);
       if (existingEmail.rows[0]) {
-        await query(
-          `WITH changed AS (
-             UPDATE users SET role='admin', status='active', password_hash=$2, updated_at=now() WHERE id=$1 RETURNING id
-           ), revoked AS (UPDATE api_keys SET revoked_at=now() WHERE user_id IN (SELECT id FROM changed) AND revoked_at IS NULL)
-      DELETE FROM sessions WHERE user_id IN (SELECT id FROM changed)`,
-          [existingEmail.rows[0].id, hash]
-        );
+        await transaction(async client => {
+          const { rows } = await client.query(`UPDATE users SET role='admin', status='active', password_hash=$2, updated_at=now() WHERE id=$1 RETURNING id`, [existingEmail.rows[0].id, hash]);
+          await revokeChangedUsers(client, rows);
+        });
       } else {
         await query(
           `INSERT INTO users (email, password_hash, role, display_name) VALUES ($1,$2,'admin','管理员')`,
@@ -90,10 +97,5 @@ export async function authenticateUser(email, password) {
   const { rows } = await query('SELECT * FROM users WHERE lower(email) = lower($1) AND status = $2 LIMIT 1', [email, 'active']);
   const valid = await verifyUserPassword(password, rows[0]?.password_hash || await dummyLoginHash);
   if (!rows[0]?.password_hash || !valid) return null;
-  if (!String(rows[0].password_hash).startsWith('scrypt$')) {
-    const upgraded = await hashUserPassword(password);
-    await query('UPDATE users SET password_hash=$2,updated_at=now() WHERE id=$1', [rows[0].id, upgraded]);
-    rows[0].password_hash = upgraded;
-  }
   return rows[0];
 }

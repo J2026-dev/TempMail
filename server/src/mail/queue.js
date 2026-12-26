@@ -1,3 +1,4 @@
+import { withLiveAccess } from '../restore-guard.js';
 import { query, transaction } from '../db.js';
 import { deliverMessage } from './mailer.js';
 import { eventBus } from '../events.js';
@@ -127,7 +128,7 @@ async function processOne() {
       mailboxId: sent.mailbox_id, to: sent.to_addresses, subject: sent.subject, messageId: sent.message_id
     });
   } catch (error) {
-    const final = job.attempts >= job.max_attempts;
+    const final = job.attempts >= job.max_attempts || ['message_too_large', 'attachments_too_large'].includes(error.code);
     const delaySeconds = Math.min(3600, Math.pow(2, job.attempts) * 60);
     await transaction(async (client) => {
       await client.query(
@@ -169,10 +170,10 @@ export function runOutboundOnce() {
   return activeRun;
 }
 
-export function startOutboundWorker() {
+export function startOutboundWorker({ access = withLiveAccess } = {}) {
   if (timer) return;
   stopping = false;
-  const tick = () => runOutboundOnce().catch((error) => console.error('[outbound] worker', error.message));
+  const tick = () => access(runOutboundOnce).catch((error) => console.error('[outbound] worker', error.message));
   timer = setInterval(tick, 5000);
   timer.unref?.();
   tick();

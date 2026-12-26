@@ -1,3 +1,4 @@
+import { initializeRestoreGuard, withLiveAccess } from '../restore-guard.js';
 import { closeDb, transaction } from '../db.js';
 import { audit } from '../audit.js';
 import { ApiError } from '../http.js';
@@ -34,7 +35,7 @@ async function main() {
   if (siteSessionsRevoked) console.log('已有站点访问会话已失效。');
 }
 
-try { await main(); }
+try { await initializeRestoreGuard(); await withLiveAccess(main); }
 catch (error) {
   console.error(error instanceof ApiError ? error.message : '私密站点操作失败，请检查应用与数据库容器状态。');
   process.exitCode = 1;

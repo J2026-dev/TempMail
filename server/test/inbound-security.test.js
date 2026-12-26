@@ -128,7 +128,7 @@ test('SMTP DATA returns 250 for reject recommendations, stores verdict once and 
   const events = [];
   const listener = item => events.push(item);
   eventBus.on('message:new', listener); t.after(() => eventBus.off('message:new', listener));
-  const smtp = createSmtpServer();
+  const smtp = createSmtpServer({ access: fn => fn() });
   smtp.options.disableReverseLookup = true;
   await new Promise(resolve => smtp.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => smtp.close(resolve)));

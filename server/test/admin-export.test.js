@@ -1,3 +1,4 @@
+import { gates } from '../src/restore-guard.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { crc32 } from 'node:zlib';
@@ -69,6 +70,8 @@ test('download and creation routes enforce authorization, CSRF, limits and scope
     calls.push({ sql, args });
     if (sql === 'BEGIN' || sql === 'ROLLBACK') { pendingUser = ''; return {}; }
     if (sql === 'COMMIT') { if (pendingUser) users.add(pendingUser); pendingUser = ''; return {}; }
+    if (sql.includes('SELECT id FROM mailboxes WHERE id=$1 FOR UPDATE')) return { rows: [{ id: boxId }] };
+    if (sql.includes('FROM sessions s LEFT JOIN users')) return { rows: [{ id: accountId, user_id: accountId, role: 'admin', status: 'active' }] };
     if (sql.includes('LEFT JOIN mailbox_members')) return { rows: [{ id: boxId, domain_status: 'active', owner_user_id: accountId }] };
     if (sql.startsWith('SELECT m.*,d.name AS domain')) return { rows: [{ id: boxId }] };
     if (sql.includes('octet_length(m.raw_bytes)')) {
@@ -111,12 +114,17 @@ test('download and creation routes enforce authorization, CSRF, limits and scope
     if (sql.includes('INSERT INTO audit_logs')) return {};
     throw new Error(`Unexpected query ${sql}`);
   }
+  t.mock.method(gates, 'connect', async () => ({ release() {}, async query(sql) {
+    if (sql.includes('pg_try_advisory_lock')) return { rows: [{ locked: true }] };
+    if (sql.includes('SELECT pending')) return { rows: [{ pending: false, generation: '0' }] };
+    return { rows: [] };
+  } }));
   t.mock.method(pool, 'query', fakeQuery);
   t.mock.method(pool, 'connect', async () => ({ query: fakeQuery, release() {} }));
   const app = express();
   app.use(express.json());
   app.use((req, res, next) => {
-    if (req.get('x-test-role')) req.session = { userId: req.get('x-test-role') === 'visitor' ? boxId : accountId, role: req.get('x-test-role'), csrf_token: 'test-csrf' };
+    if (req.get('x-test-role')) req.session = { id: accountId, userId: req.get('x-test-role') === 'visitor' ? boxId : accountId, role: req.get('x-test-role'), csrf_token: 'test-csrf' };
     next();
   });
   app.use(csrfGuard);

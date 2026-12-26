@@ -57,7 +57,12 @@ elif [[ "$1" == exec ]]; then
     cat > "$MOCK_STATE/sql-$count"
     grep -q '^BEGIN;' "$MOCK_STATE/sql-$count"
     grep -q '^SET ROLE tempmail;' "$MOCK_STATE/sql-$count"
+    grep -q 'pg_try_advisory_xact_lock(1731843695, 741291037)' "$MOCK_STATE/sql-$count"
+    grep -q 'Pending application restore requires explicit recovery' "$MOCK_STATE/sql-$count"
+    grep -q 'DELETE FROM public.sessions' "$MOCK_STATE/sql-$count"
+    grep -q 'UPDATE public.api_keys SET revoked_at' "$MOCK_STATE/sql-$count"
     grep -q '^COMMIT;' "$MOCK_STATE/sql-$count"
+    if [[ "$MOCK_CASE" == maintenance-denied && "$count" == 1 ]]; then printf '%s\n' 'TEMPMAIL_RESTORE_MAINTENANCE_DENIED: fixture' >&2; exit 35; fi
     [[ "$MOCK_CASE" != sql-fail || "$count" != 1 ]] || exit 35
   fi
 else
@@ -96,11 +101,14 @@ run_case() {
     grep -qx new "$root/version-marker"
     grep -qx current "$MOCK_STATE/version"
   fi
-  [[ -f "$MOCK_STATE/running" ]]
+  if [[ "$1" == maintenance-denied ]]; then
+    [[ ! -f "$MOCK_STATE/running" && "$(cat "$MOCK_STATE/sql-count")" == 1 ]]
+    grep -q '数据库维护拒绝回滚' "$MOCK_STATE/output"
+  else [[ -f "$MOCK_STATE/running" ]]; fi
   grep -qx keep "$root/backups/keep"
   if [[ "$1" == invalid-dump || "$1" == build-fail || "$1" == invalid-config ]]; then
     ! grep -q ' stop ' "$MOCK_STATE/commands"
-  elif [[ "$1" != success && "$1" != legacy && "$1" != legacy-proxy ]]; then
+  elif [[ "$1" != success && "$1" != legacy && "$1" != legacy-proxy && "$1" != maintenance-denied ]]; then
     grep -q 'recovery-image.yml.*up -d --no-build --pull never' "$MOCK_STATE/commands"
     grep -q '回滚失败，已恢复操作前服务' "$MOCK_STATE/output"
   fi
@@ -147,7 +155,7 @@ INSTALL
   printf 'PASS automatic update failure restores saved image and service\n'
 }
 
-if [[ $# == 0 ]]; then set -- success legacy legacy-proxy invalid-config invalid-dump build-fail backup-fail sql-fail start-fail unhealthy automatic; fi
+if [[ $# == 0 ]]; then set -- success legacy legacy-proxy invalid-config invalid-dump build-fail backup-fail sql-fail start-fail unhealthy maintenance-denied automatic; fi
 for scenario in "$@"; do
   if [[ "$scenario" == automatic ]]; then run_automatic_case; else run_case "$scenario"; fi
 done

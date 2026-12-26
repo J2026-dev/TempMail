@@ -22,20 +22,25 @@ test('bootstrap revokes sessions only for users whose passwords it changes', asy
   const users = [{ id: 'a', role: 'admin' }, { id: 'b', role: 'admin' }, { id: 'c', role: 'user' }];
   const sessions = new Map([...users.map(({ id }) => [id, { user_id: id, user_status: 'active' }]), ['m', { mailbox_id: 'm' }]]);
   let writes = 0;
-  t.mock.method(pool, 'query', async (sql, args) => {
+  const fakeQuery = async (sql, args) => {
     if (sql.startsWith('SELECT id FROM users WHERE role')) return { rows: users.filter((u) => u.role === args[0]).slice(0, 1) };
     if (sql.startsWith('SELECT id FROM users WHERE lower(email)')) return { rows: [users[0]] };
     if (sql.includes('FROM sessions s')) return { rows: [...sessions].filter(([id]) => hashSessionToken(id) === args[0]).map(([, row]) => row) };
-    assert.match(sql, /RETURNING id\s*\), revoked AS \(UPDATE api_keys SET revoked_at=now\(\) WHERE user_id IN \(SELECT id FROM changed\) AND revoked_at IS NULL\)\s*DELETE FROM sessions WHERE user_id IN \(SELECT id FROM changed\)/);
-    const targets = /WHERE role='admin'/.test(sql) ? users.filter((u) => u.role === 'admin') : users.filter((u) => u.id === args[0]);
-    assert.ok(await verifyUserPassword(config.adminPassword, args.at(-1)));
-    for (const user of targets) {
-      user.role = 'admin';
-      for (const [id, row] of sessions) if (row.user_id === user.id) sessions.delete(id);
+    if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql)) return { rows: [] };
+    if (sql.startsWith('UPDATE api_keys SET revoked_at')) return { rows: [] };
+    if (sql.startsWith('DELETE FROM sessions WHERE user_id=ANY')) {
+      for (const [id, row] of sessions) if (args[0].includes(row.user_id)) sessions.delete(id);
+      return { rows: [] };
     }
+    assert.match(sql, /^UPDATE users SET.*RETURNING id/);
+    const targets = /WHERE role='admin'/.test(sql) ? users.filter(u => u.role === 'admin') : users.filter(u => u.id === args[0]);
+    assert.ok(await verifyUserPassword(config.adminPassword, args.at(-1)));
+    for (const target of targets) target.role = 'admin';
     writes++;
-    return { rows: [] };
-  });
+    return { rows: targets };
+  };
+  t.mock.method(pool, 'query', fakeQuery);
+  t.mock.method(pool, 'connect', async () => ({ query: fakeQuery, release() {} }));
   async function hasSession(token) {
     const req = { cookies: { tm_session: token } };
     let cleared = false;
@@ -66,11 +71,14 @@ test('bootstrap revokes sessions only for users whose passwords it changes', asy
 });
 
 test('admin reset enforces login password limits before writing', async t => {
-  const query = t.mock.method(pool, 'query', async () => ({ rows: [] }));
+  const operations = [];
+  const query = async sql => { operations.push(sql); return { rows: [] }; };
+  t.mock.method(pool, 'query', query);
+  t.mock.method(pool, 'connect', async () => ({ query, release() {} }));
   for (const value of [null, 'a'.repeat(9), 'a'.repeat(257)]) {
     await assert.rejects(resetAdminPasswords(value), /10 至 256/);
   }
-  assert.equal(query.mock.callCount(), 0);
+  assert.equal(operations.length, 0);
   for (const size of [10, 256]) await resetAdminPasswords('a'.repeat(size));
-  assert.equal(query.mock.callCount(), 2);
+  assert.equal(operations.filter(sql => sql.startsWith('UPDATE users')).length, 2);
 });

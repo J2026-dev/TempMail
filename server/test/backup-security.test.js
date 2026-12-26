@@ -43,12 +43,12 @@ test('remote backup listing parses WebDAV metadata and filenames', () => {
 
 test('pg_dump arguments stay compatible with PostgreSQL 15', () => {
   assert.deepEqual(PG_DUMP_ARGS, [
-    '--no-owner', '--no-privileges', '--format=custom', '--compress=9'
+    '--no-owner', '--no-privileges', '--format=custom', '--compress=9', '--exclude-schema=tempmail_runtime'
   ]);
   assert.deepEqual(PG_DUMP_STDIO, ['ignore', 'pipe', 'pipe']);
   assert.deepEqual(PG_VALIDATE_ARGS, ['--no-owner', '--no-privileges', '-f', '-']);
   assert.deepEqual(PG_RESTORE_ARGS, [
-    '--no-owner', '--no-privileges', '--clean', '--if-exists', '--single-transaction', '--exit-on-error'
+    '--no-owner', '--no-privileges', '--clean', '--if-exists'
   ]);
 });
 

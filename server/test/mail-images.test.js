@@ -180,7 +180,8 @@ test('Telegram queues remote image files only when its own setting is enabled', 
   let forwardRemote = false;
   const source = 'https://images.example/content.png';
   t.mock.method(pool, 'query', async (sql) => {
-    if (sql.includes('FROM telegram_links')) return { rows: [{ telegram_user_id: 'fixture-chat' }] };
+    if (sql.includes('SELECT 1 FROM mailboxes')) return { rows: [{}] };
+      if (sql.includes('FROM telegram_links')) return { rows: [{ telegram_user_id: 'fixture-chat' }] };
     if (sql.includes('FROM settings')) return { rows: [
       { key: 'telegram_enabled', value: true },
       { key: 'telegram_forward_remote_images', value: forwardRemote },

@@ -26,6 +26,7 @@ test('SMTP storage and EML export preserve 8-bit MIME including NUL; legacy text
     }
   }));
   t.mock.method(pool, 'query', async (sql, [id, scope, limit]) => {
+    if (sql.includes('FROM settings')) return { rows: [] };
     if (sql.includes('FROM mailboxes')) return { rows: [mailbox] };
     assert.match(sql, /coalesce\(m\.raw_bytes, convert_to\(nullif\(m\.raw, ''\), 'UTF8'\)\)/);
     assert.equal(scope, mailbox.id);

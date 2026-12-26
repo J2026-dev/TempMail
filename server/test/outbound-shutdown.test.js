@@ -32,14 +32,15 @@ test('outbound shutdown drains delivery checkpoints and claims no additional mai
   t.mock.method(pool, 'connect', async () => ({ query, release() {} }));
   t.mock.method(dns, 'resolveMx', async () => [{ priority: 10, exchange: 'mx.example.net' }]);
   t.mock.method(dns, 'lookup', async () => [{ address: '8.8.8.8', family: 4 }]);
-  t.mock.method(nodemailer, 'createTransport', () => ({ async sendMail() {
+  t.mock.method(nodemailer, 'createTransport', options => ({ async sendMail() {
+    if (options.streamTransport) return { message: Buffer.from('synthetic MIME') };
     sending.resolve();
     await accepted.promise;
     return { accepted: ['recipient@example.net'], messageId: 'message-id' };
   } }));
   t.after(async () => { accepted.resolve(); await stopOutboundWorker(); });
 
-  startOutboundWorker();
+  startOutboundWorker({ access: fn => fn() });
   await sending.promise;
   let stopped = false;
   const stopping = stopOutboundWorker().then(() => { stopped = true; });

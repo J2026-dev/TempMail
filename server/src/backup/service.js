@@ -1,3 +1,5 @@
+import { awaitWithSignal } from '../net-utils.js';
+import { withRestoreExclusive, withLiveAccess } from '../restore-guard.js';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
@@ -64,7 +66,8 @@ export function safeBackupName(filename) {
 
 function spawnProcess(command, args, env) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(command, args, { env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 60 * 60 * 1000, killSignal: 'SIGKILL' });
+    child.stdout.resume(); // psql emits command status for each statement; never block on stdout.
     let stderr = '';
     child.stderr.on('data', (chunk) => {
       stderr += chunk.toString();
@@ -82,20 +85,20 @@ export const PG_DUMP_ARGS = Object.freeze([
   '--no-owner',
   '--no-privileges',
   '--format=custom',
-  '--compress=9'
+  '--compress=9',
+  '--exclude-schema=tempmail_runtime'
 ]);
 
 export const PG_RESTORE_ARGS = Object.freeze([
   '--no-owner',
   '--no-privileges',
   '--clean',
-  '--if-exists',
-  '--single-transaction',
-  '--exit-on-error'
+  '--if-exists'
 ]);
 
 export function sanitizeCustomDumpRestoreList(rawList) {
   let removed = 0;
+  if (/tempmail_runtime/i.test(rawList)) throw new Error('备份包含运行时维护状态');
   const list = String(rawList || '').split(/\r?\n/).map((line) => {
     if (!/^\d+;\s/.test(line)) return line;
 
@@ -162,16 +165,52 @@ async function dumpToArchive(target) {
   if (failure) throw failure.reason;
 }
 
-function restoreArchiveFile(filename, restoreListFile) {
-  const env = databaseEnv();
-  const args = [...PG_RESTORE_ARGS];
-  if (restoreListFile) args.push('--use-list', restoreListFile);
-  args.push('--dbname', env.PGDATABASE, filename);
-  return spawnProcess('pg_restore', args, env);
+// This SQL runs in the SAME psql transaction as the restored schema/data.
+// Old schemas may lack some tables; migration + a second full revocation still
+// run under the durable maintenance gate before reopening service.
+export const RESTORE_REVOKE_SQL = `
+DO $tempmail_revoke$
+BEGIN
+  IF to_regclass('public.sessions') IS NOT NULL THEN DELETE FROM public.sessions; END IF;
+  IF to_regclass('public.site_access_sessions') IS NOT NULL THEN DELETE FROM public.site_access_sessions; END IF;
+  IF to_regclass('public.api_keys') IS NOT NULL THEN UPDATE public.api_keys SET revoked_at=now() WHERE revoked_at IS NULL; END IF;
+  IF to_regclass('public.telegram_bind_codes') IS NOT NULL THEN DELETE FROM public.telegram_bind_codes; END IF;
+  IF to_regclass('public.telegram_links') IS NOT NULL THEN DELETE FROM public.telegram_links; END IF;
+  IF to_regclass('public.telegram_link_trash') IS NOT NULL THEN DELETE FROM public.telegram_link_trash; END IF;
+  IF to_regclass('public.outbound_queue') IS NOT NULL THEN
+    UPDATE public.outbound_queue SET status='failed',locked_at=NULL,last_error='Restore: pending delivery cancelled' WHERE status IN ('queued','retry','sending');
+  END IF;
+  IF to_regclass('public.sent_messages') IS NOT NULL THEN
+    UPDATE public.sent_messages SET status='failed',error='Restore: pending delivery cancelled' WHERE status IN ('queued','sending');
+  END IF;
+  IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='mailboxes' AND column_name='deleted_by_type') THEN
+    UPDATE public.mailboxes SET deleted_by_id='' WHERE deleted_by_type='telegram';
+  END IF;
+END;
+$tempmail_revoke$;
+`;
+
+async function restoreArchiveFile(filename, restoreListFile, generation) {
+  const script = `${filename}.sql`;
+  try {
+    await fsPromises.writeFile(script, '', { flag: 'wx', mode: 0o600 });
+    await spawnProcess('pg_restore', [...PG_RESTORE_ARGS, '--use-list', restoreListFile, '--file', script, filename], databaseEnv());
+    await restoreSqlFile(script, generation);
+  } finally { await fsPromises.rm(script, { force: true }); }
 }
 
-function restoreSqlFile(filename) {
-  return spawnProcess('psql', [...PG_LEGACY_RESTORE_ARGS, '--file', filename], databaseEnv());
+export function restoreTransactionArgs(filename, cleanupFile, generation) {
+  if (!/^\d+$/.test(String(generation))) throw new Error('恢复代次无效');
+  const fence = `DO $fence$ BEGIN PERFORM 1 FROM tempmail_runtime.restore_guard WHERE id=1 AND pending AND generation=${generation} FOR UPDATE; IF NOT FOUND THEN RAISE EXCEPTION 'Stale restore generation'; END IF; END; $fence$;`;
+  return [...PG_LEGACY_RESTORE_ARGS, '--command', 'SELECT pg_advisory_xact_lock(1731843695, 741291038)', '--command', fence, '--file', filename, '--file', cleanupFile];
+}
+
+async function restoreSqlFile(filename, generation) {
+  const cleanup = `${filename}.revoke`;
+  try {
+    await fsPromises.writeFile(cleanup, RESTORE_REVOKE_SQL, { flag: 'wx', mode: 0o600 });
+    await spawnProcess('psql', restoreTransactionArgs(filename, cleanup, generation), databaseEnv());
+  } finally { await fsPromises.rm(cleanup, { force: true }); }
 }
 
 const MAX_SQL_STATEMENT_CHARS = 8 * 1024 * 1024;
@@ -262,6 +301,7 @@ function flushSqlStatement(state) {
   const sql = state.statement.trim();
   state.statement = '';
   if (!sql) return null;
+  if (/tempmail_runtime/i.test(sql)) return '备份包含运行时维护状态';
   if (isCopyFromStdin(sql)) {
     state.inCopyData = true;
     if (state.captureStatements) state.completedStatements.push(sql);
@@ -615,7 +655,7 @@ async function assertSafeRestoreRole() {
   }
 }
 
-export async function resolvePublicUrl(raw, { allowHttp = false } = {}) {
+export async function resolvePublicUrl(raw, { allowHttp = false, signal = AbortSignal.timeout(30000) } = {}) {
   let url;
   try { url = new URL(raw); } catch { throw new Error('WebDAV URL 无效'); }
   if (!['http:', 'https:'].includes(url.protocol)) throw new Error('WebDAV 仅支持 HTTP/HTTPS');
@@ -630,7 +670,7 @@ export async function resolvePublicUrl(raw, { allowHttp = false } = {}) {
   }
   const addresses = net.isIP(hostname)
     ? [{ address: hostname, family: net.isIP(hostname) }]
-    : await dns.lookup(hostname, { all: true, verbatim: true });
+    : await awaitWithSignal(dns.lookup(hostname, { all: true, verbatim: true }), signal);
   if (!addresses.length) throw new Error('WebDAV 域名没有解析结果');
   for (const { address } of addresses) {
     try { assertPublicIp(address); }
@@ -647,7 +687,8 @@ export async function isPublicUrl(raw, options = {}) {
 async function pinnedRequest(rawUrl, {
   method = 'GET', headers = {}, body = null, bodyStream = null, allowHttp = false, timeout = 120000
 } = {}) {
-  const { url, address, family } = await resolvePublicUrl(rawUrl, { allowHttp });
+  const signal = AbortSignal.timeout(timeout);
+  const { url, address, family } = await resolvePublicUrl(rawUrl, { allowHttp, signal });
   const transport = url.protocol === 'https:' ? https : http;
   const requestHeaders = { host: url.host, ...headers };
   if (body != null && requestHeaders['content-length'] === undefined) {
@@ -655,6 +696,7 @@ async function pinnedRequest(rawUrl, {
   }
   return new Promise((resolve, reject) => {
     const request = transport.request({
+      signal,
       protocol: url.protocol,
       hostname: address,
       family,
@@ -666,7 +708,7 @@ async function pinnedRequest(rawUrl, {
       rejectUnauthorized: true
     }, (response) => resolve({ response, url, address }));
     request.setTimeout(timeout, () => request.destroy(new Error('WebDAV 请求超时')));
-    request.on('error', reject);
+    request.on('error', error => { bodyStream?.destroy(); reject(error); });
     if (bodyStream) {
       bodyStream.on('error', (error) => request.destroy(error));
       bodyStream.pipe(request);
@@ -680,6 +722,7 @@ function isSuccessStatus(status) {
 }
 
 async function readResponseBuffer(response, maxBytes) {
+  if (response.destroyed && !response.readableEnded) throw new Error('WebDAV 响应中断');
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -693,14 +736,18 @@ async function readResponseBuffer(response, maxBytes) {
     });
     response.on('end', () => resolve(Buffer.concat(chunks)));
     response.on('error', reject);
+    response.on('aborted', () => reject(new Error('WebDAV 响应中断')));
   });
 }
 
 async function discardResponse(response) {
+  if (response.readableEnded) return;
+  if (response.destroyed) throw new Error('WebDAV 响应中断');
   response.resume();
   await new Promise((resolve, reject) => {
     response.on('end', resolve);
     response.on('error', reject);
+    response.on('aborted', () => reject(new Error('WebDAV 响应中断')));
   });
 }
 
@@ -1352,6 +1399,8 @@ export async function revokeRestoredCredentials(client) {
   await client.query('DELETE FROM telegram_bind_codes');
   await client.query('DELETE FROM telegram_links');
   await client.query('DELETE FROM telegram_link_trash');
+  await client.query("UPDATE outbound_queue SET status='failed',locked_at=NULL,last_error='Restore: pending delivery cancelled' WHERE status IN ('queued','retry','sending')");
+  await client.query("UPDATE sent_messages SET status='failed',error='Restore: pending delivery cancelled' WHERE status IN ('queued','sending')");
   await client.query("UPDATE mailboxes SET deleted_by_id='' WHERE deleted_by_type='telegram'");
 }
 
@@ -1368,7 +1417,7 @@ async function finishRestore(createdBy, sourceBytes, safetyBackup) {
 }
 
 async function restoreLegacyFile(source, {
-  password = '', createdBy = null, manifest = null, expectedFilename = null
+  password = '', createdBy = null, manifest = null, expectedFilename = null, gate
 } = {}) {
   const stat = await fsPromises.stat(source);
   if (!manifest) throw new Error('旧版备份必须携带签名清单，当前安全策略拒绝无清单恢复');
@@ -1385,8 +1434,10 @@ async function restoreLegacyFile(source, {
     // Keep a known-good snapshot before any destructive import. If this fails,
     // the restore is aborted before the current database is touched.
     const safetyBackup = await createSafetyBackup(createdBy, password);
-    await restoreSqlFile(removedStatements > 0 ? sanitizedFile : sqlFile);
+    const generation = await gate.markPending();
+    await restoreSqlFile(removedStatements > 0 ? sanitizedFile : sqlFile, generation);
     await finishRestore(createdBy, stat.size, safetyBackup.filename);
+    await gate.markComplete();
     return { restored: true, safetyBackup: safetyBackup.filename, legacy: true };
   } finally {
     await Promise.allSettled([
@@ -1397,7 +1448,7 @@ async function restoreLegacyFile(source, {
 }
 
 async function restoreBackupFile(source, {
-  password = '', createdBy = null, cleanupSource = false, manifest = null, expectedFilename = null, remote = false
+  password = '', createdBy = null, cleanupSource = false, manifest = null, expectedFilename = null, remote = false, gate
 } = {}) {
   if (restoreRunning || backupRunning || cleanupRunning || (remoteRestoreRunning && !remote)) {
     throw new ApiError(409, '已有备份、恢复或清理任务正在运行，请稍后重试', 'backup_busy');
@@ -1418,7 +1469,7 @@ async function restoreBackupFile(source, {
     try { await handle.read(prefix, 0, prefix.length, 0); } finally { await handle.close(); }
     if (prefix.toString() !== ENVELOPE_MAGIC) {
       if (!manifest) throw new ApiError(400, '上传恢复仅接受已签名的 Temp Mail V2 备份', 'invalid_backup');
-      return await restoreLegacyFile(source, { password, createdBy, manifest, expectedFilename });
+      return await restoreLegacyFile(source, { password, createdBy, manifest, expectedFilename, gate });
     }
     try {
       const envelope = await readBackupEnvelopeHeader(source, {
@@ -1433,8 +1484,10 @@ async function restoreBackupFile(source, {
     await writeCustomDumpRestoreList(dumpFile, restoreListFile);
     await assertSafeRestoreRole();
     const safetyBackup = await createSafetyBackup(createdBy, password);
-    await restoreArchiveFile(dumpFile, restoreListFile);
+    const generation = await gate.markPending();
+    await restoreArchiveFile(dumpFile, restoreListFile, generation);
     await finishRestore(createdBy, stat.size, safetyBackup.filename);
+    await gate.markComplete();
     return { restored: true, safetyBackup: safetyBackup.filename, format: 'v2' };
   } finally {
     restoreRunning = false;
@@ -1448,18 +1501,24 @@ async function restoreBackupFile(source, {
   }
 }
 
-export async function restoreBackupPath(source, { password = '', createdBy = null } = {}) {
-  return restoreBackupFile(source, { password, createdBy, cleanupSource: false });
+export async function restoreBackupPath(source, { password = '', createdBy = null, expectedGeneration } = {}) {
+  return withRestoreExclusive(gate => restoreBackupFile(source, { password, createdBy, cleanupSource: false, gate }), { expectedGeneration });
 }
 
-export async function restoreLocalBackup(filename, password = '', createdBy = null) {
+export async function restoreLocalBackup(filename, password = '', createdBy = null, { recovery = false, expectedGeneration } = {}) {
+  return withRestoreExclusive(async gate => {
   const full = readLocalBackup(filename);
   await fsPromises.access(full, fs.constants.R_OK);
   const manifest = await readLocalManifest(filename);
-  return restoreBackupFile(full, { password, createdBy, manifest, expectedFilename: filename });
+  return restoreBackupFile(full, { password, createdBy, manifest, expectedFilename: filename, gate });
+  }, { recovery, expectedGeneration });
 }
 
-export async function restoreRemoteBackup(filename, password = '', createdBy = null) {
+export async function restoreRemoteBackup(filename, password = '', createdBy = null, { recovery = false, expectedGeneration } = {}) {
+  return withRestoreExclusive(gate => restoreRemoteBackupExclusive(filename, password, createdBy, gate), { recovery, expectedGeneration });
+}
+
+async function restoreRemoteBackupExclusive(filename, password, createdBy, gate) {
   const safe = safeBackupName(filename);
   if (backupMaintenanceBusy()) throw new ApiError(409, '已有备份、恢复或清理任务正在运行，请稍后重试', 'backup_busy');
   remoteRestoreRunning = true;
@@ -1497,7 +1556,7 @@ export async function restoreRemoteBackup(filename, password = '', createdBy = n
     });
     await pipeline(response, limiter, fs.createWriteStream(target, { mode: 0o600 }));
     return await restoreBackupFile(target, {
-      password, createdBy, cleanupSource: true, manifest, expectedFilename: safe, remote: true
+      password, createdBy, cleanupSource: true, manifest, expectedFilename: safe, remote: true, gate
     });
   } finally {
     await fsPromises.rm(target, { force: true }).catch(() => {});
@@ -1538,15 +1597,15 @@ export async function reconcileInterruptedBackups() {
 
 export async function startBackupScheduler() {
   if (schedulerTimer) return;
-  await reconcileInterruptedBackups().catch((error) => console.error('[backup] reconcile', error.message));
+  await withLiveAccess(reconcileInterruptedBackups).catch((error) => console.error('[backup] reconcile', error.message));
   let nextLocalCleanup = 0;
-  const tick = async () => {
+  const tick = () => withLiveAccess(async () => {
     await scheduledBackupIfDue().catch((error) => console.error('[backup] scheduler', error.message));
     if (Date.now() >= nextLocalCleanup && !backupMaintenanceBusy()) {
       nextLocalCleanup = Date.now() + 15 * 60_000;
       await retireLocalBackups().catch((error) => console.error('[backup] local retention', error.message));
     }
-  };
+  }).catch(error => console.error('[backup] maintenance', error.message));
   schedulerTimer = setInterval(tick, 60000);
   schedulerTimer.unref?.();
   setTimeout(tick, 5000).unref?.();

@@ -1,3 +1,4 @@
+import { revokeMailboxClients } from '../mailbox-credentials.js';
 import express from 'express';
 import multer from 'multer';
 import fs from 'node:fs/promises';
@@ -670,7 +671,8 @@ router.patch('/mailboxes/:id', asyncRoute(async (req, res) => {
       values
     );
     if (!rows[0]) throw new ApiError(404, '邮箱不存在', 'not_found');
-    if (revokeSessions) {
+    if (input.password !== undefined) await revokeMailboxClients(client, req.params.id);
+    else if (revokeSessions) {
       await client.query('DELETE FROM sessions WHERE mailbox_id=$1', [req.params.id]);
       await client.query('UPDATE api_keys SET revoked_at=now() WHERE mailbox_id=$1 AND revoked_at IS NULL', [req.params.id]);
     }
@@ -1221,10 +1223,8 @@ router.delete('/backups/local/:filename', asyncRoute(async (req, res) => {
 
 router.post('/backups/local/:filename/restore', asyncRoute(async (req, res) => {
   const input = z.object({ password: z.string().max(500).optional() }).parse(req.body || {});
-  const result = await restoreLocalBackup(req.params.filename, input.password || '', req.session.userId);
-  await audit(req, 'admin.backup.restore.local', {
-    targetType: 'backup', metadata: { filename: req.params.filename, safetyBackup: result.safetyBackup }
-  });
+  const expectedGeneration = await req.restoreGate?.upgrade();
+  const result = await restoreLocalBackup(req.params.filename, input.password || '', req.session.userId, { expectedGeneration });
   sendData(res, {
     restored: true,
     safetyBackup: result.safetyBackup,
@@ -1234,10 +1234,8 @@ router.post('/backups/local/:filename/restore', asyncRoute(async (req, res) => {
 
 router.post('/backups/webdav/:filename/restore', asyncRoute(async (req, res) => {
   const input = z.object({ password: z.string().max(500).optional() }).parse(req.body || {});
-  const result = await restoreRemoteBackup(req.params.filename, input.password || '', req.session.userId);
-  await audit(req, 'admin.backup.restore.webdav', {
-    targetType: 'backup', metadata: { filename: req.params.filename, safetyBackup: result.safetyBackup }
-  });
+  const expectedGeneration = await req.restoreGate?.upgrade();
+  const result = await restoreRemoteBackup(req.params.filename, input.password || '', req.session.userId, { expectedGeneration });
   sendData(res, {
     restored: true,
     safetyBackup: result.safetyBackup,
@@ -1248,10 +1246,8 @@ router.post('/backups/restore', receiveBackup, asyncRoute(async (req, res) => {
   if (!req.file?.path) throw new ApiError(400, '请选择备份文件', 'backup_required');
   try {
     const { password } = z.object({ password: z.string().max(500).default('') }).strict().parse(req.body || {});
-    const result = await restoreBackupPath(req.file.path, { password, createdBy: req.session.userId });
-    await audit(req, 'admin.backup.restore.upload', {
-      targetType: 'database', metadata: { size: req.file.size, safetyBackup: result.safetyBackup }
-    });
+    const expectedGeneration = await req.restoreGate?.upgrade();
+    const result = await restoreBackupPath(req.file.path, { password, createdBy: req.session.userId, expectedGeneration });
     sendData(res, {
       restored: true, safetyBackup: result.safetyBackup,
       message: '恢复完成，请重新登录并建议重启 tempmail-app。'

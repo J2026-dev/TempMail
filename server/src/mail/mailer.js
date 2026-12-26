@@ -1,3 +1,4 @@
+import { assertMimeSize, assertOutboundAttachments } from './limits.js';
 import dns from 'node:dns/promises';
 import { addAbortListener } from 'node:events';
 import net from 'node:net';
@@ -74,7 +75,8 @@ function messagePayload(sent, attachments) {
     from: { name: sent.mailbox_label || '', address: sent.from_address },
     to: sent.to_addresses,
     cc: sent.cc_addresses?.length ? sent.cc_addresses : undefined,
-    bcc: sent.bcc_addresses?.length ? sent.bcc_addresses : undefined,
+    // Bcc belongs exclusively in the SMTP envelope. Stream transport otherwise
+    // retains Bcc in generated MIME, including local deliveries.
     subject: sent.subject,
     text: sent.text_body || undefined,
     html: sent.html_body || undefined,
@@ -85,10 +87,16 @@ function messagePayload(sent, attachments) {
   };
 }
 
-async function deliverLocal(sent, recipients, attachments, onAccepted) {
-  const transport = nodemailer.createTransport({ streamTransport: true, buffer: true, newline: 'unix', disableFileAccess: true, disableUrlAccess: true });
-  const result = await transport.sendMail({ ...messagePayload(sent, attachments), envelope: { from: sent.from_address, to: recipients } });
-  const { missing } = await deliverReceivedMail(result.message, recipients, { mailFrom: sent.from_address }, onAccepted);
+export async function renderOutboundMime(sent, attachments, dkim) {
+  assertOutboundAttachments(attachments);
+  const transport = nodemailer.createTransport({ streamTransport: true, buffer: true, newline: 'windows', disableFileAccess: true, disableUrlAccess: true, dkim });
+  const { message } = await transport.sendMail(messagePayload(sent, attachments));
+  await assertMimeSize(message.length);
+  return message;
+}
+
+async function deliverLocal(sent, recipients, raw, onAccepted) {
+  const { missing } = await deliverReceivedMail(raw, recipients, { mailFrom: sent.from_address }, onAccepted);
   if (missing.length) throw new Error(`本地收件地址不存在：${missing.join(', ')}`);
 }
 
@@ -128,26 +136,29 @@ export async function deliverMessage({
       groups.get(recipientDomain).push(recipient);
     }
   }
+  const dkim = domain?.dkim_private_key_enc ? {
+    domainName: domain.name,
+    keySelector: domain.dkim_selector || 'tempmail',
+    privateKey: decryptSecret(domain.dkim_private_key_enc)
+  } : undefined;
+  const raw = await renderOutboundMime(sent, attachments, dkim);
   const failures = [];
   if (localRecipients.length && !skipDomains.has('__local__')) {
     try {
-      await deliverLocal(sent, localRecipients, attachments, onRecipientsDelivered);
+      await deliverLocal(sent, localRecipients, raw, onRecipientsDelivered);
       await notifyDomain(onDomainDelivered, '__local__', { local: true, recipients: localRecipients });
     } catch (error) {
       await notifyDomain(onDomainFailed, '__local__', error);
       failures.push(`本地投递: ${error.message}`);
     }
   }
-  const dkim = domain?.dkim_private_key_enc ? {
-    domainName: domain.name,
-    keySelector: domain.dkim_selector || 'tempmail',
-    privateKey: decryptSecret(domain.dkim_private_key_enc)
-  } : undefined;
+
   const delivered = [];
   for (const [recipientDomain, envelopeRecipients] of groups) {
     signal.throwIfAborted();
     if (skipDomains.has(recipientDomain)) continue;
     try {
+      await assertMimeSize(raw.length);
       const mxHosts = await resolveMailExchangers(recipientDomain, signal);
       let lastError;
       let pending = envelopeRecipients;
@@ -165,12 +176,11 @@ export async function deliverMessage({
             socketTimeout: 30000,
             disableFileAccess: true,
             disableUrlAccess: true,
-            dkim,
             tls: { servername: target.host, rejectUnauthorized: config.smtpTlsRejectUnauthorized }
           });
           info = await transporter.sendMail({
             signal,
-            ...messagePayload(sent, attachments),
+            raw,
             envelope: { from: sent.from_address, to: pending }
           });
         } catch (error) {

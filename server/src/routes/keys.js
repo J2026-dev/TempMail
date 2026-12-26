@@ -1,6 +1,6 @@
 import express from 'express';
 import { z } from 'zod';
-import { query } from '../db.js';
+import { query, transaction } from '../db.js';
 import { asyncRoute, sendData, ApiError } from '../http.js';
 import { requireUser } from '../auth.js';
 import { sha256, randomToken } from '../security.js';
@@ -26,18 +26,25 @@ router.post('/', asyncRoute(async (req, res) => {
     scopes: z.array(z.enum(['read', 'send', 'manage'])).min(1).max(3).default(['read']),
     expiresInDays: z.coerce.number().int().min(1).max(3650).optional()
   }).parse(req.body || {});
-  if (input.mailboxId) {
-    const owned = await query('SELECT 1 FROM mailboxes WHERE id=$1 AND owner_user_id=$2 AND deleted_at IS NULL', [input.mailboxId, req.session.userId]);
-    if (!owned.rows[0]) throw new ApiError(403, '只能为本人邮箱创建 API Key', 'mailbox_forbidden');
-  }
   const secret = `tm_${randomToken(32)}`;
   const prefix = secret.slice(0, 12);
-  const { rows } = await query(
-    `INSERT INTO api_keys(user_id,mailbox_id,name,prefix,key_hash,scopes,expires_at)
-     VALUES($1,$2,$3,$4,$5,$6::jsonb,now()+($7 || ' days')::interval)
-     RETURNING id,name,prefix,scopes,expires_at,created_at`,
-    [req.session.userId, input.mailboxId || null, input.name, prefix, sha256(secret), JSON.stringify([...new Set(input.scopes)]), String(input.expiresInDays || 365)]
-  );
+  const { rows } = await transaction(async client => {
+    // Synchronize issuance with account and mailbox credential revocation.
+    const account = await client.query("SELECT id FROM users WHERE id=$1 AND status='active' FOR UPDATE", [req.session.userId]);
+    if (!account.rows.length) throw new ApiError(401, '请重新登录', 'unauthorized');
+    if (input.mailboxId) {
+      const owned = await client.query('SELECT 1 FROM mailboxes WHERE id=$1 AND owner_user_id=$2 AND deleted_at IS NULL FOR UPDATE', [input.mailboxId, req.session.userId]);
+      if (!owned.rows.length) throw new ApiError(403, '只能为本人邮箱创建 API Key', 'mailbox_forbidden');
+    }
+    const session = await client.query('SELECT id FROM sessions WHERE id=$1 AND user_id=$2 AND expires_at>now()', [req.session.id, req.session.userId]);
+    if (!session.rows.length) throw new ApiError(401, '请重新登录', 'unauthorized');
+    return client.query(
+      `INSERT INTO api_keys(user_id,mailbox_id,name,prefix,key_hash,scopes,expires_at)
+       VALUES($1,$2,$3,$4,$5,$6::jsonb,now()+($7 || ' days')::interval)
+       RETURNING id,name,prefix,scopes,expires_at,created_at`,
+      [req.session.userId, input.mailboxId || null, input.name, prefix, sha256(secret), JSON.stringify([...new Set(input.scopes)]), String(input.expiresInDays || 365)]
+    );
+  });
   await audit(req, 'api_key.create', { targetType: 'api_key', targetId: rows[0].id, metadata: { name: input.name, scopes: input.scopes, mailboxId: input.mailboxId || null } });
   sendData(res, { ...rows[0], key: secret, warning: '密钥只显示一次，请立即妥善保存。' }, 201);
 }));

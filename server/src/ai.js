@@ -1,3 +1,4 @@
+import { awaitWithSignal } from './net-utils.js';
 import dns from 'node:dns/promises';
 import https from 'node:https';
 import net from 'node:net';
@@ -66,13 +67,13 @@ export function aiModelsEndpoint(raw) {
   return appendApiPath(raw, MODELS_SUFFIX).toString();
 }
 
-async function resolveAiTarget(rawUrl) {
+async function resolveAiTarget(rawUrl, signal = AbortSignal.timeout(30000)) {
   const url = rawUrl instanceof URL ? new URL(rawUrl.toString()) : new URL(String(rawUrl || ''));
   assertSafeAiUrl(url);
   const hostname = normalizeHostname(url.hostname);
   const addresses = net.isIP(hostname)
     ? [{ address: hostname, family: net.isIP(hostname) }]
-    : await dns.lookup(hostname, { all: true, verbatim: true });
+    : await awaitWithSignal(dns.lookup(hostname, { all: true, verbatim: true }), signal);
   if (!addresses.length) throw new AiServiceError('AI 域名没有解析结果', { code: 'ai_dns_empty' });
   for (const { address } of addresses) {
     try {
@@ -108,7 +109,8 @@ function upstreamError(status, detail, apiKey) {
 }
 function requestJson(rawUrl, { method = 'POST', apiKey, body, timeoutMs = 30000 } = {}) {
   if (!apiKey) return Promise.reject(new AiServiceError('请先填写 AI API Key', { code: 'ai_key_required' }));
-  return resolveAiTarget(rawUrl).then(({ url, address, family }) => new Promise((resolve, reject) => {
+  const signal = AbortSignal.timeout(timeoutMs);
+  return resolveAiTarget(rawUrl, signal).then(({ url, address, family }) => new Promise((resolve, reject) => {
     const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
     const hostname = normalizeHostname(url.hostname);
     const headers = {
@@ -122,6 +124,7 @@ function requestJson(rawUrl, { method = 'POST', apiKey, body, timeoutMs = 30000 
       headers['content-length'] = payload.length;
     }
     const request = https.request({
+      signal,
       protocol: 'https:',
       hostname: address,
       family,

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { initializeRestoreGuard, withLiveAccess } from '../restore-guard.js';
 import fs from 'node:fs';
 import {
   backupStatus,
@@ -61,10 +62,10 @@ async function restore() {
   if (!filename || filename.startsWith('--')) fail('请提供要恢复的备份文件名');
   const password = configuredPassword();
   if (remote) {
-    await restoreRemoteBackup(filename, password, null);
+    await restoreRemoteBackup(filename, password, null, { recovery: process.argv.includes('--recover') });
     return { action: 'restore', filename, remote: true };
   }
-  await restoreLocalBackup(filename, password, null);
+  await restoreLocalBackup(filename, password, null, { recovery: process.argv.includes('--recover') });
   return { action: 'restore', filename, remote: false };
 }
 
@@ -89,7 +90,7 @@ async function main() {
   process.stdout.write(`${JSON.stringify({ ok: true, data: result }, null, 2)}\n`);
 }
 
-main()
+(command === 'restore' ? main() : initializeRestoreGuard().then(() => withLiveAccess(main)))
   .catch((error) => {
     process.stderr.write(`${JSON.stringify({
       ok: false,

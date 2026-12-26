@@ -10,7 +10,10 @@ export class ApiError extends Error {
   }
 }
 
-export const asyncRoute = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+export const asyncRoute = (fn) => (req, res, next) => {
+  try { req.restoreGate?.enter(); } catch (error) { return next(error); }
+  return Promise.resolve().then(() => fn(req, res, next)).catch(next).finally(() => req.restoreGate?.leave());
+};
 
 export function sendData(res, data, status = 200) {
   res.status(status).json({ ok: true, data });
@@ -90,7 +93,7 @@ export function csrfGuard(req, res, next) {
 }
 
 export function asyncHandler(handler) {
-  return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
+  return asyncRoute(handler);
 }
 
 export function boundRequestBody(req, res, timeoutMs = 120_000) {

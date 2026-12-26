@@ -1,3 +1,4 @@
+import { withLiveAccess, currentRestoreGeneration } from './restore-guard.js';
 import { query, transaction } from './db.js';
 import { decryptSecret, escapeHtml, randomToken, hashAddressPassword, sha256 } from './security.js';
 import { getSetting, getSettings, setSetting } from './settings.js';
@@ -392,6 +393,19 @@ export class TelegramService {
     return `${isCurrent ? '⭐ ' : ''}${index}. <code>${escapeHtml(mailbox.address)}</code>\n   ${escapeHtml(expiry)} · ${escapeHtml(permissions)}`;
   }
 
+  async currentNotificationTargets(mailboxId) {
+    const { rows: active } = await query(`SELECT 1 FROM mailboxes m JOIN domains d ON d.id=m.domain_id
+      WHERE m.id=$1 AND NOT m.disabled AND m.deleted_at IS NULL AND d.status='active'
+        AND (m.expires_at IS NULL OR m.expires_at>now())`, [mailboxId]);
+    if (!active.length) return { targets: new Set(), remote: false };
+    const settings = await getSettings(['telegram_enabled', 'telegram_global_chat_id', 'telegram_forward_remote_images']);
+    if (settings.telegram_enabled !== true) return { targets: new Set(), remote: false };
+    const { rows } = await query('SELECT telegram_user_id FROM telegram_links WHERE mailbox_id=$1 AND verified_binding AND notify_enabled=true', [mailboxId]);
+    const targets = new Set(rows.map(row => String(row.telegram_user_id)));
+    if (settings.telegram_global_chat_id) targets.add(String(settings.telegram_global_chat_id));
+    return { targets, remote: settings.telegram_forward_remote_images === true };
+  }
+
   async notifyNewMessage(item) {
     if (!this.token) return;
     const { rows } = await query('SELECT telegram_user_id FROM telegram_links WHERE mailbox_id=$1 AND verified_binding AND notify_enabled=true', [item.mailboxId]);
@@ -440,6 +454,7 @@ export class TelegramService {
     const sent = [];
     for (const target of targets) {
       try {
+        if (!(await this.currentNotificationTargets(item.mailboxId)).targets.has(String(target))) continue;
         const result = await this.api('sendMessage', { chat_id: target, text, parse_mode: 'HTML', disable_web_page_preview: true });
         sent.push([target, result?.message_id]);
       } catch { console.warn('[telegram] 新邮件正文发送失败'); }
@@ -456,7 +471,7 @@ export class TelegramService {
       console.warn('[telegram] 图片转发队列已满，可在网页查看剩余图片');
       return;
     }
-    this.waitingImageForwards.push(job);
+    this.waitingImageForwards.push({ ...job, generation: currentRestoreGeneration() });
     this.drainMailImages();
   }
 
@@ -464,7 +479,7 @@ export class TelegramService {
     while (this.activeImageForwards < TELEGRAM_MAX_ACTIVE_IMAGE_FORWARDS && this.waitingImageForwards.length) {
       const job = this.waitingImageForwards.shift();
       this.activeImageForwards++;
-      this.forwardMailImages(job).catch(() => console.warn('[telegram] 图片转发失败')).finally(() => {
+      withLiveAccess(() => this.forwardMailImages(job), { expectedGeneration: job.generation }).catch(() => console.warn('[telegram] 图片转发失败')).finally(() => {
         this.activeImageForwards--;
         this.drainMailImages();
       });
@@ -472,6 +487,10 @@ export class TelegramService {
   }
 
   async forwardMailImages({ messageId, mailboxId, targets, urls }) {
+    const initial = await this.currentNotificationTargets(mailboxId);
+    targets = targets.filter(([target]) => initial.targets.has(String(target)));
+    if (!targets.length) return;
+    if (!initial.remote) urls = [];
     const { rows } = await query(
       `SELECT a.filename,a.content_type,a.data FROM attachments a
         JOIN messages m ON m.id=a.message_id
@@ -481,12 +500,15 @@ export class TelegramService {
       [messageId, mailboxId, TELEGRAM_IMAGE_BYTES,
         ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp', 'image/x-icon', 'image/vnd.microsoft.icon'], TELEGRAM_IMAGE_LIMIT]
     );
-    const files = await collectTelegramImageFiles(rows, urls);
+    let files = await collectTelegramImageFiles(rows, urls);
     if (!files.length) {
       if (urls.length) console.warn('[telegram] 邮件中的外链图片均不可用，未转发图片文件');
       return;
     }
     for (const [target, replyTo] of targets) {
+      const current = await this.currentNotificationTargets(mailboxId);
+      if (!current.targets.has(String(target))) continue;
+      if (urls.length && !current.remote) { files = await collectTelegramImageFiles(rows, []); if (!files.length) return; }
       const { method, form } = telegramImageUpload(target, files, replyTo);
       try { await this.api(method, form); }
       catch { console.warn('[telegram] 图片附件发送失败'); }
@@ -602,7 +624,7 @@ export class TelegramService {
             ))
             AND m.deleted_at IS NULL AND m.disabled=false
             AND (m.expires_at IS NULL OR m.expires_at>now()) AND d.status='active'
-          FOR UPDATE OF c`,
+          FOR UPDATE OF m,c`,
         [code.trim().toUpperCase()]
       );
       if (!rows[0]) return null;
@@ -942,11 +964,11 @@ export class TelegramService {
       }
       const linkMatch = await client.query(
         `SELECT t.id,t.mailbox_id,t.created_by,t.address,m.deleted_at,m.disabled,m.expires_at,d.status AS domain_status
-           FROM telegram_link_trash t LEFT JOIN mailboxes m ON m.id=t.mailbox_id
+           FROM telegram_link_trash t JOIN mailboxes m ON m.id=t.mailbox_id
            LEFT JOIN domains d ON d.id=m.domain_id
           WHERE t.telegram_user_id=$1 AND t.verified_binding AND t.restored_at IS NULL AND t.restore_until > now()
             AND (lower(t.address)=lower($2) OR ($3::text IS NOT NULL AND (t.id::text=$3 OR left(t.id::text,8)=$3)))
-          ORDER BY t.deleted_at DESC LIMIT 1 FOR UPDATE OF t`,
+          ORDER BY t.deleted_at DESC LIMIT 1 FOR UPDATE OF m,t`,
         [userId, key, idKey]
       );
       const item = linkMatch.rows[0];
@@ -992,7 +1014,7 @@ export class TelegramService {
         `SELECT l.id,l.created_by,l.telegram_username,l.mailbox_id,m.address,m.deleted_at,m.disabled,m.expires_at,d.status AS domain_status
            FROM telegram_links l JOIN mailboxes m ON m.id=l.mailbox_id JOIN domains d ON d.id=m.domain_id
           WHERE l.telegram_user_id=$1 AND l.verified_binding
-          ORDER BY l.updated_at DESC FOR UPDATE OF l`,
+          ORDER BY l.updated_at DESC FOR UPDATE OF m,l`,
         [userId]
       );
       const invalid = rows.filter((row) => row.deleted_at || row.disabled || (row.expires_at && new Date(row.expires_at) <= new Date()) || row.domain_status !== 'active');
@@ -1089,7 +1111,7 @@ export class TelegramService {
     const text = failed
       ? `<b>发信失败</b>\n收件人：${escapeHtml(recipients)}\n主题：${escapeHtml(item.subject || '(无主题)')}\n原因：${escapeHtml(String(item.error || '').slice(0, 500))}`
       : `<b>邮件已发出</b>\n收件人：${escapeHtml(recipients)}\n主题：${escapeHtml(item.subject || '(无主题)')}`;
-    for (const target of targets) await this.send(target, text);
+    for (const target of targets) if ((await this.currentNotificationTargets(item.mailboxId)).targets.has(String(target))) await this.send(target, text);
   }
 
   async syncCommandMenu(token) {
@@ -1160,13 +1182,14 @@ export class TelegramService {
   start() {
     if (this.timer) return;
     eventBus.on('message:new', (item) => {
-      this.notifyNewMessage(item).catch(() => console.warn('[telegram] 新邮件通知失败'));
+      withLiveAccess(() => this.notifyNewMessage(item), { expectedGeneration: currentRestoreGeneration() }).catch(() => console.warn('[telegram] 新邮件通知失败'));
     });
-    eventBus.on('outbound:sent', (item) => this.notifyOutbound(item, false));
-    eventBus.on('outbound:failed', (item) => this.notifyOutbound(item, true));
-    this.timer = setInterval(() => this.poll(), 2500);
+    eventBus.on('outbound:sent', (item) => withLiveAccess(() => this.notifyOutbound(item, false), { expectedGeneration: currentRestoreGeneration() }).catch(() => {}));
+    eventBus.on('outbound:failed', (item) => withLiveAccess(() => this.notifyOutbound(item, true), { expectedGeneration: currentRestoreGeneration() }).catch(() => {}));
+    const tick = () => { if (!this.busy) withLiveAccess(() => this.poll()).catch(() => {}); };
+    this.timer = setInterval(tick, 2500);
     this.timer.unref?.();
-    this.poll();
+    tick();
   }
 
   stop() { if (this.timer) clearInterval(this.timer); this.timer = null; }

@@ -98,3 +98,15 @@ export function assertPublicIp(address) {
     throw new Error('目标地址不允许指向内网或保留地址');
   }
 }
+
+// DNS lookup itself may not be cancellable; stop waiting and never use its late result.
+export async function awaitWithSignal(promise, signal) {
+  if (signal.aborted) { Promise.resolve(promise).catch(() => {}); signal.throwIfAborted(); }
+  let abort;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+    })]);
+  } finally { signal.removeEventListener('abort', abort); }
+}

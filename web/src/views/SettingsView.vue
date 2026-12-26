@@ -45,6 +45,7 @@ const apiKeys = ref([]);
 const bindCode = ref(null);
 const newKey = ref(null);
 const confirmDelete = ref(false);
+const confirmRevokeClients = ref(false);
 const memberToRemove = ref(null);
 const keyToRevoke = ref(null);
 const aliasForm = reactive({ localPart: '', domain: '' });
@@ -162,7 +163,8 @@ async function saveMailbox() {
     const updated = await api(`/api/mailboxes/${mailboxId}`, { method: 'PATCH', body });
     Object.assign(activeMailbox.value, updated);
     syncMailboxForm();
-    toast(updated.sessionsRevoked ? '邮箱设置已保存；该邮箱的专用登录会话已失效' : '邮箱设置已保存');
+    if (body.password) { bindCode.value = null; bindings.value = []; }
+    toast(body.password ? '密码已更新；专用会话、邮箱 API Key 和 Telegram 授权均已撤销' : updated.sessionsRevoked ? '邮箱设置已保存；该邮箱的专用登录会话已失效' : '邮箱设置已保存');
     if (updated.sessionsRevoked && appState.session?.mailboxId === mailboxId) {
       window.setTimeout(() => router.push('/login?next=/settings/mailbox'), 900);
     }
@@ -258,6 +260,21 @@ async function unlinkTelegram(link) {
     toast('Telegram 绑定已解除');
   } catch (error) { toastError(error); }
 }
+async function revokeClients() {
+  const mailboxId = activeMailbox.value?.id;
+  if (!mailboxId) return;
+  saving.value = 'revoke-clients';
+  try {
+    await api(`/api/telegram/${mailboxId}/revoke-clients`, { method: 'POST', body: {} });
+    confirmRevokeClients.value = false;
+    bindCode.value = null;
+    bindings.value = [];
+    toast('邮箱专用客户端授权已撤销');
+    if (appState.session?.mailboxId === mailboxId) router.push('/login?next=/settings/mailbox');
+    else await loadMailboxData();
+  } catch (error) { toastError(error); }
+  finally { saving.value = ''; }
+}
 async function createKey() {
   if (!keyForm.name.trim()) return;
   saving.value = 'key';
@@ -284,7 +301,7 @@ async function revokeKey(key) {
 function toggleScope(scope) {
   keyForm.scopes = keyForm.scopes.includes(scope) ? keyForm.scopes.filter((item) => item !== scope) : [...keyForm.scopes, scope];
 }
-watch(activeMailboxId, async () => { memberToRemove.value = null; syncMailboxForm(); if (activeTab.value === 'mailbox' || activeTab.value === 'telegram') await loadMailboxData(); });
+watch(activeMailboxId, async () => { confirmRevokeClients.value = false; bindCode.value = null; memberToRemove.value = null; syncMailboxForm(); if (activeTab.value === 'mailbox' || activeTab.value === 'telegram') await loadMailboxData(); });
 watch(activeTab, async (tab) => {
   if (tab === 'mailbox' || tab === 'telegram') await loadMailboxData();
   if (tab === 'developer') await loadKeys();
@@ -411,6 +428,7 @@ onMounted(refreshAll);
               <li><code>/bind</code><span>追加绑定邮箱</span></li><li><code>/address</code><span>查看全部绑定</span></li><li><code>/use #2</code><span>切换当前邮箱</span></li><li><code>/code</code><span>查看验证码</span></li><li><code>/inbox</code><span>最近邮件</span></li><li><code>/ai</code><span>AI 总结</span></li><li><code>/send</code><span>发送邮件</span></li><li><code>/unbind</code><span>解除指定绑定</span></li>
             </ul>
             <div class="btn-row"><button v-if="canManageMailbox" class="btn primary" type="button" :disabled="!activeMailbox || saving === 'bind'" @click="createBindCode"><Link2 :size="15" />{{ saving === 'bind' ? '正在生成…' : '生成绑定码' }}</button><a v-if="bindCode?.botUsername" class="btn" :href="`https://t.me/${bindCode.botUsername}`" target="_blank" rel="noopener noreferrer"><ExternalLink :size="15" />打开 @{{ bindCode.botUsername }}</a></div>
+            <button v-if="canManageMailbox" class="btn danger" type="button" @click="confirmRevokeClients = true">撤销全部邮箱专用客户端授权</button>
             <div v-if="bindCode" class="bind-code-box"><span>10 分钟内有效</span><strong class="mono">{{ bindCode.code }}</strong><p>在 Telegram Bot 中发送 <code>/bind {{ bindCode.code }}</code></p><button class="btn sm" type="button" @click="copy(`/bind ${bindCode.code}`, '绑定命令')"><Copy :size="13" />复制命令</button></div>
           </div>
           <div class="card settings-card">
@@ -475,6 +493,7 @@ onMounted(refreshAll);
 
     <ConfirmDialog v-if="confirmDelete" title="删除这个邮箱？" message="邮箱会被停用并移出工作台，现有登录会话立即失效。邮件数据保留在数据库中，管理员可在备份恢复时找回。" confirm-text="删除邮箱" danger :busy="saving === 'delete'" @close="confirmDelete = false" @confirm="removeMailbox" />
     <ConfirmDialog v-if="memberToRemove" title="移除协作成员？" :message="`${memberToRemove.display_name || memberToRemove.email} 将立即失去这个邮箱的访问权限。`" confirm-text="移除成员" danger :busy="saving === 'member-remove'" @close="memberToRemove = null" @confirm="removeMember" />
+    <ConfirmDialog v-if="confirmRevokeClients" title="撤销全部邮箱专用客户端授权？" message="将撤销该邮箱的专用登录会话、专用 API Key、Telegram 绑定及未使用的绑定码。不影响账户登录、成员关系和全局管理员通知。" confirm-text="撤销授权" danger :busy="saving === 'revoke-clients'" @close="confirmRevokeClients = false" @confirm="revokeClients" />
     <ConfirmDialog v-if="keyToRevoke" title="撤销这把 API 密钥？" :message="`「${keyToRevoke.name}」将立即失效，撤销后无法恢复。`" confirm-text="撤销密钥" danger :busy="saving === 'revoke-key'" @close="keyToRevoke = null" @confirm="revokeKey(keyToRevoke)" />
     <div v-if="newKey" class="modal-backdrop" @mousedown.self.prevent>
       <section v-dialog-focus class="card key-reveal" role="dialog" aria-modal="true" aria-label="API Key 已创建">

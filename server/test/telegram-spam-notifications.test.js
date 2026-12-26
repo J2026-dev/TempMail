@@ -10,6 +10,7 @@ for (const folder of ['inbox', 'spam']) {
       telegram_auto_summarize_long_mail: false, telegram_forward_remote_images: false, ai_enabled: false };
     let loadedMessage = false;
     t.mock.method(pool, 'query', async (sql, args) => {
+      if (sql.includes('SELECT 1 FROM mailboxes')) return { rows: [{}] };
       if (sql.includes('FROM telegram_links')) {
         assert.deepEqual(args, [item.mailboxId]);
         assert.match(sql, /notify_enabled=true/);
