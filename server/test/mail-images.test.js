@@ -7,6 +7,7 @@ import { collectRemoteImageUrls, renderMailHtml } from '../src/mail/html.js';
 import { cleanHtml, recoverMailHtml } from '../src/mail/parser.js';
 import { remoteImagePath, resolveRemoteImage, verifyRemoteImagePath, rasterImageType } from '../src/mail/remote-images.js';
 import { collectTelegramImageFiles, selectTelegramImages, telegramImageUpload } from '../src/telegram-images.js';
+import { encryptSecret } from '../src/security.js';
 import { TelegramService } from '../src/telegram.js';
 import { sanitizeStaticSvg } from '../src/mail/static-svg.js';
 
@@ -179,15 +180,13 @@ test('Telegram tries later remote images after download failures and keeps attac
 test('Telegram queues remote image files only when its own setting is enabled', async (t) => {
   let forwardRemote = false;
   const source = 'https://images.example/content.png';
+  const token = encryptSecret('fixture');
   t.mock.method(pool, 'query', async (sql) => {
-    if (sql.includes('SELECT 1 FROM mailboxes')) return { rows: [{}] };
-      if (sql.includes('FROM telegram_links')) return { rows: [{ telegram_user_id: 'fixture-chat' }] };
-    if (sql.includes('FROM settings')) return { rows: [
-      { key: 'telegram_enabled', value: true },
-      { key: 'telegram_forward_remote_images', value: forwardRemote },
-      { key: 'mail_auto_load_remote_images', value: true },
-      { key: 'telegram_global_chat_id', value: 'fixture-chat' }
-    ] };
+    if (sql.includes('FROM telegram_links')) return { rows: [{ links: [['fixture-chat', 'link-1', 'rev-1']], settings: {
+      telegram_enabled: [true, 'rev-1'], telegram_token_enc: [token, 'rev-1'],
+      telegram_forward_remote_images: [forwardRemote, 'rev-1'], mail_auto_load_remote_images: [true, 'rev-1'],
+      telegram_global_chat_id: ['fixture-chat', 'rev-1']
+    } }] };
     assert.match(sql, /FROM messages msg/);
     return { rows: [{ id: 'message', subject: 'Fixture', text_body: 'Example', html_body: `<img src="${source}">` }] };
   });
@@ -201,7 +200,7 @@ test('Telegram queues remote image files only when its own setting is enabled', 
   forwardRemote = true;
   await bot.notifyNewMessage(item);
   assert.deepEqual(queue.mock.calls[1].arguments[0].urls, [source]);
-  assert.deepEqual(queue.mock.calls[1].arguments[0].targets, [['fixture-chat', 42]]);
+  assert.deepEqual(queue.mock.calls[1].arguments[0].targets.map(({ chatId, replyTo }) => [chatId, replyTo]), [['fixture-chat', 42]]);
   assert.equal(send.mock.callCount(), 2);
 });
 

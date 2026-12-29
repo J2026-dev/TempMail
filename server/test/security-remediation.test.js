@@ -122,17 +122,15 @@ test('M-03 stale verified password cannot issue a cookie or overwrite a newly ch
 
 test('R-08 a queued target revoked before image dispatch is not contacted', async t => {
   const bot = new TelegramService(); bot.token = 'synthetic';
-  let apiCalls = 0;
-  t.mock.method(bot, 'api', async () => { apiCalls++; });
-  t.mock.method(pool, 'query', async sql => {
-    if (sql.includes('SELECT 1 FROM mailboxes')) return { rows: [{}] };
-    if (sql.includes('FROM settings')) return { rows: [{ key: 'telegram_enabled', value: true }] };
-    if (sql.includes('FROM telegram_links')) return { rows: [] };
-    if (sql.includes('FROM attachments')) return { rows: [{ filename: 'f.png', content_type: 'image/png', data: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jIJcAAAAASUVORK5CYII=', 'base64') }] };
-    return { rows: [] };
-  });
-  await bot.forwardMailImages({ messageId: 'msg', mailboxId: box, targets: [['old-chat', 1]], urls: [] });
-  assert.equal(apiCalls, 0);
+  const snapshot = { botRevision: 'bot-1', targets: new Map(), remote: false };
+  const read = t.mock.method(bot, 'currentNotificationTargets', async () => snapshot);
+  const api = t.mock.method(bot, 'api', async () => assert.fail('revoked chat'));
+  const db = t.mock.method(pool, 'query', async () => assert.fail('no attachment reads expected'));
+  await bot.forwardMailImages({ messageId: 'msg', mailboxId: box, botRevision: 'bot-1',
+    targets: [{ chatId: 'old-chat', link: 'old-link', replyTo: 1 }], urls: [] });
+  assert.equal(read.mock.callCount(), 1);
+  assert.equal(api.mock.callCount(), 0);
+  assert.equal(db.mock.callCount(), 0);
 });
 
 

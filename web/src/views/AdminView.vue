@@ -7,7 +7,7 @@ import { useRoute, useRouter } from 'vue-router';
 import {
   Activity, ArrowLeftRight, AtSign, Bot, CheckCircle2, ChevronLeft, ChevronRight,
   CircleAlert, Cloud, Copy, DatabaseBackup, Download, ExternalLink, Eye, Globe2, Inbox,
-  KeyRound, LoaderCircle, LockKeyhole, Mail, MailOpen, Play, Plus, Power, Puzzle, RefreshCw, RotateCcw, Save,
+  KeyRound, LoaderCircle, LockKeyhole, Mail, MailOpen, Pause, Play, Plus, Power, Puzzle, RefreshCw, RotateCcw, Save,
   ScrollText, Send, ShieldAlert, ShieldCheck, SlidersHorizontal, Sparkles, Trash2, Upload, UserRound,
   Users, X
 } from 'lucide-vue-next';
@@ -76,6 +76,14 @@ const domainMailboxes = reactive({}); const catchAllDrafts = reactive({}); const
 const mailboxRows = ref([]); const mailboxTotal = ref(0); const mailboxPage = ref(1); const mailboxSearch = ref('');
 const deletedMailboxRows = ref([]); const deletedMailboxTotal = ref(0); const deletedMailboxPage = ref(1);
 const queueRows = ref([]); const queueTotal = ref(0); const queuePage = ref(1); const queueStatus = ref('');
+const queuePaused = ref(null);
+const queuePauseTarget = ref(null);
+const queueSaving = ref(false);
+const queueStateLabel = computed(() => {
+  if (queueSaving.value) return '正在更新…';
+  if (queuePaused.value === null) return loading.value ? '正在读取…' : '状态未知，请刷新数据';
+  return queuePaused.value ? '已暂停' : '运行中';
+});
 const auditRows = ref([]); const auditTotal = ref(0); const auditPage = ref(1); const auditSearch = ref('');
 const spamPolicy = reactive({ enabled: true, threshold: 6 });
 const scanner = ref(null);
@@ -151,12 +159,8 @@ const restorePassword = ref('');
 const confirmAction = ref(null);
 const userDraft = reactive({ role: 'user', status: 'active', displayName: '', password: '' });
 const domainForm = reactive({ name: '', status: 'pending' });
-const system = reactive({
-  app_name: '', registration_enabled: false, anonymous_mailbox_enabled: true,
-  temp_mailbox_ttl_hours: 24, max_mailbox_per_user: 10, max_message_size_mb: 15,
-  outbound_enabled: true, outbound_daily_limit: 100,
-  default_mailbox_can_send: true, default_mailbox_can_receive: true, mail_auto_load_remote_images: false
-});
+const system = reactive(systemValues({}));
+const systemBaseline = ref(null);
 const telegram = reactive({
   enabled: false, chatId: '', privilegedUserIds: '', defaultMailboxMode: 'temporary', defaultTtlHours: 24,
   autoSummarizeLongMail: false, forwardRemoteImages: false, token: '', botUsername: '', tokenConfigured: false
@@ -215,9 +219,8 @@ async function copy(value, label = '内容') {
   try { await navigator.clipboard.writeText(String(value)); toast(`${label}已复制`); }
   catch { toast('无法自动复制，请手动选择文本', 'error'); }
 }
-function hydrateSettings(data) {
-  const values = data?.settings || {};
-  Object.assign(system, {
+function systemValues(values) {
+  return {
     app_name: values.app_name || appState.meta.appName,
     registration_enabled: Boolean(values.registration_enabled),
     anonymous_mailbox_enabled: Boolean(values.anonymous_mailbox_enabled),
@@ -226,10 +229,16 @@ function hydrateSettings(data) {
     max_message_size_mb: Number(values.max_message_size_mb || 15),
     outbound_enabled: Boolean(values.outbound_enabled ?? true),
     outbound_daily_limit: Number(values.outbound_daily_limit || 100),
+    outbound_site_daily_limit: Number(values.outbound_site_daily_limit ?? 0),
     default_mailbox_can_send: values.default_mailbox_can_send !== false,
     default_mailbox_can_receive: values.default_mailbox_can_receive !== false,
     mail_auto_load_remote_images: values.mail_auto_load_remote_images === true
-  });
+  };
+}
+function hydrateSettings(data) {
+  const values = data?.settings || {};
+  systemBaseline.value = systemValues(values);
+  Object.assign(system, systemBaseline.value);
   Object.assign(telegram, {
     enabled: Boolean(values.telegram_enabled),
     autoSummarizeLongMail: values.telegram_auto_summarize_long_mail === true,
@@ -324,10 +333,15 @@ async function loadMailboxes() {
   });
 }
 async function loadQueue() {
+  if (disposed || activeTab.value !== 'queue' || queueSaving.value) return;
   const suffix = queueStatus.value ? `&status=${encodeURIComponent(queueStatus.value)}` : '';
   const url = `/api/admin/queue?page=${queuePage.value}&limit=30${suffix}`;
   return readLatest('queue', signal => api(url, { signal }), data => {
     queueRows.value = data.items || []; queueTotal.value = data.total || 0;
+    queuePaused.value = typeof data.paused === 'boolean' ? data.paused : null;
+  }).catch(error => {
+    queuePaused.value = null;
+    throw error;
   });
 }
 async function loadAudit() {
@@ -648,24 +662,42 @@ function dnsLines(domain) {
   }).join('\n');
 }
 async function saveSystem() {
+  const baseline = systemBaseline.value;
+  if (!baseline || loading.value || busy.value) return;
+  const draft = { ...system };
+  const limit = draft.outbound_site_daily_limit;
+  if (!Number.isInteger(limit) || limit < 0 || limit > 10000000) {
+    return toast('全站每日发信额度必须是 0 到 10000000 之间的整数', 'error');
+  }
+  const changed = Object.keys(baseline).filter(key => draft[key] !== baseline[key]);
+  if (!changed.length) return toast('系统设置没有变化');
+
   busy.value = 'system';
+  const request = beginRead('settings');
   try {
-    await api('/api/admin/settings', { method: 'PATCH', body: {
-      app_name: system.app_name, registration_enabled: system.registration_enabled,
-      anonymous_mailbox_enabled: system.anonymous_mailbox_enabled,
-      temp_mailbox_ttl_hours: Number(system.temp_mailbox_ttl_hours),
-      max_mailbox_per_user: Number(system.max_mailbox_per_user),
-      max_message_size_mb: Number(system.max_message_size_mb),
-      outbound_enabled: system.outbound_enabled,
-      outbound_daily_limit: Number(system.outbound_daily_limit),
-      default_mailbox_can_send: system.default_mailbox_can_send,
-      default_mailbox_can_receive: system.default_mailbox_can_receive,
-      mail_auto_load_remote_images: system.mail_auto_load_remote_images
-    } });
-    appState.meta.autoLoadRemoteImages = system.mail_auto_load_remote_images;
+    // 只比较并提交本次编辑的字段，不用旧表单覆盖其他管理员的设置。
+    const data = await api('/api/admin/settings', { signal: request.signal });
+    if (!request.isCurrent()) return;
+    const latest = systemValues(data.settings);
+    const body = {};
+    for (const key of changed) {
+      if (latest[key] === draft[key]) continue;
+      if (latest[key] !== baseline[key]) {
+        return toast('同一项设置已被修改，本次未保存。请刷新数据后重新编辑。', 'error', 7000);
+      }
+      body[key] = draft[key];
+    }
+    if (Object.keys(body).length) await api('/api/admin/settings', { method: 'PATCH', body });
+    if (!request.isCurrent()) return;
+    const saved = { ...latest, ...body };
+    systemBaseline.value = saved;
+    // 保留保存期间继续输入的内容，也不重新填充独立保存的 AI 和访问保护表单。
+    for (const key of Object.keys(saved)) {
+      if (system[key] === draft[key]) system[key] = saved[key];
+    }
+    appState.meta.autoLoadRemoteImages = saved.mail_auto_load_remote_images;
     toast('系统设置已保存');
-    await loadSettings();
-  } catch (error) { toastError(error); }
+  } catch (error) { if (request.isCurrent()) toastError(error); }
   finally { busy.value = ''; }
 }
 async function saveTelegram() {
@@ -1042,6 +1074,30 @@ function confirmDeleteBackups(kind, files = selectedBackups[kind]) {
     await loadBackups();
   }, '永久删除');
 }
+async function saveQueuePause() {
+  const paused = queuePauseTarget.value;
+  if (queueSaving.value || typeof paused !== 'boolean') return;
+  if (queuePaused.value === null || queuePaused.value === paused) {
+    queuePauseTarget.value = null;
+    return toast('队列状态已变化，请核对后再操作', 'error');
+  }
+  // 使写入前的读请求失效；写入期间的筛选、翻页统一在结束后重新读取。
+  queueSaving.value = true;
+  cancelRead('queue');
+  try {
+    const result = await api('/api/admin/queue/pause', { method: 'PATCH', body: { paused } });
+    if (typeof result?.paused !== 'boolean') throw new Error('无法确认队列状态，请刷新数据');
+    queuePaused.value = result.paused;
+    toast(result.paused ? '发件队列已暂停' : '发件队列已恢复');
+  } catch (error) {
+    queuePaused.value = null;
+    toastError(error);
+  } finally {
+    queuePauseTarget.value = null;
+    queueSaving.value = false;
+    reportRead(loadQueue);
+  }
+}
 async function retryQueue(item) {
   try { await api(`/api/admin/queue/${item.id}/retry`, { method: 'POST', body: {} }); toast('任务已重新排队'); await loadQueue(); }
   catch (error) { toastError(error); }
@@ -1114,6 +1170,9 @@ function migrationSummary(report) {
 }
 watch(() => route.params.tab, () => {
   cancelReads();
+  queuePaused.value = null;
+  queuePauseTarget.value = null;
+  systemBaseline.value = null;
   closeMailboxManage();
   closeAllMessage();
   ++allMailRequest;
@@ -1425,14 +1484,32 @@ onMounted(loadCurrent);
       </section>
 
       <section v-else-if="activeTab === 'queue'" class="stack">
-        <div class="card panel-head admin-panel-head">
-          <div><h2>发件队列</h2><p>系统通过本机 25 端口直投收件方 MX。失败任务会按退避策略自动重试。</p></div>
-          <form class="inline-form" @submit.prevent="searchQueue">
-            <ThemedSelect v-model="queueStatus" class="select" aria-label="发件状态"><option value="">全部状态</option><option value="queued">排队中</option><option value="sending">投递中</option><option value="retry">等待重试</option><option value="sent">已发送</option><option value="failed">失败</option></ThemedSelect>
-            <button class="btn primary" type="submit">筛选</button>
-          </form>
+        <div class="card panel-head admin-panel-head queue-control">
+          <div>
+            <h2 class="actions">发件队列
+              <span role="status" class="pill" :class="{ blue: queuePaused === false, amber: queuePaused === true }">
+                {{ queueStateLabel }}
+              </span>
+            </h2>
+            <p>暂停后，系统不再领取任务。已领取和在途的任务会继续投递，新任务仍可入队。</p>
+            <p>重试只会重新排队，不会绕过暂停立即投递。</p>
+          </div>
+          <button v-if="queuePaused !== null" class="btn primary" type="button" :disabled="queueSaving || loading" @click="queuePauseTarget = !queuePaused">
+            <Play v-if="queuePaused" :size="16" /><Pause v-else :size="16" />{{ queuePaused ? '恢复队列' : '暂停队列' }}
+          </button>
         </div>
+        <ConfirmDialog v-if="queuePauseTarget !== null" :busy="queueSaving"
+          :title="queuePauseTarget ? '暂停发件队列？' : '恢复发件队列？'"
+          :message="queuePauseTarget ? '暂停后将停止领取任务，已领取和在途的投递不会中止。新任务和重试任务仍可排队。' : '恢复后将继续领取并投递排队任务，包括暂停期间新增和重新排队的任务。确认恢复？'"
+          :confirm-text="queuePauseTarget ? '确认暂停' : '确认恢复'" @close="queuePauseTarget = null" @confirm="saveQueuePause" />
         <div class="card table-card">
+          <div class="panel-head admin-panel-head">
+            <div><h2>投递任务</h2><p>系统通过本机 25 端口直投收件方 MX。失败任务会按退避策略自动重试。</p></div>
+            <form class="inline-form" @submit.prevent="searchQueue">
+              <ThemedSelect v-model="queueStatus" class="select" aria-label="发件状态"><option value="">全部状态</option><option value="queued">排队中</option><option value="sending">投递中</option><option value="retry">等待重试</option><option value="sent">已发送</option><option value="failed">失败</option></ThemedSelect>
+              <button class="btn primary" type="submit">筛选</button>
+            </form>
+          </div>
           <div class="table-scroll"><table class="data-table">
             <thead><tr><th>状态</th><th>发件人 / 收件人</th><th>主题</th><th>尝试</th><th>下次尝试</th><th>最后错误</th><th>操作</th></tr></thead>
             <tbody>
@@ -1481,7 +1558,8 @@ onMounted(loadCurrent);
       </section>
 
       <section v-else-if="activeTab === 'settings'" class="stack">
-        <form class="settings-grid" @submit.prevent="saveSystem">
+        <p v-if="!systemBaseline && !loading" class="alert" role="alert">无法读取系统设置，请刷新数据后重试。</p>
+        <form v-if="systemBaseline" class="settings-grid" @submit.prevent="saveSystem">
           <section class="card settings-card">
             <div class="panel-head"><div><h2>基础与注册</h2></div><SlidersHorizontal :size="19" /></div>
             <div class="form-stack">
@@ -1493,7 +1571,12 @@ onMounted(loadCurrent);
           <section class="card settings-card">
             <div class="panel-head"><div><h2>发信策略</h2></div><Send :size="19" /></div>
             <div class="form-stack">
-              <label class="toggle-row"><span><strong>启用外发邮件</strong><small>关闭后用户只能收信，无法创建新的发送任务。</small></span><input v-model="system.outbound_enabled" type="checkbox" class="switch"></label>
+              <label class="toggle-row"><span><strong>允许新建发送任务</strong><small>关闭后仅禁止新建发送任务，不影响已排队的任务。要暂停领取任务，请前往「发件队列」。</small></span><input v-model="system.outbound_enabled" type="checkbox" class="switch"></label>
+              <label class="field">
+                <span>全站每日发信额度（任务数）</span>
+                <input v-model.number="system.outbound_site_daily_limit" class="input" type="number" inputmode="numeric" min="0" max="10000000" step="1" required>
+                <small>填 0 表示全站不限额，单个邮箱仍受下方额度限制。每新建一个发送任务计 1 次，草稿和队列重试不计。调整额度后，当天已创建的任务仍计入总数。</small>
+              </label>
               <label class="field"><span>每个邮箱每日发信额度</span><input v-model.number="system.outbound_daily_limit" class="input" type="number" min="1" max="10000" required><small>建议新域名从低额度开始预热，并先完成 SPF、DKIM、DMARC 和 PTR。</small></label>
               <div class="alert warn"><strong>VPS 发信要求：</strong>服务器 25 端口必须允许出站，公网 IP 需要设置与 SMTP 主机名一致的 PTR。部分云厂商默认封锁 25 端口。</div>
             </div>
@@ -1530,7 +1613,12 @@ onMounted(loadCurrent);
           <section class="card settings-card settings-card-wide">
             <div class="panel-head"><div><h2>OpenAI 兼容助手</h2></div><Sparkles :size="19" /></div>
             <div class="form-stack">
-              <label class="toggle-row"><span><strong>启用 AI 邮件总结</strong><small>Telegram Bot 的 <code>/ai</code> 命令会调用此服务总结邮件，配置只保存在服务器端。</small></span><input v-model="aiSettings.enabled" type="checkbox" class="switch"></label>
+              <div class="alert ai-disclosure">
+                <p><strong>总结邮件时会共享什么？</strong> 服务器会向 Base URL 指定的 AI 服务发送发件地址（有时含显示名）、收件地址（如有，可能是邮箱地址）、主题（最多 500 字符）、收件时间和正文文本（最多 14,000 字符，可能由 HTML 转成文本）。正文可能包含验证码等敏感信息。不发送附件文件、图片文件或原始邮件。</p>
+                <p>总结请求还会发送模型名称和系统提示词，并用 API Key 认证。读取模型列表只用 API Key 认证；测试连接还会发送模型名称和固定测试文字。这两个操作都不发送邮件内容。</p>
+                <p><strong>AI 摘要仅供参考。</strong> 邮件内容可能误导 AI；不要用摘要验证发件人身份，也不要据此确认付款、授权等操作。</p>
+              </div>
+              <label class="toggle-row"><span><strong>启用 AI 邮件总结</strong><small>Telegram Bot 的 <code>/ai</code> 命令会调用此服务总结邮件。</small></span><input v-model="aiSettings.enabled" type="checkbox" class="switch"></label>
               <div class="form-grid">
                 <label class="field"><span>服务预设</span><ThemedSelect v-model="aiPreset" class="select" @change="applyAiPreset"><option v-for="preset in aiProviderPresets" :key="preset.id" :value="preset.id">{{ preset.label }}</option></ThemedSelect><small>支持 OpenAI、Pipio 中国、Pipio 海外及任意 OpenAI 兼容服务。</small></label>
                 <label class="field"><span>OpenAI 兼容 Base URL</span><input v-model.trim="aiSettings.baseUrl" class="input mono" type="url" placeholder="https://api.openai.com/v1"><small>仅允许 HTTPS 公网地址；自动请求 /chat/completions 与 /models。</small></label>
@@ -1544,7 +1632,7 @@ onMounted(loadCurrent);
               <div class="actions"><button class="btn primary" type="button" :disabled="busy === 'ai-settings'" @click="saveAiSettings"><LoaderCircle v-if="busy === 'ai-settings'" class="spin" :size="15" /><Save v-else :size="15" />保存 AI 设置</button><button class="btn" type="button" :disabled="aiModelsLoading" @click="loadAiModels"><LoaderCircle v-if="aiModelsLoading" class="spin" :size="15" /><RefreshCw v-else :size="15" />读取模型列表</button><button class="btn" type="button" :disabled="busy === 'ai-test'" @click="testAi"><LoaderCircle v-if="busy === 'ai-test'" class="spin" :size="15" /><Play v-else :size="15" />测试连接</button></div>
             </div>
           </section>
-          <div class="settings-actions"><button class="btn primary" type="submit" :disabled="busy === 'system'"><LoaderCircle v-if="busy === 'system'" class="spin" :size="15" /><ShieldCheck v-else :size="15" />保存系统设置</button></div>
+          <div class="settings-actions"><button class="btn primary" type="submit" :disabled="loading || Boolean(busy)"><LoaderCircle v-if="busy === 'system'" class="spin" :size="15" /><ShieldCheck v-else :size="15" />保存系统设置</button></div>
         </form>
       </section>
 
@@ -1565,7 +1653,7 @@ onMounted(loadCurrent);
             <div class="form-stack">
               <label class="toggle-row"><span><strong>启用 Telegram 通知</strong><small>新邮件、验证码、发信失败等事件可推送到聊天。</small></span><input v-model="telegram.enabled" type="checkbox" class="switch"></label>
               <label class="field"><span>Bot Token <span v-if="telegram.tokenConfigured" class="pill green">已配置</span></span><input v-model.trim="telegram.token" class="input mono" type="password" autocomplete="new-password" placeholder="留空则保持现有 Token"></label>
-              <label class="toggle-row"><span><strong>超长邮件自动用 AI 总结</strong><small>每封邮件最多推送一条。启用后，超长邮件正文会发送至「系统设置 → AI 邮件助手」配置的服务；AI 未启用或失败时显示正文开头。</small></span><input v-model="telegram.autoSummarizeLongMail" type="checkbox" class="switch"></label>
+              <label class="toggle-row"><span><strong>超长邮件自动用 AI 总结</strong><small>每封邮件最多推送一条。启用后，超出通知长度的邮件会将正文文本及部分邮件信息发送至配置的 AI 服务。共享数据范围见「系统设置 → OpenAI 兼容助手」；AI 未启用或总结失败时显示正文开头。</small></span><input v-model="telegram.autoSummarizeLongMail" type="checkbox" class="switch"></label>
               <label class="toggle-row"><span><strong>转发邮件外链图片到 Telegram</strong><small>图片附件无需此开关。要把正文中引用的外链图片（含背景图）也作为文件发送，请开启并保存。此设置独立于网页图片设置，只影响新邮件，可能触发发件方的追踪。</small></span><input v-model="telegram.forwardRemoteImages" type="checkbox" class="switch"></label>
               <label class="field"><span>全局通知 Chat ID</span><input v-model.trim="telegram.chatId" class="input mono" placeholder="例如 123456789 或 -100..."></label>
               <label class="field"><span>允许创建邮箱的 Telegram User ID</span><textarea v-model="telegram.privilegedUserIds" class="input textarea mono" rows="4" maxlength="2000" placeholder="每行一个数字 User ID"></textarea><small>支持换行、逗号或分号分隔。关闭匿名邮箱创建后，仅此名单内的用户还能通过 /new 创建。</small></label>
@@ -1592,7 +1680,7 @@ onMounted(loadCurrent);
               <div><code>/address</code><span>查看全部绑定邮箱、当前邮箱、有效期与收发权限</span></div>
               <div><code>/use 邮箱或序号</code><span>切换当前操作的绑定邮箱；带 # 的数字同样可选，例如 /use #2</span></div><div><code>/mails [邮箱或序号]</code><span>查看指定邮箱最近邮件与验证码；省略则使用当前邮箱</span></div>
               <div><code>/code [邮箱或序号]</code><span>获取指定邮箱最新验证码</span></div>
-              <div><code>/ai [邮箱或#序号] [邮件序号]</code><span>总结最近邮件；也可直接回复某条新邮件通知并发送 /ai，精准总结该封邮件。输出会自动清理无法渲染的 Markdown 标记。</span></div>
+              <div><code>/ai [邮箱或#序号] [邮件序号]</code><span>总结最近邮件；也可直接回复某条新邮件通知并发送 /ai，总结该封邮件。输出会自动清理无法渲染的 Markdown 标记。</span></div>
               <div><code>/send 收件人 | 主题 | 正文</code><span>从当前邮箱发送；也可写成 /send #2 | 收件人 | 主题 | 正文</span></div>
               <div><code>/status [邮箱或序号]</code><span>查看指定绑定、到期时间与今日发信额度</span></div>
               <div><code>/admin</code><span>Bot 管理员查看全局转发与运维状态</span></div>
@@ -1982,6 +2070,9 @@ onMounted(loadCurrent);
 .panel-head h2 { margin: 0; font-size: 20px; line-height: 1.5; }
 .panel-head p { margin: 5px 0 0; color: var(--muted); font-size: var(--font-control); }
 .admin-panel-head { align-items: center; flex-wrap: wrap; }
+.queue-control { border-left: 3px solid var(--primary); }
+.queue-control > div { flex: 1; }
+.queue-control > .btn { flex: none; }
 .overview-grid .panel-head { padding: 0 0 14px; align-items: center; }
 .overview-grid .panel-head svg { margin-top: 0; }
 .audit-row:first-child { border-top: 0; }
@@ -2112,6 +2203,9 @@ onMounted(loadCurrent);
 .settings-actions { grid-column: 1 / -1; display: flex; justify-content: flex-end; }
 .form-stack { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; margin-top: 16px; }
 .settings-card > .form-stack { margin-top: 0; padding: var(--panel-padding); align-content: start; }
+.ai-disclosure { font-size: var(--font-control); overflow-wrap: anywhere; }
+.ai-disclosure p { margin: 0; }
+.ai-disclosure p + p { margin-top: 8px; }
 .backup-schedule-fields { align-items: start; row-gap: 7px; }
 .backup-schedule-fields .field { min-width: 0; }
 .backup-schedule-fields .input, .backup-schedule-fields .select { height: var(--control-height); min-width: 0; }
@@ -2315,7 +2409,7 @@ onMounted(loadCurrent);
   .backup-columns > div + div { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--line-soft); }
   .search-form, .inline-form { min-width: 0; flex-wrap: wrap; width: 100%; }
   .search-form .input, .inline-form .input, .inline-form .select { width: 100%; flex-basis: 100%; }
-  .inline-form .btn { width: 100%; }
+  .inline-form .btn, .queue-control > .btn { width: 100%; }
   .audit-tools { width: 100%; justify-items: stretch; }
   .audit-prune .input { width: 100%; flex-basis: 100%; }
   .dns-row { grid-template-columns: 65px 1fr 36px; }

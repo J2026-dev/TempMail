@@ -18,6 +18,7 @@ test('outbound shutdown drains delivery checkpoints and claims no additional mai
   let claims = 0;
   const query = async (sql, values = []) => {
     operations.push({ sql, values });
+    if (sql.includes('outbound_queue_paused')) return { rows: [{ value: false }] };
     if (sql.includes('SELECT q.* FROM outbound_queue')) {
       claims++;
       return { rows: [{ id: 'queue', sent_message_id: 'mail', attempts: 0, max_attempts: 5 }] };

@@ -7,6 +7,7 @@ import { query, transaction } from '../db.js';
 import { asyncRoute, sendData, ApiError, boundRequestBody, rateLimit } from '../http.js';
 import { canAccessMailbox } from '../auth.js';
 import { getSetting } from '../settings.js';
+import { reserveOutbound } from '../mail/enqueue.js';
 import { parseAddressList } from '../mail/mailer.js';
 import { audit } from '../audit.js';
 import { config } from '../config.js';
@@ -354,21 +355,12 @@ async function createOutbound(req, res, { draft = false, replyTo = null, quote =
     if (totalAttachments > MAX_ATTACHMENT_BYTES) throw new ApiError(413, `附件总大小超过 ${config.maxUploadMb}MB`, 'attachments_too_large');
   }
   const messageId = `<${crypto.randomUUID()}@${mailbox.domain}>`;
-  const dailyLimit = draft ? null : Number(await getSetting('outbound_daily_limit', 100));
   // The existing snapshot column also holds reply quotes; mode distinguishes them.
   const result = await transaction(async (client) => {
     if (draft) await lockDraftQuota(client, mailbox.id);
     if (quote) await checkReplyTarget(client, mailbox.id, quote.id);
+    const enqueue = draft ? null : await reserveOutbound(client, mailbox.id);
     const replyId = replyTo || await checkReplyTarget(client, mailbox.id, body.replyToMessageId);
-    if (!draft) {
-      const usage = await client.query(
-        `INSERT INTO outbound_usage(mailbox_id,day,sent_count) VALUES($1,CURRENT_DATE,1)
-         ON CONFLICT(mailbox_id,day) DO UPDATE SET sent_count=outbound_usage.sent_count+1
-         WHERE outbound_usage.sent_count < $2 RETURNING sent_count`,
-        [mailbox.id, dailyLimit]
-      );
-      if (!usage.rows[0]) throw new ApiError(429, '今日发信额度已用完', 'outbound_quota');
-    }
     const { rows } = await client.query(
       `INSERT INTO sent_messages(mailbox_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,text_body,html_body,status,message_id,reply_to_message_id,forward_draft)
        VALUES($1,$2,$3::jsonb,$4::jsonb,$5::jsonb,$6,$7,$8,$9,$10,$11,$12) RETURNING id,status`,
@@ -384,7 +376,7 @@ async function createOutbound(req, res, { draft = false, replyTo = null, quote =
       await client.query('INSERT INTO attachments(sent_message_id,filename,content_type,size_bytes,data) VALUES($1,$2,$3,$4,$5)', [rows[0].id, String(file.originalname || 'attachment.bin').replace(/[\r\n"\\/]/g, '_').slice(0,255), file.mimetype || 'application/octet-stream', file.size, file.buffer]);
     }
     if (draft) await checkDraftQuota(client, mailbox.id);
-    else await client.query("INSERT INTO outbound_queue(sent_message_id,status,next_attempt_at) VALUES($1,'queued',now())", [rows[0].id]);
+    else await enqueue(rows[0].id);
     return rows[0];
   });
   await audit(req, draft ? 'mail.draft' : 'mail.send', { targetType: 'sent_message', targetId: result.id, metadata: { from: fromAddress, recipients: to.length + cc.length + bcc.length } });
@@ -515,7 +507,6 @@ router.post('/:mailboxId/drafts/:sentId/send', asyncRoute(async (req, res) => {
   if (!(await canAccessMailbox(req.session, mailbox.id, 'write'))) throw new ApiError(403, '该邮箱仅可查看', 'read_only');
   if (!(await getSetting('outbound_enabled', true))) throw new ApiError(403, '发信功能已关闭', 'outbound_disabled');
   await assertMailboxCanSend(mailbox.id);
-  const dailyLimit = Number(await getSetting('outbound_daily_limit', 100));
   const { draft, recipients, messageId } = await transaction(async (client) => {
     const draft = await loadDraft(mailbox.id, req.params.sentId, client);
     await resolveAuthorizedSender(mailbox, draft.from_address, client);
@@ -524,16 +515,10 @@ router.post('/:mailboxId/drafts/:sentId/send', asyncRoute(async (req, res) => {
     if (recipients.length > 20) throw new ApiError(400, '单封邮件收件人过多', 'too_many_recipients');
     if (!draft.subject && !draft.text_body && !draft.html_body && !draft.forward_draft) throw new ApiError(400, '邮件内容不能为空', 'empty_message');
     const messageId = draft.message_id || `<${crypto.randomUUID()}@${mailbox.domain}>`;
+    const enqueue = await reserveOutbound(client, mailbox.id);
     const content = draft.forward_draft ? composeForward(draft.forward_draft, draft.text_body) : { text: draft.text_body, html: draft.html_body };
     await client.query("UPDATE sent_messages SET status='queued',message_id=$2,text_body=$3,html_body=$4,forward_draft=NULL,updated_at=now(),error=NULL WHERE id=$1", [draft.id, messageId, content.text, content.html]);
-    const usage = await client.query(
-      `INSERT INTO outbound_usage(mailbox_id,day,sent_count) VALUES($1,CURRENT_DATE,1)
-       ON CONFLICT(mailbox_id,day) DO UPDATE SET sent_count=outbound_usage.sent_count+1
-       WHERE outbound_usage.sent_count < $2 RETURNING sent_count`,
-      [mailbox.id, dailyLimit]
-    );
-    if (!usage.rows[0]) throw new ApiError(429, '今日发信额度已用完', 'outbound_quota');
-    await client.query("INSERT INTO outbound_queue(sent_message_id,status,next_attempt_at) VALUES($1,'queued',now()) ON CONFLICT(sent_message_id) DO UPDATE SET status='queued',next_attempt_at=now(),updated_at=now()", [draft.id]);
+    await enqueue(draft.id);
     return { draft, recipients, messageId };
   });
   await audit(req, 'mail.send_draft', { targetType: 'sent_message', targetId: draft.id, metadata: { recipients: recipients.length } });
@@ -552,21 +537,14 @@ router.post('/:mailboxId/sent/:sentId/resend', asyncRoute(async (req, res) => {
   if (!recipients.length) throw new ApiError(400, '原邮件没有有效收件人', 'invalid_recipient');
   const messageId = `<${crypto.randomUUID()}@${mailbox.domain}>`;
   const copy = await transaction(async (client) => {
-    const dailyLimit = Number(await getSetting('outbound_daily_limit', 100));
-    const usage = await client.query(
-      `INSERT INTO outbound_usage(mailbox_id,day,sent_count) VALUES($1,CURRENT_DATE,1)
-       ON CONFLICT(mailbox_id,day) DO UPDATE SET sent_count=outbound_usage.sent_count+1
-       WHERE outbound_usage.sent_count < $2 RETURNING sent_count`,
-      [mailbox.id, dailyLimit]
-    );
-    if (!usage.rows[0]) throw new ApiError(429, '今日发信额度已用完', 'outbound_quota');
+    const enqueue = await reserveOutbound(client, mailbox.id);
     const inserted = await client.query(
       `INSERT INTO sent_messages(mailbox_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,text_body,html_body,status,message_id,reply_to_message_id)
        VALUES($1,$2,$3::jsonb,$4::jsonb,$5::jsonb,$6,$7,$8,'queued',$9,$10) RETURNING id`,
       [mailbox.id, source.from_address, JSON.stringify(source.to_addresses), JSON.stringify(source.cc_addresses), JSON.stringify(source.bcc_addresses), source.subject, source.text_body, source.html_body, messageId, source.reply_to_message_id]
     );
     await client.query('INSERT INTO attachments(sent_message_id,filename,content_type,content_id,size_bytes,data) SELECT $1,filename,content_type,content_id,size_bytes,data FROM attachments WHERE sent_message_id=$2', [inserted.rows[0].id, source.id]);
-    await client.query("INSERT INTO outbound_queue(sent_message_id,status,next_attempt_at) VALUES($1,'queued',now())", [inserted.rows[0].id]);
+    await enqueue(inserted.rows[0].id);
     return inserted.rows[0];
   });
   await audit(req, 'mail.resend', { targetType: 'sent_message', targetId: copy.id, metadata: { sourceId: source.id } });

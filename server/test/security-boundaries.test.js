@@ -63,6 +63,7 @@ test('a queue job with a revoked sender is stopped before reading attachments or
   const calls = [];
   const query = async (sql, args) => {
     calls.push({ sql, args });
+    if (sql.includes('outbound_queue_paused')) return { rows: [{ value: false }] };
     if (sql.includes('SELECT q.*')) return { rows: claims++ ? [] : [{ id: 'job', sent_message_id: 'msg', attempts: 0, max_attempts: 3 }] };
     if (sql.includes('SELECT sm.*')) return { rows: [{ id: 'msg', mailbox_id: 'box', mailbox_address: 'box@example.test',
       from_address: 'alias@example.test', domain_status: 'active', can_send: true }] };

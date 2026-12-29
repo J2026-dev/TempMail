@@ -8,16 +8,11 @@ let activeRun;
 let stopping = false;
 let timer;
 
-export async function queueOutbound(sentMessageId) {
-  await query(
-    `INSERT INTO outbound_queue (sent_message_id, status, next_attempt_at)
-     VALUES ($1, 'queued', now()) ON CONFLICT (sent_message_id) DO NOTHING`,
-    [sentMessageId]
-  );
-}
-
 async function claimOne() {
   return transaction(async (client) => {
+    // Serialize the short claim with the admin pause, not with SMTP delivery.
+    const pause = await client.query("SELECT value FROM settings WHERE key='outbound_queue_paused' FOR SHARE");
+    if (pause.rows[0]?.value !== false) return null;
     const { rows } = await client.query(
       `SELECT q.* FROM outbound_queue q
         WHERE (q.status IN ('queued','retry') AND q.next_attempt_at <= now())

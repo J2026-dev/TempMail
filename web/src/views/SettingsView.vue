@@ -434,6 +434,9 @@ onMounted(refreshAll);
         <section v-if="activeTab === 'telegram'" class="settings-section stack">
           <div class="card settings-card telegram-hero">
             <div class="section-heading"><div><h2>Telegram 邮件助手</h2><p>一个 Telegram 账户可绑定多个邮箱，在聊天中切换当前邮箱后收信、查验证码、创建邮箱和发信。</p></div><Bot :size="25" /></div>
+            <div class="alert ai-summary-note">
+              <strong>AI 摘要仅供参考。</strong> 不要用摘要验证发件人身份，也不要据此确认付款、授权等操作。请查看原邮件，并通过可信渠道独立核实。
+            </div>
             <ul class="bot-command-grid" aria-label="常用 Bot 命令">
               <li><code>/bind</code><span>追加绑定邮箱</span></li><li><code>/address</code><span>查看全部绑定</span></li><li><code>/use #2</code><span>切换当前邮箱</span></li><li><code>/code</code><span>查看验证码</span></li><li><code>/inbox</code><span>最近邮件</span></li><li><code>/ai</code><span>AI 总结</span></li><li><code>/send</code><span>发送邮件</span></li><li><code>/unbind</code><span>解除指定绑定</span></li>
             </ul>
@@ -594,6 +597,7 @@ onMounted(refreshAll);
 .telegram-hero .section-heading { margin-bottom: 0; }
 .telegram-hero .section-heading > svg { flex: 0 0 auto; }
 .telegram-hero .section-heading p { font-size: var(--font-label); }
+.telegram-hero > .section-heading + .ai-summary-note { margin-bottom: 0; font-size: var(--font-control); }
 .bot-command-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 0; padding: 0; list-style: none; }
 .bot-command-grid li { display: grid; gap: 2px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); color: var(--ink-soft); font-size: var(--font-control); }
 .bot-command-grid code { color: var(--primary); font-weight: 700; overflow-wrap: anywhere; }

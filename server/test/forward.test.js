@@ -58,6 +58,8 @@ for (const mode of ['forward', 'reply']) {
       attachments: [{ id: attachment, size_bytes: 10, content_id: 'newsletter@example.net' }, { id: message, size_bytes: 20 }] };
     let saved;
     let queued;
+    let atSiteLimit = false;
+    let tasks = 0;
     const query = async (sql, values = []) => {
       if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(sql) || sql.includes('INSERT INTO audit_logs')) return {};
       if (sql.includes('FROM aliases')) return { rows: [] };
@@ -66,7 +68,7 @@ for (const mode of ['forward', 'reply']) {
       if (sql.startsWith('SELECT count(*) AS drafts')) { assert.deepEqual(values, [mailbox]); return { rows: [{ drafts: 1, bytes: 100 }] }; }
       if (sql.includes('LEFT JOIN mailbox_members')) return { rows: [{ id: mailbox, owner_user_id: 'owner', domain_status: 'active' }] };
       if (sql.includes('SELECT m.*,d.name AS domain')) return { rows: [{ id: mailbox, address, domain: 'example.net' }] };
-      if (sql.includes('FROM settings')) return { rows: [] };
+      if (sql.includes('FROM settings')) return { rows: sql.includes('SELECT key') ? [{ key: 'outbound_site_daily_limit', value: 2 }] : [] };
       if (sql.includes('SELECT m.id,m.from_address,m.subject')) {
         assert.deepEqual(values, [message, mailbox]);
         return { rows: [snapshot] };
@@ -90,7 +92,11 @@ for (const mode of ['forward', 'reply']) {
       if (sql.includes('FROM mailboxes') && sql.includes('d.status')) return { rows: [{ can_send: true, domain_status: 'active' }] };
       if (sql.includes('INSERT INTO outbound_usage')) return { rows: [{ sent_count: 1 }] };
       if (sql.includes("SET status='queued',message_id=")) { queued = values; return {}; }
-      if (sql.includes('INSERT INTO outbound_queue')) return {};
+      if (sql.includes('INSERT INTO outbound_site_usage')) {
+        assert.deepEqual(values, [2]);
+        return { rows: atSiteLimit ? [] : [{ sent_count: tasks + 1 }] };
+      }
+      if (sql.includes('INSERT INTO outbound_queue')) { tasks++; return {}; }
       throw new Error(`Unexpected SQL: ${sql}`);
     };
     t.mock.method(pool, 'query', query);
@@ -105,6 +111,11 @@ for (const mode of ['forward', 'reply']) {
       method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body)
     });
     const noteField = mode === 'reply' ? 'replyNote' : 'forwardNote';
+    atSiteLimit = true;
+    const limited = await request('/' + mode + '/' + message, 'POST', { to: 'reader@example.net', [noteField]: 'Direct <reply>' });
+    assert.equal(limited.status, 429);
+    assert.equal(tasks, 0);
+    atSiteLimit = false;
     const direct = await request('/' + mode + '/' + message, 'POST', { to: 'reader@example.net', [noteField]: 'Direct <reply>', html: '<p>untrusted override</p>' });
     assert.equal(direct.status, 201, await direct.text());
     assert.equal(saved.forward_draft, null);
@@ -140,6 +151,7 @@ for (const mode of ['forward', 'reply']) {
       }
     }
     assert.equal(queued[0], sent);
+    assert.equal(tasks, 2, 'direct send and draft submission each enqueue once');
     assert.match(queued[2], /^Updated note[\s\S]+Original plain$/);
     assert.match(queued[3], /^<p>Updated note<\/p>[\s\S]+cid:newsletter@example.net/);
     assert.equal(queued[2].split('Original plain').length, 2);

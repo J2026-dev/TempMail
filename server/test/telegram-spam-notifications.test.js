@@ -1,22 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { pool } from '../src/db.js';
+import { encryptSecret } from '../src/security.js';
 import { TelegramService } from '../src/telegram.js';
 
 for (const folder of ['inbox', 'spam']) {
   test(`Telegram sends ${folder} mail to linked and global chats with stored risk metadata`, async t => {
     const item = { id: 'message-id', mailboxId: 'mailbox-id', folder };
-    const settings = { telegram_enabled: true, telegram_global_chat_id: 'global-chat',
-      telegram_auto_summarize_long_mail: false, telegram_forward_remote_images: false, ai_enabled: false };
+    const token = '123:test-only';
+    const settings = { telegram_enabled: [true, 'rev-1'], telegram_token_enc: [encryptSecret(token), 'rev-1'],
+      telegram_global_chat_id: ['global-chat', 'rev-1'] };
     let loadedMessage = false;
     t.mock.method(pool, 'query', async (sql, args) => {
-      if (sql.includes('SELECT 1 FROM mailboxes')) return { rows: [{}] };
       if (sql.includes('FROM telegram_links')) {
         assert.deepEqual(args, [item.mailboxId]);
-        assert.match(sql, /notify_enabled=true/);
-        return { rows: [{ telegram_user_id: 'linked-chat' }, { telegram_user_id: 'global-chat' }] };
+        assert.match(sql, /l\.verified_binding AND l\.notify_enabled=true/);
+        assert.match(sql, /FROM settings/);
+        return { rows: [{ links: [['linked-chat', 'link-1', 'rev-1'], ['global-chat', 'link-2', 'rev-1']], settings }] };
       }
-      if (sql.includes('FROM settings')) return { rows: Object.entries(settings).map(([key, value]) => ({ key, value })) };
       assert.match(sql, /FROM messages msg JOIN mailboxes/);
       assert.match(sql, /msg.folder,msg.security_tags,msg.spam_score/);
       assert.deepEqual(args, [item.id, item.mailboxId]);
@@ -26,7 +27,7 @@ for (const folder of ['inbox', 'spam']) {
         from_name: 'Sender', address: 'inbox@example.net', text_body: 'Please review this message.', html_body: '' }] };
     });
     const bot = new TelegramService();
-    bot.token = 'test-only-token';
+    bot.token = token;
     const sent = [];
     t.mock.method(bot, 'api', async (method, payload) => {
       assert.equal(method, 'sendMessage');
@@ -54,7 +55,11 @@ for (const folder of ['inbox', 'spam']) {
         assert.doesNotMatch(message.text, /垃圾邮件|风险标签/);
       }
     }
-    assert.deepEqual(imageJobs, [{ messageId: item.id, mailboxId: item.mailboxId,
-      targets: [['linked-chat', 1], ['global-chat', 2]], urls: [] }]);
+    assert.equal(imageJobs.length, 1);
+    const [job] = imageJobs;
+    assert.equal(job.messageId, item.id);
+    assert.equal(job.mailboxId, item.mailboxId);
+    assert.deepEqual(job.urls, []);
+    assert.deepEqual(job.targets.map(({ chatId, replyTo }) => [chatId, replyTo]), [['linked-chat', 1], ['global-chat', 2]]);
   });
 }

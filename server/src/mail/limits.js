@@ -2,7 +2,8 @@ import { getSetting } from '../settings.js';
 import { ApiError } from '../http.js';
 import { config } from '../config.js';
 export const MIB = 1024 * 1024;
-export const SMTP_HARD_BYTES = Math.min(100, Math.max(1, Number.parseInt(process.env.SMTP_MAX_MESSAGE_MB, 10) || 25)) * MIB;
+const ceilingMb = Number.parseInt(process.env.SMTP_MAX_MESSAGE_MB, 10);
+export const SMTP_HARD_BYTES = Math.min(100, Math.max(1, Number.isFinite(ceilingMb) ? ceilingMb : 25)) * MIB;
 export async function effectiveMessageBytes() {
   const configured = Number(await getSetting('max_message_size_mb', 15));
   return Math.min(SMTP_HARD_BYTES, (Number.isInteger(configured) && configured >= 1 && configured <= 100 ? configured : 15) * MIB);

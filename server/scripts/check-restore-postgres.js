@@ -1,8 +1,8 @@
-// Standalone H-01 acceptance check. Never take a database URL, cluster path,
+// Standalone H-01 and outbound checks. Never take a database URL, cluster path,
 // credentials, or restore input from the caller. No TCP listener or real dump.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import pg from 'pg';
 
@@ -120,6 +120,79 @@ async function verify(pool) {
   await (await gate({ exclusive: true })).release();
 }
 
+async function verifyOutbound(pool) {
+  const { reserveOutbound } = await import('../src/mail/enqueue.js');
+  const migration = readFileSync(new URL('../../db/006_outbound_controls.sql', import.meta.url), 'utf8');
+  await pool.query(`
+    CREATE TABLE settings (key text PRIMARY KEY, value jsonb NOT NULL);
+    CREATE TABLE outbound_usage (mailbox_id text, day date, sent_count integer NOT NULL,
+      PRIMARY KEY (mailbox_id, day));
+    CREATE TABLE outbound_queue (sent_message_id text PRIMARY KEY, status text NOT NULL,
+      next_attempt_at timestamptz NOT NULL);
+    INSERT INTO settings VALUES ('outbound_enabled', 'true'), ('outbound_daily_limit', '10');
+    INSERT INTO outbound_usage VALUES ('a', CURRENT_DATE, 2), ('b', CURRENT_DATE, 3),
+      ('a', CURRENT_DATE - 1, 50);
+  `);
+  const state = async () => (await pool.query(`
+    SELECT (SELECT sent_count FROM outbound_site_usage WHERE day = CURRENT_DATE) AS site,
+      (SELECT jsonb_object_agg(mailbox_id, sent_count) FROM outbound_usage WHERE day = CURRENT_DATE) AS usage,
+      (SELECT jsonb_object_agg(sent_message_id, status) FROM outbound_queue) AS queue
+  `)).rows[0];
+  await pool.query(migration);
+  assert.deepEqual(await state(), { site: '5', usage: { a: 2, b: 3 }, queue: null });
+  assert.deepEqual((await pool.query(`SELECT key, value FROM settings WHERE key IN
+    ('outbound_site_daily_limit', 'outbound_queue_paused') ORDER BY key`)).rows, [
+    { key: 'outbound_queue_paused', value: false }, { key: 'outbound_site_daily_limit', value: 0 }
+  ]);
+
+  // Replaying the upgrade after mailbox deletion must not refund usage or reset the cap.
+  await pool.query(`DELETE FROM outbound_usage WHERE mailbox_id = 'b';
+    UPDATE settings SET value = '6' WHERE key = 'outbound_site_daily_limit'`);
+  await pool.query(migration);
+  assert.deepEqual(await state(), { site: '5', usage: { a: 2 }, queue: null });
+
+  async function submit(client, mailbox, message) {
+    await client.query('BEGIN');
+    try {
+      const enqueue = await reserveOutbound(client, mailbox);
+      await enqueue(message);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    }
+  }
+
+  // Pre-connect every contender so the first request cannot win during pool startup.
+  const mailboxes = ['c', 'd', 'e', 'f'];
+  const clients = [];
+  try {
+    for (let i = 0; i < mailboxes.length; i++) clients.push(await pool.connect());
+    const results = await Promise.allSettled(mailboxes.map((id, i) => submit(clients[i], id, `msg-${id}`)));
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        assert.equal(result.reason.code, 'outbound_site_quota');
+        assert.equal(result.reason.status, 429);
+      }
+    }
+    const winners = mailboxes.filter((_, i) => results[i].status === 'fulfilled');
+    assert.equal(winners.length, 1);
+    const [winner] = winners;
+    const queue = { [`msg-${winner}`]: 'queued' };
+    const committed = { site: '6', usage: { a: 2, [winner]: 1 }, queue };
+    assert.deepEqual(await state(), committed);
+
+    // A duplicate queue key fails after both reservations. Neither increment may survive.
+    await pool.query("UPDATE settings SET value = '0' WHERE key = 'outbound_site_daily_limit'");
+    await assert.rejects(submit(clients[0], 'a', `msg-${winner}`), { code: '23505', constraint: 'outbound_queue_pkey' });
+    assert.deepEqual(await state(), committed);
+    await submit(clients[0], 'a', 'unlimited');
+    assert.deepEqual(await state(), { site: '7', usage: { a: 3, [winner]: 1 }, queue: { ...queue, unlimited: 'queued' } });
+  } finally {
+    for (const client of clients) client.release(true);
+  }
+}
+
 let started = false;
 try {
   run('initdb', ['-D', data, '-U', 'bootstrap', '--no-locale', '--encoding=UTF8', '--auth-host=reject', '--auth-local=trust']);
@@ -131,11 +204,18 @@ try {
   assert.equal(admin('SHOW listen_addresses'), '');
   admin('CREATE ROLE fixture LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE');
   admin('CREATE DATABASE fixture OWNER fixture');
-  const pool = new pg.Pool({ host: root, port: 5432, database: 'fixture', user: 'fixture', ssl: false,
+  const fixturePool = database => new pg.Pool({ host: root, port: 5432, database, user: 'fixture', ssl: false,
     connectionTimeoutMillis: 5000, statement_timeout: 10000, allowExitOnIdle: true });
+  const pool = fixturePool('fixture');
   try { await verify(pool); }
   finally { await pool.end(); }
   console.log('H-01 disposable PostgreSQL checks passed:', admin('SHOW server_version'));
+
+  admin('CREATE DATABASE outbound_fixture OWNER fixture');
+  const outbound = fixturePool('outbound_fixture');
+  try { await verifyOutbound(outbound); }
+  finally { await outbound.end(); }
+  console.log('Outbound disposable PostgreSQL checks passed');
 } finally {
   if (started || existsSync(join(data, 'postmaster.pid'))) run('pg_ctl', ['-D', data, '-m', 'fast', '-w', '-t', '25', 'stop']);
   rmSync(root, { recursive: true, force: true });

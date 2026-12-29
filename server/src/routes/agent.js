@@ -5,6 +5,7 @@ import { query, transaction } from '../db.js';
 import { asyncRoute, sendData, ApiError, boundRequestBody } from '../http.js';
 import { getSetting } from '../settings.js';
 import { agentAuth, requireScope } from '../middleware/agent-auth.js';
+import { reserveOutbound } from '../mail/enqueue.js';
 import { parseAddressList } from '../mail/mailer.js';
 import { audit } from '../audit.js';
 import { assertMailboxCanSend, agentScopeMailboxPermission, mailboxPermissionAllows, resolveAuthorizedSender } from '../mailbox-permissions.js';
@@ -206,15 +207,8 @@ router.post('/send', requireScope('send'), limitAgentSends, sendJson, asyncRoute
   }
   const messageId = `<${crypto.randomUUID()}@${mailbox.domain}>`;
   const html = sanitizeOutboundHtml(input.html);
-  const dailyLimit = Number(await getSetting('outbound_daily_limit', 100));
   const result = await transaction(async (client) => {
-    const usage = await client.query(
-      `INSERT INTO outbound_usage(mailbox_id,day,sent_count) VALUES($1,CURRENT_DATE,1)
-       ON CONFLICT(mailbox_id,day) DO UPDATE SET sent_count=outbound_usage.sent_count+1
-       WHERE outbound_usage.sent_count < $2 RETURNING sent_count`,
-      [mailbox.id, dailyLimit]
-    );
-    if (!usage.rows[0]) throw new ApiError(429, '今日发信额度已用完', 'outbound_quota');
+    const enqueue = await reserveOutbound(client, mailbox.id);
     const inserted = await client.query(
       `INSERT INTO sent_messages(mailbox_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,text_body,html_body,status,message_id)
        VALUES($1,$2,$3::jsonb,$4::jsonb,$5::jsonb,$6,$7,$8,'queued',$9) RETURNING id`,
@@ -223,7 +217,7 @@ router.post('/send', requireScope('send'), limitAgentSends, sendJson, asyncRoute
     for (const file of files) {
       await client.query('INSERT INTO attachments(sent_message_id,filename,content_type,size_bytes,data) VALUES($1,$2,$3,$4,$5)', [inserted.rows[0].id, file.filename, file.contentType, file.data.length, file.data]);
     }
-    await client.query("INSERT INTO outbound_queue(sent_message_id,status,next_attempt_at) VALUES($1,'queued',now())", [inserted.rows[0].id]);
+    await enqueue(inserted.rows[0].id);
     return inserted.rows[0];
   });
   await audit(req, 'agent.mail.send', { targetType: 'sent_message', targetId: result.id, metadata: { mailbox: mailbox.address, recipients: to.length + cc.length + bcc.length } });

@@ -35,13 +35,8 @@ jobs:
       - name: Run tests
         run: npm test
 
-      - name: Check restoration lifecycle in a disposable PostgreSQL cluster
-        run: |
-          if command -v pg_config >/dev/null && test -x "$(pg_config --bindir)/initdb"; then
-            node server/scripts/check-restore-postgres.js
-          else
-            echo '::warning::PostgreSQL server tools unavailable; real restore guard checks not run.'
-          fi
+      - name: Check restore lifecycle and outbound quotas in disposable PostgreSQL
+        run: node server/scripts/check-restore-postgres.js
 
       - name: Check server modules
         run: npm run check:modules

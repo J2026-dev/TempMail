@@ -839,7 +839,17 @@ router.get('/queue', asyncRoute(async (req, res) => {
     params
   );
   const total = await pageTotal(rows, input.page, 'outbound_queue q JOIN sent_messages sm ON sm.id=q.sent_message_id', where, params);
-  sendData(res, { items: rows, total, page: input.page });
+  const paused = await getSetting('outbound_queue_paused', true) !== false;
+  sendData(res, { items: rows, total, page: input.page, paused });
+}));
+
+router.patch('/queue/pause', asyncRoute(async (req, res) => {
+  const { paused } = z.object({ paused: z.boolean() }).strict().parse(req.body);
+  await transaction(async client => {
+    await setSetting('outbound_queue_paused', paused, client.query.bind(client));
+    await audit(req, 'admin.queue.pause', { targetType: 'outbound_queue', metadata: { paused } }, client);
+  });
+  sendData(res, { paused });
 }));
 
 router.post('/queue/:id/retry', asyncRoute(async (req, res) => {
@@ -918,7 +928,7 @@ router.delete('/audit/older', asyncRoute(async (req, res) => {
 
 const settingKeys = [
   'app_name', 'registration_enabled', 'anonymous_mailbox_enabled', 'temp_mailbox_ttl_hours',
-  'max_mailbox_per_user', 'max_message_size_mb', 'outbound_enabled', 'outbound_daily_limit',
+  'max_mailbox_per_user', 'max_message_size_mb', 'outbound_enabled', 'outbound_daily_limit', 'outbound_site_daily_limit',
   'default_mailbox_can_send', 'default_mailbox_can_receive', 'mail_auto_load_remote_images',
   'telegram_enabled', 'telegram_global_chat_id', 'telegram_privileged_user_ids', 'telegram_auto_summarize_long_mail', 'telegram_forward_remote_images',
   'telegram_default_mailbox_mode', 'telegram_default_ttl_hours', 'backup_enabled', 'backup_encryption_enabled',
@@ -997,6 +1007,7 @@ router.patch('/settings', asyncRoute(async (req, res) => {
     max_mailbox_per_user: z.coerce.number().int().min(1).max(100).optional(),
     max_message_size_mb: z.coerce.number().int().min(1).max(100).optional(),
     outbound_enabled: z.boolean().optional(),
+    outbound_site_daily_limit: z.number().int().min(0).max(10000000).optional(),
     outbound_daily_limit: z.coerce.number().int().min(1).max(10000).optional(),
     default_mailbox_can_send: z.boolean().optional(),
     default_mailbox_can_receive: z.boolean().optional(),

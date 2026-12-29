@@ -320,6 +320,7 @@ test('Telegram asks AI only for long mail, uses cleaned HTML, and falls back to 
   assert.equal(calls, 1);
   assert.match(summary, /验证码：<code>123456<\/code>/);
   assert.match(summary, /<b>AI 摘要<\/b>\n账单 &amp; 重点/);
+  assert.match(summary, /AI 摘要仅供参考，请勿据此确认身份、付款或授权/);
   assert.doesNotMatch(summary, /HTML 开头/);
   const fallback = await prepareTelegramMailNotification(item, { summarize: () => { throw Error('timeout'); } });
   assert.equal(fallback, buildTelegramNewMailMessages(item)[0]);
