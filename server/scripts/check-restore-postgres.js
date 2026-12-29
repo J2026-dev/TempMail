@@ -88,8 +88,14 @@ async function verify(pool) {
   try {
     await assert.rejects(recovery.markComplete(), blocked);
     const generation = await recovery.markPending();
-    assert.throws(() => restore('1'), error => error.status === 3 && /Stale restore generation/.test(error.stderr));
+    // psql may report a failed --command as 1, unlike a script error under
+    // ON_ERROR_STOP (3). Require the specific fence error and unchanged data.
+    assert.throws(() => restore('1'), error => [1, 3].includes(error.status)
+      && /^ERROR:\s+Stale restore generation\s*$/m.test(error.stderr));
+    assert.deepEqual(await state(), { generation: '2', pending: true });
+    assert.equal((await pool.query('SELECT * FROM marker')).rowCount, 1);
     restore(generation);
+    assert.equal((await pool.query('SELECT * FROM marker')).rowCount, 2);
     const cleanupClient = await pool.connect();
     try {
       await cleanupClient.query('BEGIN');

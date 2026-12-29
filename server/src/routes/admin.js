@@ -1040,7 +1040,7 @@ router.patch('/settings', asyncRoute(async (req, res) => {
   }
   if (input.webdav_url !== undefined) {
     if (input.webdav_url) {
-      const allowHttp = input.webdav_allow_http ?? Boolean(await getSetting('webdav_allow_http', false));
+      const allowHttp = input.webdav_allow_http ?? (await getSetting('webdav_allow_http', false) === true);
       await isPublicUrl(input.webdav_url, { allowHttp });
       values.webdav_url = input.webdav_url.replace(/\/$/, '');
     } else values.webdav_url = '';
@@ -1183,6 +1183,7 @@ router.post('/telegram/take-over', asyncRoute(async (req, res) => {
 
 router.post('/webdav/test', asyncRoute(async (req, res) => {
   const input = z.object({
+    allowHttp: z.boolean().optional(),
     url: z.string().max(500).optional(),
     username: z.string().max(200).optional(),
     password: z.string().max(500).optional()
@@ -1198,7 +1199,7 @@ router.post('/webdav/test', asyncRoute(async (req, res) => {
       url: rawUrl,
       username,
       password,
-      allowHttp: Boolean(stored.webdav_allow_http)
+      allowHttp: stored.webdav_allow_http === true && input.allowHttp !== false
     });
     sendData(res, result);
   } catch (error) {

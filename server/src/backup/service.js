@@ -663,7 +663,7 @@ export async function resolvePublicUrl(raw, { allowHttp = false, signal = AbortS
   let url;
   try { url = new URL(raw); } catch { throw new Error('WebDAV URL 无效'); }
   if (!['http:', 'https:'].includes(url.protocol)) throw new Error('WebDAV 仅支持 HTTP/HTTPS');
-  if (url.protocol !== 'https:' && !(allowHttp && process.env.WEBDAV_ALLOW_INSECURE_HTTP === '1')) {
+  if (url.protocol !== 'https:' && !(allowHttp === true && process.env.WEBDAV_ALLOW_INSECURE_HTTP === '1')) {
     throw new Error('WebDAV 必须使用 HTTPS；明文 HTTP 需要部署环境与后台同时明确允许');
   }
   if (url.username || url.password) throw new Error('WebDAV URL 不允许包含账号密码');
@@ -681,7 +681,7 @@ export async function resolvePublicUrl(raw, { allowHttp = false, signal = AbortS
     catch { throw new Error('WebDAV 地址不允许指向内网或保留地址'); }
   }
   const selected = addresses.find((item) => item.family === 4 || net.isIPv4(item.address)) || addresses[0];
-  return { url, address: selected.address, family: selected.family || net.isIP(selected.address) };
+  return { url, hostname, address: selected.address, family: selected.family || net.isIP(selected.address) };
 }
 
 export async function isPublicUrl(raw, options = {}) {
@@ -693,7 +693,7 @@ async function pinnedRequest(rawUrl, {
 } = {}) {
   const requestTimeout = AbortSignal.timeout(timeout);
   const signal = deadline ? AbortSignal.any([deadline, requestTimeout]) : requestTimeout;
-  const { url, address, family } = await resolvePublicUrl(rawUrl, { allowHttp, signal });
+  const { url, hostname, address, family } = await resolvePublicUrl(rawUrl, { allowHttp, signal });
   signal.throwIfAborted();
   const transport = url.protocol === 'https:' ? https : http;
   const requestHeaders = { host: url.host, ...headers };
@@ -710,7 +710,8 @@ async function pinnedRequest(rawUrl, {
       method,
       path: `${url.pathname}${url.search}`,
       headers: requestHeaders,
-      servername: net.isIP(url.hostname) ? undefined : url.hostname,
+      servername: net.isIP(hostname) ? undefined : hostname,
+      minVersion: 'TLSv1.2',
       rejectUnauthorized: true
     }, (response) => resolve({ response, url, address }));
     request.setTimeout(timeout, () => request.destroy(new Error('WebDAV 请求超时')));
@@ -766,8 +767,8 @@ async function webdavConfig(signal = AbortSignal.timeout(WEBDAV_OPERATION_MS)) {
   const { webdav_url: url, webdav_username: username = '', webdav_password_enc: passwordEnc, webdav_allow_http: allowHttp } =
     await getSettings(['webdav_url', 'webdav_username', 'webdav_password_enc', 'webdav_allow_http']);
   if (!url) throw new Error('尚未配置 WebDAV');
-  const resolved = await resolvePublicUrl(url, { allowHttp: Boolean(allowHttp), signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]) });
-  return { base: resolved.url, username, password: decryptSecret(passwordEnc), allowHttp: Boolean(allowHttp), signal };
+  const resolved = await resolvePublicUrl(url, { allowHttp: allowHttp === true, signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]) });
+  return { base: resolved.url, username, password: decryptSecret(passwordEnc), allowHttp: allowHttp === true, signal };
 }
 
 function basicAuth(username, password) {

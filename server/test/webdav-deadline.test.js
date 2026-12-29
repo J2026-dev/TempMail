@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pool } from '../src/db.js';
 import { config } from '../src/config.js';
-import { createBackup, deleteBackups, resolvePublicUrl } from '../src/backup/service.js';
+import { createBackup, deleteBackups, resolvePublicUrl, testWebdavConnection, listRemoteBackups } from '../src/backup/service.js';
 
 const names = ['tempmail-20261201T120000Z.tmbackup', 'tempmail-20261202T120000Z.tmbackup'];
 const file = '<response><propstat><prop><resourcetype/></prop><status>HTTP/1.1 200 OK</status></propstat></response>';
@@ -135,4 +135,45 @@ test('R-02 failed WebDAV upload bounds compensation and only removes confirmed f
   const backup = await createBackup({ destination: 'webdav' });
   assert.deepEqual(requests.slice(5), ['PUT archive', 'PUT manifest']);
   assert.deepEqual((await readdir(root)).sort(), [backup.filename, backup.filename + '.json']);
+});
+
+test('WebDAV HTTP compatibility requires an explicit boolean plus the deployment opt-in', async t => {
+  const old = process.env.WEBDAV_ALLOW_INSECURE_HTTP;
+  t.after(() => {
+    if (old == null) delete process.env.WEBDAV_ALLOW_INSECURE_HTTP;
+    else process.env.WEBDAV_ALLOW_INSECURE_HTTP = old;
+  });
+  const url = 'http://93.184.216.34/dav';
+  process.env.WEBDAV_ALLOW_INSECURE_HTTP = '0';
+  await assert.rejects(resolvePublicUrl(url, { allowHttp: true }), /HTTPS/);
+  process.env.WEBDAV_ALLOW_INSECURE_HTTP = '1';
+  for (const allowHttp of [false, 'false', '1', 1, {}, null]) {
+    await assert.rejects(resolvePublicUrl(url, { allowHttp }), /HTTPS/);
+  }
+  assert.equal((await resolvePublicUrl(url, { allowHttp: true })).url.protocol, 'http:');
+  t.mock.method(pool, 'query', async () => ({ rows: [
+    { key: 'webdav_url', value: url }, { key: 'webdav_allow_http', value: 'false' }
+  ] }));
+  const request = t.mock.method(http, 'request', () => { throw new Error('unexpected request'); });
+  await listRemoteBackups();
+  assert.equal(request.mock.callCount(), 0);
+});
+
+test('WebDAV keeps the DNS name for certificate verification when connecting by address', async t => {
+  t.mock.method(dns, 'lookup', async () => [{ address: '93.184.216.34', family: 4 }]);
+  const options = [];
+  t.mock.method(https, 'request', opts => {
+    options.push(opts);
+    throw new Error('stop before network');
+  });
+  for (const host of ['fixture.test.', '[2606:4700:4700::1111]']) {
+    await assert.rejects(testWebdavConnection({ url: `https://${host}/dav`, username: '', password: '' }), /stop before network/);
+  }
+  assert.equal(options[0].hostname, '93.184.216.34');
+  assert.equal(options[0].servername, 'fixture.test');
+  assert.equal(options[1].servername, undefined);
+  for (const item of options) {
+    assert.equal(item.rejectUnauthorized, true);
+    assert.equal(item.minVersion, 'TLSv1.2');
+  }
 });

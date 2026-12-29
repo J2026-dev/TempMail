@@ -269,7 +269,7 @@ function hydrateSettings(data) {
     localRetentionDays: values.backup_local_retention_days ?? 0,
     webdavUrl: data?.secrets?.webdavUrl || '',
     webdavUsername: data?.secrets?.webdavUsername || '',
-    webdavPassword: '', webdavAllowHttp: Boolean(values.webdav_allow_http),
+    webdavPassword: '', webdavAllowHttp: values.webdav_allow_http === true,
     backupPassword: '',
     webdavPasswordConfigured: Boolean(data?.secrets?.webdavPasswordConfigured),
     backupPasswordConfigured: Boolean(data?.secrets?.backupPasswordConfigured)
@@ -981,7 +981,7 @@ async function saveBackupSettings() {
 async function testWebdav() {
   busy.value = 'webdav-test';
   try {
-    const body = { url: backupForm.webdavUrl.trim(), username: backupForm.webdavUsername };
+    const body = { url: backupForm.webdavUrl.trim(), username: backupForm.webdavUsername, allowHttp: backupForm.webdavAllowHttp };
     if (backupForm.webdavPassword) body.password = backupForm.webdavPassword;
     const result = await api('/api/admin/webdav/test', { method: 'POST', body });
     toast(`WebDAV 连接成功（HTTP ${result.status}）`);
@@ -1635,7 +1635,7 @@ onMounted(loadCurrent);
               <label class="field"><span>WebDAV 目录 URL</span><input v-model.trim="backupForm.webdavUrl" class="input mono" type="url" placeholder="https://dav.example.com/tempmail/"><small>仅允许公网地址；默认要求 HTTPS，且不允许重定向。</small></label>
               <div class="form-grid"><label class="field"><span>用户名</span><input v-model.trim="backupForm.webdavUsername" class="input" autocomplete="username"></label><label class="field"><span>密码 <span v-if="backupForm.webdavPasswordConfigured" class="pill green">已配置</span></span><input v-model="backupForm.webdavPassword" class="input" type="password" autocomplete="new-password" placeholder="留空则保持现有密码"></label></div>
               <label class="field"><span>WebDAV 保留天数</span><input v-model.number="backupForm.retentionDays" class="input" type="number" min="1" max="365" required><small>定时备份目标设为 WebDAV 时，在成功备份后清理过期远端副本。</small></label>
-              <label class="toggle-row"><span><strong>兼容明文 HTTP（不推荐）</strong><small>需要部署环境同时开启 WEBDAV_ALLOW_INSECURE_HTTP=1。HTTP 不保护账号密码或备份传输，请优先使用 HTTPS。</small></span><input v-model="backupForm.webdavAllowHttp" type="checkbox" class="switch"></label>
+              <label class="toggle-row"><span><strong>兼容明文 HTTP（不推荐）</strong><small>需先保存此开关，且部署环境同时开启 WEBDAV_ALLOW_INSECURE_HTTP=1。HTTP 不保护账号密码或备份传输，请优先使用 HTTPS。</small></span><input v-model="backupForm.webdavAllowHttp" type="checkbox" class="switch"></label>
               <div class="actions"><button class="btn primary" type="submit" :disabled="busy === 'backup-settings'"><LoaderCircle v-if="busy === 'backup-settings'" class="spin" :size="15" /><ShieldCheck v-else :size="15" />保存备份设置</button><button class="btn" type="button" :disabled="busy === 'webdav-test'" @click="testWebdav"><LoaderCircle v-if="busy === 'webdav-test'" class="spin" :size="15" /><Cloud v-else :size="15" />测试 WebDAV</button></div>
             </div>
           </section>

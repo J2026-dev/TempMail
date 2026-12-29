@@ -27,14 +27,10 @@ export function parseAddressList(value) {
   return unique;
 }
 
-async function resolvePublicAddress(host) {
-  if (net.isIP(host)) {
-    if (isBlockedIp(host)) throw new Error('目标邮件服务器地址不允许投递');
-    return host;
-  }
+async function resolvePublicAddresses(host) {
   const addresses = await dns.lookup(host, { all: true, verbatim: true });
   if (!addresses.length || addresses.some((item) => isBlockedIp(item.address))) throw new Error('目标邮件服务器解析到受限地址');
-  return addresses[0].address;
+  return [...new Set(addresses.map(item => item.address))];
 }
 
 async function boundedLookup(lookup, signal) {
@@ -52,20 +48,32 @@ export async function resolveMailExchangers(domain, signal = AbortSignal.timeout
   if (!name || net.isIP(name) || BLOCKED_SUFFIXES.some((suffix) => name.endsWith(suffix)) || name === 'localhost') {
     throw new Error('目标邮件域名不允许投递');
   }
+  signal.throwIfAborted();
   let records = [];
   try { records = await boundedLookup(dns.resolveMx(name), signal); }
-  catch (error) { if (error.code !== 'ENOTFOUND' && error.code !== 'ENODATA') throw error; }
+  catch (error) { if (error.code !== 'ENODATA') throw error; }
   let hosts;
   if (records.length) {
-    hosts = records.sort((a, b) => a.priority - b.priority).map((row) => row.exchange.replace(/\.$/, '')).filter((host) => host && !net.isIP(host));
+    hosts = records.sort((a, b) => a.priority - b.priority).map((row) => row.exchange.toLowerCase().replace(/\.$/, '')).filter((host) => host && !net.isIP(host));
   } else {
     hosts = [name];
   }
   if (!hosts.length) throw new Error('收件域名没有可用的 MX 记录');
+  // A broken backup MX must not cancel an otherwise usable route. Keep the
+  // existing ten-target budget and reserve one attempt for each valid host.
+  const candidates = [...new Set(hosts)].slice(0, 10);
+  signal.throwIfAborted();
+  const results = await boundedLookup(Promise.allSettled(candidates.map(resolvePublicAddresses)), signal);
+  signal.throwIfAborted();
+  const usable = results.filter(item => item.status === 'fulfilled').length;
+  if (!usable) throw results[0].reason;
+  let extra = 10 - usable;
   const resolved = [];
-  for (const host of hosts.slice(0, 10)) {
-    signal.throwIfAborted();
-    resolved.push({ host, address: await boundedLookup(resolvePublicAddress(host), signal) });
+  for (const [i, item] of results.entries()) {
+    if (item.status !== 'fulfilled') continue;
+    const addresses = item.value.slice(0, 1 + extra);
+    extra -= addresses.length - 1;
+    for (const address of addresses) resolved.push({ host: candidates[i], address });
   }
   return resolved;
 }
@@ -169,14 +177,16 @@ export async function deliverMessage({
           const transporter = nodemailer.createTransport({
             host: target.address,
             port: 25,
-            secure: false,
+            secure: false, // Port 25 starts with EHLO, then must upgrade before MAIL FROM.
+            requireTLS: true,
+            opportunisticTLS: false,
             name: config.smtpHostname || (config.mailDomain ? `mail.${config.mailDomain}` : config.defaultDomain) || 'tempmail.local',
             connectionTimeout: 10000,
             greetingTimeout: 10000,
             socketTimeout: 30000,
             disableFileAccess: true,
             disableUrlAccess: true,
-            tls: { servername: target.host, rejectUnauthorized: config.smtpTlsRejectUnauthorized }
+            tls: { servername: target.host, rejectUnauthorized: true, minVersion: 'TLSv1.2' }
           });
           info = await transporter.sendMail({
             signal,

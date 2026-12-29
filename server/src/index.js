@@ -183,9 +183,8 @@ function smtpTlsSignature() {
   return signature;
 }
 
-function startSmtpTlsWatcher() {
+function startSmtpTlsWatcher(loaded) {
   if (!config.smtpTlsKeyPath || !config.smtpTlsCertPath) return;
-  const loaded = smtpTlsSignature();
   smtpTlsWatchTimer = setInterval(() => {
     const current = smtpTlsSignature();
     if (!current.key || !current.cert) return;
@@ -213,6 +212,9 @@ async function start() {
     httpServer.listen(config.port, '0.0.0.0', resolve);
   });
 
+  // Snapshot before reading the pair, not after starting the workers: a
+  // certificate synced during startup must still trigger a reload.
+  const initialTls = smtpTlsSignature();
   smtpServer = createSmtpServer();
   await new Promise((resolve, reject) => {
     smtpServer.once('error', reject);
@@ -223,7 +225,7 @@ async function start() {
   startSessionMaintenance();
   await startBackupScheduler();
   telegram.start();
-  startSmtpTlsWatcher();
+  startSmtpTlsWatcher(initialTls);
   console.log(`[http] listening on :${config.port}`);
   console.log(`[smtp] listening on ${config.smtpHost}:${config.smtpPort}`);
 }

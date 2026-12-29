@@ -67,6 +67,12 @@ cd /opt/tempmail
 ./scripts/manage.sh domain mail.example.com example.com mail.example.com
 ```
 
+## 邮件传输与升级注意事项
+
+- 外部投递使用 25 端口的 STARTTLS，必须协商 TLS 1.2 或更高版本，并通过目标 MX 主机名和证书链校验。旧的 `SMTP_TLS_REJECT_UNAUTHORIZED=false` 不再生效。对端不支持 STARTTLS 或证书不匹配时会尝试其他可用地址，全部失败则按队列策略重试，不回退到明文。升级后请关注发件队列的失败原因。
+- 公网入站 MX 仍兼容未启用 TLS 的发送方；证书同步完成后才提供 STARTTLS。请用 `tempmail diagnose` 确认证书。传输保护只覆盖当前连接，不保证 DNS 返回的 MX 一定可信，也不是邮件内容的端到端加密。
+- 生产应用禁止全局关闭 Node 的 TLS 证书校验。WebDAV 请使用 HTTPS；即使备份文件本身已加密，明文 HTTP 也不保护登录凭据。保留 HTTP 兼容模式时，部署开关和后台开关必须同时明确启用。
+
 ## 常用命令
 
 安装器会创建 root 快捷命令 `tempmail`。直接运行会打开交互式运维菜单：

@@ -77,7 +77,6 @@ services:
       SMTP_MAX_CLIENTS_PER_IP: "${SMTP_MAX_CLIENTS_PER_IP:-10}"
       SMTP_MAX_RECIPIENTS: "${SMTP_MAX_RECIPIENTS:-50}"
       SMTP_BANNER: "${SMTP_BANNER:-}"
-      SMTP_TLS_REJECT_UNAUTHORIZED: "${SMTP_TLS_REJECT_UNAUTHORIZED:-true}"
       LOG_LEVEL: "${LOG_LEVEL:-info}"
       DATABASE_URL: postgres://tempmail:${DB_PASSWORD:?请在 .env 设置 DB_PASSWORD}@tempmail-db:5432/tempmail
       WEB_ROOT: /app/web/dist

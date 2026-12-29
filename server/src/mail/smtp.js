@@ -48,6 +48,7 @@ export function createSmtpServer({ access = withLiveAccess } = {}) {
     authOptional: true,
     disabledCommands: ['AUTH'],
     hideSTARTTLS: true,
+    minVersion: 'TLSv1.2',
     onConnect(session, callback) {
       const ip = connectionIp(session);
       const count = ipConnections.get(ip) || 0;
@@ -127,6 +128,8 @@ export function createSmtpServer({ access = withLiveAccess } = {}) {
     options.key = fs.readFileSync(config.smtpTlsKeyPath);
     options.cert = fs.readFileSync(config.smtpTlsCertPath);
     options.hideSTARTTLS = false;
+  } else {
+    options.disabledCommands.push('STARTTLS');
   }
   const server = new SMTPServer(options);
   return server;

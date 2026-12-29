@@ -54,7 +54,6 @@ export const config = {
   logLevel: process.env.LOG_LEVEL || 'info',
   smtpTlsKeyPath: process.env.SMTP_TLS_KEY_PATH || '',
   smtpTlsCertPath: process.env.SMTP_TLS_CERT_PATH || '',
-  smtpTlsRejectUnauthorized: bool(process.env.SMTP_TLS_REJECT_UNAUTHORIZED, true),
   adminIpAllowlist: (process.env.ADMIN_IP_ALLOWLIST || '').split(',').map((x) => x.trim()).filter(Boolean),
   trustedProxyIps: (process.env.TRUSTED_PROXY_IPS || '').split(',').map((x) => x.trim()).filter(Boolean),
   version: '1.0.0'
@@ -70,6 +69,9 @@ export function validateConfig() {
     } catch { problems.push('MASTER_KEY 格式无效'); }
   }
   if (config.isProduction && !/^https:\/\//.test(config.publicUrl)) problems.push('生产环境 PUBLIC_URL 必须为 HTTPS');
+  if (config.isProduction && process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
+    problems.push('生产环境禁止使用 NODE_TLS_REJECT_UNAUTHORIZED=0 关闭证书校验');
+  }
   if (config.isProduction && !config.defaultDomain) problems.push('DEFAULT_DOMAIN 未设置');
   return problems;
 }
