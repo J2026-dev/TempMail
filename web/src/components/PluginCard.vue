@@ -1,7 +1,7 @@
 <script setup>
 import { ref, watch } from 'vue';
 import { Download, LoaderCircle } from 'lucide-vue-next';
-import { api } from '../lib/api.js';
+import { savePlugin } from '../lib/plugins.js';
 import { appState } from '../lib/store.js';
 import { toast, toastError } from '../lib/toast.js';
 import PluginWidget from './PluginWidget.vue';
@@ -15,9 +15,7 @@ async function save(patch) {
   if (saving.value) return;
   saving.value = true;
   try {
-    const result = await api(`/api/admin/plugins/${props.plugin.id}`, {
-      method: 'PATCH', body: { ...draft.value, ...patch }
-    });
+    const result = await savePlugin(props.plugin.id, patch);
     appState.meta.plugins[props.plugin.id] = result;
     toast('已保存，其他访客刷新页面后生效');
   } catch (error) {
@@ -41,7 +39,7 @@ async function save(patch) {
       </div>
       <p>{{ plugin.description }}</p>
       <label class="row" :for="`${plugin.id}-size`">显示宽度 <output>{{ draft.size }} px</output></label>
-      <input :id="`${plugin.id}-size`" type="range" min="96" max="320" step="1" v-model.number="draft.size" :disabled="saving" @change="save({})" />
+      <input :id="`${plugin.id}-size`" type="range" min="96" max="320" step="1" v-model.number="draft.size" :disabled="saving" @change="save({ size: draft.size })" />
       <div class="row">停靠位置
         <div class="sides">
           <button v-for="(label, side) in { left: '左下角', right: '右下角' }" :key="side" type="button"
@@ -74,7 +72,8 @@ output { color:var(--primary); font-weight:600; font-variant-numeric:tabular-num
 .sides { display:flex; padding:3px; background:var(--surface-3); border-radius:10px; }
 .sides button { font-size:14px; color:var(--muted); padding:7px 13px; border-radius:8px; background:none; border:0; }
 .sides [aria-pressed=true] { color:var(--primary); font-weight:600; background:var(--surface); box-shadow:var(--shadow-tight); }
-.foot { border-top:1px solid var(--line-soft); padding-top:16px; margin-top:22px; font-size:14px; flex-wrap:wrap; color:var(--muted); }
+.row { flex-wrap:wrap; }
+.foot { border-top:1px solid var(--line-soft); padding-top:16px; margin-top:22px; font-size:14px; color:var(--muted); }
 .foot a { color:var(--primary); }
 @container workspace (max-width:760px) { .plugin-card { grid-template-columns:minmax(0,1fr); } .preview { height:min(352px, 96cqw); } }
 </style>

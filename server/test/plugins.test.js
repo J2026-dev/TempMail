@@ -17,7 +17,7 @@ test('only allowlisted display options become public; absent or invalid settings
 });
 
 test('only admins can change built-in plugins and failed writes roll back', async t => {
-  let stored, draft, failWrite = false;
+  let stored, draft, failWrite = false, failAudit = false;
   const events = [];
   t.mock.method(pool, 'query', async (sql, args) => {
     assert.match(sql, /^SELECT key, value FROM settings/);
@@ -30,12 +30,20 @@ test('only admins can change built-in plugins and failed writes roll back', asyn
       if (sql === 'BEGIN') draft = stored;
       else if (sql === 'COMMIT') stored = draft;
       else if (sql === 'ROLLBACK') events.push('rollback');
-      else if (sql.startsWith('INSERT INTO settings')) {
+      else if (sql.startsWith('INSERT INTO settings') && sql.includes('DO NOTHING')) {
+        assert.equal(args[0], 'plugin_mail_muse');
+        if (draft === undefined) draft = JSON.parse(args[1]);
+      } else if (sql.startsWith('SELECT value FROM settings')) {
+        assert.match(sql, /FOR UPDATE/);
+        assert.deepEqual(args, ['plugin_mail_muse']);
+        return { rows: draft === undefined ? [] : [{ value: draft }] };
+      } else if (sql.startsWith('INSERT INTO settings')) {
         assert.equal(args[0], 'plugin_mail_muse');
         draft = JSON.parse(args[1]);
         if (failWrite) throw new Error('simulated write error');
       } else if (sql.startsWith('INSERT INTO audit_logs')) {
         assert.deepEqual(args.slice(2, 5), ['admin.plugin.update', 'plugin', 'mail-muse']);
+        if (failAudit) throw new Error('simulated audit error');
         events.push(JSON.parse(args[6]));
       } else assert.fail(sql);
       return { rows: [] };
@@ -73,4 +81,20 @@ test('only admins can change built-in plugins and failed writes roll back', asyn
   assert.equal((await patch(disabled)).status, 200);
   assert.deepEqual(await read(), disabled);
   assert.deepEqual(events, [enabled, 'rollback', disabled]);
+
+  // Another admin just disabled the widget. A width-only change must not re-enable it.
+  assert.equal((await patch({ size: 201 })).status, 200);
+  assert.deepEqual(await read(), { ...disabled, size: 201 });
+  assert.deepEqual(events.at(-1), { ...disabled, size: 201 });
+  failAudit = true;
+  assert.equal((await patch({ enabled: true })).status, 500);
+  assert.deepEqual(await read(), { ...disabled, size: 201 });
+  failAudit = false;
+  for (const invalid of [{}, { enabled: null }, { size: 90 }, { side: 'up' }, { src: 'other' }]) {
+    assert.equal((await patch(invalid)).status, 400);
+  }
+  for (stored of [undefined, { enabled: true, size: 0 }, { ...enabled, extra: 1 }]) {
+    assert.equal((await patch({ side: 'left' })).status, 200);
+    assert.deepEqual(await read(), { ...defaults, side: 'left' });
+  }
 });

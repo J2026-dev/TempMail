@@ -1,7 +1,8 @@
 import { reactive } from 'vue';
+import { displayPlugins } from './plugins.js';
 
 export const appState = reactive({
-  meta: { appName: 'Temp Mail', setupCompleted: false, registrationEnabled: false, anonymousEnabled: true, maxUploadMb: 30, version: '1.0.0' },
+  meta: { plugins: {}, appName: 'Temp Mail', setupCompleted: false, registrationEnabled: false, anonymousEnabled: true, maxUploadMb: 30, version: '1.0.0' },
   site: { enabled: false, locked: false },
   session: null,
   mailboxes: [],
@@ -32,7 +33,8 @@ export async function loadAppState(force = false) {
       const meta = await metaResponse.json().catch(() => ({}));
       const site = await siteResponse.json().catch(() => ({}));
       if (!isCurrent()) return appState;
-      if (meta.ok) appState.meta = { ...appState.meta, ...meta.data };
+      const data = meta?.ok === true && metaResponse.ok ? meta.data : null;
+      appState.meta = { ...appState.meta, ...data, plugins: displayPlugins(data?.plugins) };
       appState.site = site.ok
         ? { enabled: Boolean(site.data?.enabled), locked: Boolean(site.data?.locked) }
         : { enabled: false, locked: false };
@@ -61,6 +63,7 @@ export async function loadAppState(force = false) {
       // Logout and forced refresh invalidate older responses even when a fetch
       // implementation or an already buffered response cannot be cancelled.
       if (!isCurrent()) return appState;
+      appState.meta.plugins = {};
       throw error;
     } finally {
       if (isCurrent()) {

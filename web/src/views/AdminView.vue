@@ -1,6 +1,6 @@
 <script setup>
 import PluginCard from '../components/PluginCard.vue';
-import { plugins } from '../lib/plugins.js';
+import { loadPlugins, plugins } from '../lib/plugins.js';
 import ThemedSelect from '../components/ThemedSelect.vue';
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
@@ -577,7 +577,7 @@ async function loadCurrent() {
     else if (activeTab.value === 'settings' || activeTab.value === 'telegram') await loadSettings();
     else if (activeTab.value === 'plugins') {
       pluginsReady.value = false;
-      await readLatest('plugins', signal => api('/api/admin/plugins', { signal }), data => {
+      await readLatest('plugins', loadPlugins, data => {
         appState.meta.plugins = data;
         pluginsReady.value = true;
       });

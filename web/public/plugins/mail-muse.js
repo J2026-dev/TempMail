@@ -11,6 +11,8 @@
     :host([hidden]) { display:none }
     @media(max-width:680px){ :host(:not([inline])) { width:min(var(--muse-size,180px),30vw,30vh); --muse-edge:4px } }
     button { all:unset; display:block; cursor:pointer; pointer-events:auto; touch-action:manipulation }
+    button:disabled { visibility:hidden }
+    .pet:not(.active) .portrait { animation-play-state:paused }
     button:focus-visible { outline:3px solid #6688ef; outline-offset:1px }
     .pet { width:100%; position:relative; border-radius:65% 24% 12% 14%; -webkit-tap-highlight-color:transparent }
     .portrait { display:block; animation:breathe 4.8s ease-in-out infinite }
@@ -57,7 +59,7 @@
       super();
       const root = this.attachShadow({ mode: 'open' });
       root.innerHTML = `<style>${styles}</style>
-        <button class="pet" type="button" aria-label="和看板娘打招呼">
+        <button class="pet" disabled type="button" aria-label="和看板娘打招呼">
           <span class="portrait"><canvas width="690" height="646"></canvas><canvas class="eyes" width="200" height="75"></canvas></span>
         </button>
         <button type="button" class="hide" aria-label="隐藏看板娘" title="隐藏看板娘">×</button>`;
@@ -65,7 +67,7 @@
       this.ctx = root.querySelector('.eyes').getContext('2d');
       this.motion = matchMedia('(prefers-reduced-motion: reduce)');
       this.pet.addEventListener('click', () => {
-        if (this.pet.classList.contains('play') || !this.ready) return;
+        if (!this.active || this.pet.classList.contains('play')) return;
         this.pet.classList.add('play');
         this.animateLids(tapped);
       });
@@ -74,8 +76,15 @@
         this.dispatchEvent(new CustomEvent('muse-hide', { bubbles: true }));
       });
       this.atlas = new Image();
+      this.atlas.onerror = () => {
+        this.hidden = true;
+        this.dispatchEvent(new CustomEvent('muse-error', { bubbles: true }));
+      };
       this.atlas.onload = () => {
-        root.querySelector('canvas').getContext('2d').drawImage(this.atlas, 0, 0);
+        const portrait = root.querySelector('canvas').getContext('2d');
+        if (!portrait || !this.ctx) return this.atlas.onerror();
+        portrait.drawImage(this.atlas, 0, 0);
+        this.pet.disabled = false;
         this.ready = true;
         this.resume();
       };
@@ -90,11 +99,21 @@
       this.style.setProperty('--muse-size', `${Number.isFinite(size) && size > 0 ? Math.min(320, Math.max(96, size)) : 180}px`);
     }
     connectedCallback() {
+      // Host CSS can hide the widget without setting its hidden attribute.
+      if (typeof IntersectionObserver !== 'undefined') {
+        this.offscreen = true;
+        this.observer = new IntersectionObserver(entries => {
+          this.offscreen = !entries[entries.length - 1].isIntersecting;
+          this.resume();
+        });
+        this.observer.observe(this);
+      }
       document.addEventListener('visibilitychange', this.resume);
       this.motion.addEventListener('change', this.resume);
       this.resume();
     }
     disconnectedCallback() {
+      this.observer?.disconnect();
       document.removeEventListener('visibilitychange', this.resume);
       this.motion.removeEventListener('change', this.resume);
       this.resume();
@@ -104,9 +123,12 @@
       window.removeEventListener('blur', this.reset);
       document.documentElement.removeEventListener('pointerleave', this.reset);
       clearTimeout(this.timer);
-      this.pet.classList.remove('play');
+      this.pet.classList.remove('play', 'active');
+      this.active = this.isConnected && this.ready && !this.hidden && !document.hidden && !this.offscreen;
+      this.pose = open;
       this.reset();
-      if (!this.isConnected || !this.ready || this.hidden || document.hidden) return;
+      if (!this.active) return;
+      this.pet.classList.add('active');
       window.addEventListener('pointermove', this.follow, { passive: true });
       window.addEventListener('blur', this.reset);
       document.documentElement.addEventListener('pointerleave', this.reset);

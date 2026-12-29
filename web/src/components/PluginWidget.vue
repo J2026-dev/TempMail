@@ -16,7 +16,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <component v-if="ready" :is="plugin.tag" :size="options.size" :side="options.side"
-    :inline="preview ? '' : null" :dismissible="preview ? null : ''" @muse-hide="$emit('hide')" />
+  <component v-if="ready && !failed" :is="plugin.tag" :size="options.size" :side="options.side"
+    :inline="preview ? '' : null" :dismissible="preview ? null : ''" @muse-error="failed = true" @muse-hide="$emit('hide')" />
   <span v-else-if="preview && failed" role="alert">预览加载失败，请检查插件文件。</span>
 </template>

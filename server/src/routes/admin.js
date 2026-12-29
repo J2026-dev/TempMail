@@ -10,7 +10,7 @@ import { config } from '../config.js';
 import { scannerStatus } from '../mail/inbound-security.js';
 import { asyncRoute, sendData, ApiError, boundRequestBody } from '../http.js';
 import { requireAdmin } from '../auth.js';
-import { pluginKeys, plugins, publicPlugins } from '../plugins.js';
+import { pluginKeys, pluginOptions, plugins, publicPlugins } from '../plugins.js';
 import { getSetting, getSettings, setSetting, setSettings } from '../settings.js';
 import { applyPrivateSiteChange, preparePrivateSiteChange } from '../private-site.js';
 import { normalizeDomain, normalizeMailboxLocalPart, generateDkim, encryptedDkim, dnsRecords, isUsableCatchAllMailbox } from '../domains.js';
@@ -933,12 +933,19 @@ router.get('/plugins', asyncRoute(async (req, res) => {
 router.patch('/plugins/:id', asyncRoute(async (req, res) => {
   const plugin = plugins.get(req.params.id);
   if (!plugin) throw new ApiError(404, '插件不存在', 'unknown_plugin');
-  const options = plugin.schema.parse(req.body);
-  await transaction(async client => {
-    await setSetting(plugin.key, options, client.query.bind(client));
+  const patch = plugin.schema.partial().parse(req.body);
+  if (!Object.keys(patch).length) throw new ApiError(400, '请提供要修改的插件设置', 'empty_plugin_patch');
+  const options = await transaction(async client => {
+    // Lock a real row even on first use. Merge only the fields changed by this admin.
+    await client.query('INSERT INTO settings (key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO NOTHING',
+      [plugin.key, JSON.stringify(plugin.defaults)]);
+    const { rows } = await client.query('SELECT value FROM settings WHERE key = $1 FOR UPDATE', [plugin.key]);
+    const updated = plugin.schema.parse({ ...pluginOptions(plugin, rows[0].value), ...patch });
+    await setSetting(plugin.key, updated, client.query.bind(client));
     await audit(req, 'admin.plugin.update', {
-      targetType: 'plugin', targetId: req.params.id, metadata: options
+      targetType: 'plugin', targetId: req.params.id, metadata: updated
     }, client);
+    return updated;
   });
   sendData(res, options);
 }));

@@ -15,9 +15,13 @@ export const plugins = new Map([
 
 export const pluginKeys = Array.from(plugins.values(), plugin => plugin.key);
 
+export function pluginOptions(plugin, value) {
+  const result = plugin.schema.safeParse(value);
+  return result.success ? result.data : { ...plugin.defaults };
+}
+
 export function publicPlugins(settings) {
   return Object.fromEntries(Array.from(plugins, ([id, plugin]) => {
-    const result = plugin.schema.safeParse(settings[plugin.key]);
-    return [id, result.success ? result.data : { ...plugin.defaults }];
+    return [id, pluginOptions(plugin, settings[plugin.key])];
   }));
 }
