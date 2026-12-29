@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import express from 'express';
 import { pool } from '../src/db.js';
 import admin from '../src/routes/admin.js';
+import { config } from '../src/config.js';
 
 const id = '38a1a2b5-67d7-4b88-bf67-39a48df7e5ce';
 
@@ -32,7 +33,12 @@ test('admin spam policy is validated, persisted and used to mark messages', asyn
 
   let response = await get('/spam-policy');
   assert.equal(response.status, 200);
-  assert.deepEqual((await response.json()).data, policy);
+  const { scanner, ...settings } = (await response.json()).data;
+  assert.deepEqual(settings, policy);
+  assert.deepEqual(scanner, { state: config.rspamdUrl ? 'unknown' : 'disabled', lastCheck: null,
+    consecutiveFailures: 0, failureFolder: config.rspamdQuarantineOnFailure ? 'spam' : 'inbox' });
+  assert.equal((await fetch(base + '/spam-policy', { headers: { 'x-role': 'user' } })).status, 403);
+  assert.equal((await patch('/spam-policy', { ...policy, scanner })).status, 400);
   response = await patch('/spam-policy', { enabled: false, threshold: 9 });
   assert.equal(response.status, 200);
   assert.deepEqual((await response.json()).data, { enabled: false, threshold: 9 });

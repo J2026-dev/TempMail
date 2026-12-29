@@ -22,6 +22,7 @@ export async function initializeRestoreGuard(client = gates) {
 }
 
 export async function acquireRestoreGate({ exclusive = false, pool = gates, recovery = false, expectedGeneration } = {}) {
+  if (recovery && !exclusive) throw unavailable();
   const client = await pool.connect();
   const suffix = exclusive ? '' : '_shared';
   let released = false, lost = false, executionHeld = false;
@@ -40,25 +41,35 @@ export async function acquireRestoreGate({ exclusive = false, pool = gates, reco
     }
     const state = await client.query(`SELECT pending,generation FROM ${table} WHERE id=1`);
     if (!state.rows.length || (state.rows[0].pending && !recovery) || (expectedGeneration !== undefined && String(state.rows[0].generation) !== expectedGeneration)) throw unavailable();
+    let generation = String(state.rows[0].generation);
+    let phase = 'acquired';
     return {
-      generation: String(state.rows[0].generation),
+      get generation() { return generation; },
       exclusive,
       assertActive() { if (released || lost) throw unavailable(); },
       async markPending() {
         this.assertActive();
-        const result = await client.query(`UPDATE ${table} SET pending=true,generation=generation+1 WHERE id=1 RETURNING generation`);
+        if (!exclusive || phase !== 'acquired' || !executionHeld) throw unavailable();
+        // Consume the transition before awaiting SQL. An ambiguous failure must
+        // require a fresh recovery lease, not a retry on this connection.
+        phase = 'starting';
+        const result = await client.query(`UPDATE ${table} SET pending=true,generation=generation+1 WHERE id=1 AND generation=$1 RETURNING generation`, [generation]);
         if (!result.rows.length) throw unavailable();
-        this.generation = String(result.rows[0].generation);
-        if (executionHeld) {
-          await client.query('SELECT pg_advisory_unlock(1731843695, 741291038)');
-          executionHeld = false;
-        }
-        return this.generation;
+        generation = String(result.rows[0].generation);
+        const unlock = await client.query('SELECT pg_advisory_unlock(1731843695, 741291038) AS unlocked');
+        if (!unlock.rows[0]?.unlocked) throw unavailable();
+        executionHeld = false;
+        this.assertActive();
+        phase = 'pending';
+        return generation;
       },
       async markComplete() {
         this.assertActive();
-        const result = await client.query(`UPDATE ${table} SET pending=false WHERE id=1 AND generation=$1`, [this.generation]);
+        if (!exclusive || phase !== 'pending') throw unavailable();
+        phase = 'finishing';
+        const result = await client.query(`UPDATE ${table} SET pending=false WHERE id=1 AND pending AND generation=$1`, [generation]);
         if (result.rowCount !== 1) throw unavailable();
+        phase = 'complete';
       },
       async release() {
         if (released) return;

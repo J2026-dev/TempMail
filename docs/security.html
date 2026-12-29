@@ -60,7 +60,8 @@
     <ul>
       <li>SMTP 入站限制邮件大小，附件落盘使用受控命名。</li>
       <li>外部投递前解析 MX，并拒绝私网、回环、链路本地、元数据和保留地址。</li>
-      <li>WebDAV 目标解析后校验地址，并禁止重定向。</li>
+      <li>WebDAV 目标解析后校验地址，并禁止重定向。批量操作共用网络截止时间。</li>
+      <li>Rspamd 检测失败时，外部来信默认进入收件箱。设置 <code>RSPAMD_QUARANTINE_ON_FAILURE=1</code> 可改为垃圾邮件夹。管理后台会展示本实例最近的扫描结果，Web 与 Telegram 提示未完成检测。</li>
       <li>AI Base URL 只允许 HTTPS 公网地址，解析后固定公网连接地址，降低 SSRF 与 DNS rebinding 风险。</li>
       <li>Telegram AI 摘要把系统提示与邮件正文隔离，邮件内容不会成为高优先级指令。</li>
       <li>外发邮件使用域名 DKIM 私钥签名，生产环境默认验证目标 TLS 证书。</li>
@@ -80,7 +81,7 @@
       <li>V2 备份使用自包含信封头与 <code>MASTER_KEY</code> HMAC。</li>
       <li>v1 清单同样必须签名；无签名清单不能通过界面自动恢复。</li>
       <li>AES-256-GCM 加密，密钥由 scrypt 从密码和随机盐派生。</li>
-      <li>恢复使用固定的 <code>pg_restore</code> 安全参数，并在单事务内完成，失败整体回滚。</li>
+      <li>导入与授权清理在同一事务中执行。提交后若迁移、二次清理或审计失败，实例保持维护状态，不能通过重启解除。</li>
       <li>恢复前自动创建加密安全快照；快照失败则中止。恢复后需重新登录、签发 Key 和绑定 Telegram。</li>
       <li>SQLite 迁移启用 authorizer，拒绝扩展加载、ATTACH、危险 PRAGMA、触发器和危险函数。</li>
       <li>迁移与恢复临时文件使用随机名称，流程结束后清理。</li>

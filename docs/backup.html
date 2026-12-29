@@ -102,10 +102,11 @@
       <li>按需解密，校验 GCM 标签与 SHA-256。</li>
       <li>检查解压后大小上限，并使用 <code>pg_restore</code> 预检。</li>
       <li>恢复密码同时用于加密本地安全快照。未加密来源也需提供密码或提前配置备份加密；快照失败则中止。</li>
-      <li>在单事务中执行 <code>pg_restore --no-owner --no-privileges --clean --if-exists --single-transaction --exit-on-error</code>。</li>
-      <li>清除历史登录及站点会话、Telegram 绑定与绑定码，吊销 API Key。重启后重新登录并配置授权。</li>
+      <li>进入维护状态。由 <code>pg_restore</code> 生成 SQL，再由 <code>psql --single-transaction</code> 在同一事务中导入并清除会话、Telegram 授权、绑定码，吊销 API Key，取消待发任务。</li>
+      <li>迁移、二次授权清理和审计完成后，本轮恢复流程才会解除维护。提交后的失败不会自动回滚已提交的数据，重启也不会解除维护。</li>
     </ol>
-    <p>恢复后所有用户都需要重新登录。管理员应核对域名、邮件、Telegram、AI 和备份设置。</p>
+    <p>远程恢复下载与清单共用 5 分钟网络预算，不用于中断本地数据库事务。若恢复中断，请隔离实例并保留现场，由授权管理员确认旧恢复进程已退出，再通过本地 CLI 使用已核验的备份重新恢复。不要手动清除维护标记。</p>
+    <p>恢复后所有用户都需要重新登录。管理员应核对域名、邮件、Telegram、AI 和备份设置，按需轮换长期密码和第三方凭据。</p>
 
     <h2>8. 灾难恢复顺序</h2>
     <ol class="steps">

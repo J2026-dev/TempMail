@@ -190,6 +190,8 @@ function telegramMailHeader(item = {}) {
     : String(item.fromAddress || '未知').slice(0, 480);
   const lines = [
     item.folder === 'spam' ? '⚠️ <b>垃圾邮件</b> · 已接收并归入垃圾箱，请谨慎处理' : '',
+    Array.isArray(item.security_tags) && item.security_tags.some(tag => ['SCAN_UNAVAILABLE', 'SCAN_CONTEXT_INVALID', 'SCAN_DISABLED'].includes(tag))
+      ? '⚠️ <b>安全检测未完成</b> · 发件人身份未核实，请谨慎处理链接、附件和验证码。' : '',
     Array.isArray(item.security_tags) && item.security_tags.length
       ? '风险标签：' + escapeHtml(item.security_tags.slice(0, 6).join(' · ').slice(0, 400)) : '',
     `<b>新邮件</b> · <code>${escapeHtml(address)}</code>`,

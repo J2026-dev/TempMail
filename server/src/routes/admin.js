@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { query, transaction } from '../db.js';
 import { pageNumber, queryInteger, pageTotal } from '../query-pagination.js';
 import { config } from '../config.js';
+import { scannerStatus } from '../mail/inbound-security.js';
 import { asyncRoute, sendData, ApiError, boundRequestBody } from '../http.js';
 import { requireAdmin } from '../auth.js';
 import { getSetting, getSettings, setSetting, setSettings } from '../settings.js';
@@ -927,6 +928,7 @@ const settingKeys = [
 router.get('/spam-policy', asyncRoute(async (req, res) => {
   const stored = await getSetting('spam_policy', {});
   const policy = {
+    scanner: scannerStatus(),
     enabled: typeof stored?.enabled === 'boolean' ? stored.enabled : true,
     threshold: Number.isInteger(stored?.threshold) && stored.threshold >= 1 && stored.threshold <= 20 ? stored.threshold : 6
   };

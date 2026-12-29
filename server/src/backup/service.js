@@ -26,6 +26,9 @@ const ENVELOPE_MAGIC = 'TMBACKUP-V2\n';
 const MANIFEST_FORMAT = 'tempmail-backup-v2';
 const PAYLOAD_MANIFEST_FORMAT = 'tempmail-backup-payload-v2';
 const MAX_MANIFEST_BYTES = 64 * 1024;
+// One budget per remote workflow, not one fresh allowance per file/request.
+const WEBDAV_OPERATION_MS = 300_000;
+const WEBDAV_CLEANUP_MS = 15_000;
 export const MAX_RESTORE_BYTES = Math.max(1, Math.min(16384, Number.parseInt(process.env.MAX_RESTORE_MB, 10) || 2048)) * 1024 * 1024;
 const BACKUP_NAME = /^tempmail-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z(?:-[a-f0-9]{16})?\.tmbackup$/;
 let schedulerTimer;
@@ -656,6 +659,7 @@ async function assertSafeRestoreRole() {
 }
 
 export async function resolvePublicUrl(raw, { allowHttp = false, signal = AbortSignal.timeout(30000) } = {}) {
+  signal.throwIfAborted();
   let url;
   try { url = new URL(raw); } catch { throw new Error('WebDAV URL 无效'); }
   if (!['http:', 'https:'].includes(url.protocol)) throw new Error('WebDAV 仅支持 HTTP/HTTPS');
@@ -685,10 +689,12 @@ export async function isPublicUrl(raw, options = {}) {
 }
 
 async function pinnedRequest(rawUrl, {
-  method = 'GET', headers = {}, body = null, bodyStream = null, allowHttp = false, timeout = 120000
+  method = 'GET', headers = {}, body = null, bodyFile = null, allowHttp = false, timeout = 120000, deadline
 } = {}) {
-  const signal = AbortSignal.timeout(timeout);
+  const requestTimeout = AbortSignal.timeout(timeout);
+  const signal = deadline ? AbortSignal.any([deadline, requestTimeout]) : requestTimeout;
   const { url, address, family } = await resolvePublicUrl(rawUrl, { allowHttp, signal });
+  signal.throwIfAborted();
   const transport = url.protocol === 'https:' ? https : http;
   const requestHeaders = { host: url.host, ...headers };
   if (body != null && requestHeaders['content-length'] === undefined) {
@@ -708,8 +714,12 @@ async function pinnedRequest(rawUrl, {
       rejectUnauthorized: true
     }, (response) => resolve({ response, url, address }));
     request.setTimeout(timeout, () => request.destroy(new Error('WebDAV 请求超时')));
+    // Do not open the upload before DNS/admission succeeds. Also close it if
+    // the peer finishes the exchange early without consuming the whole body.
+    const bodyStream = bodyFile ? fs.createReadStream(bodyFile) : null;
     request.on('error', error => { bodyStream?.destroy(); reject(error); });
     if (bodyStream) {
+      request.once('close', () => bodyStream.destroy());
       bodyStream.on('error', (error) => request.destroy(error));
       bodyStream.pipe(request);
     } else if (body != null) request.end(body);
@@ -751,26 +761,29 @@ async function discardResponse(response) {
   });
 }
 
-async function webdavConfig() {
+async function webdavConfig(signal = AbortSignal.timeout(WEBDAV_OPERATION_MS)) {
+  signal.throwIfAborted();
   const { webdav_url: url, webdav_username: username = '', webdav_password_enc: passwordEnc, webdav_allow_http: allowHttp } =
     await getSettings(['webdav_url', 'webdav_username', 'webdav_password_enc', 'webdav_allow_http']);
   if (!url) throw new Error('尚未配置 WebDAV');
-  const resolved = await resolvePublicUrl(url, { allowHttp: Boolean(allowHttp) });
-  return { base: resolved.url, username, password: decryptSecret(passwordEnc), allowHttp: Boolean(allowHttp) };
+  const resolved = await resolvePublicUrl(url, { allowHttp: Boolean(allowHttp), signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]) });
+  return { base: resolved.url, username, password: decryptSecret(passwordEnc), allowHttp: Boolean(allowHttp), signal };
 }
 
 function basicAuth(username, password) {
   return `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
 }
 
-async function webdavRequest(cfg, method, filename, body = null, headers = {}, bodyStream = null) {
+async function webdavRequest(cfg, method, filename, body = null, headers = {}, bodyFile = null) {
+  cfg.signal.throwIfAborted();
   const base = cfg.base.href.replace(/\/?$/, '/');
   const url = new URL(encodeURIComponent(filename), base);
   const { response } = await pinnedRequest(url, {
     method,
     headers: { authorization: basicAuth(cfg.username, cfg.password), ...headers },
     body,
-    bodyStream,
+    bodyFile,
+    deadline: cfg.signal,
     allowHttp: cfg.allowHttp
   });
   if (response.statusCode >= 300 && response.statusCode < 400) {
@@ -780,9 +793,8 @@ async function webdavRequest(cfg, method, filename, body = null, headers = {}, b
   return { response, url };
 }
 
-async function uploadWebdav(filename, filePath) {
+async function uploadWebdav(cfg, filename, filePath) {
   const stat = await fsPromises.stat(filePath);
-  const cfg = await webdavConfig();
   const { response } = await webdavRequest(
     cfg,
     'PUT',
@@ -792,7 +804,7 @@ async function uploadWebdav(filename, filePath) {
       'content-type': 'application/octet-stream',
       'content-length': String(stat.size)
     },
-    fs.createReadStream(filePath)
+    filePath
   );
   const status = response.statusCode;
   await discardResponse(response);
@@ -1192,7 +1204,7 @@ export async function createBackup({ createdBy = null, destination = 'local', en
   const tempEnvelope = path.join(config.backupDir, `.${filename}.${crypto.randomUUID()}.envelope`);
   const manifestPath = `${finalPath}.json`;
   let jobId = null;
-  let remoteUploadStarted = false;
+  let remoteConfig;
   try {
     await ensureBackupDir();
     const job = await query(
@@ -1220,27 +1232,24 @@ export async function createBackup({ createdBy = null, destination = 'local', en
     await fsPromises.writeFile(manifestPath, JSON.stringify(manifest, null, 2), { mode: 0o600 });
     await fsPromises.rename(tempEnvelope, finalPath);
     if (destination === 'webdav') {
-      remoteUploadStarted = true;
-      await uploadWebdav(filename, finalPath);
-      await uploadWebdav(`${filename}.json`, manifestPath);
+      remoteConfig = await webdavConfig();
+      await uploadWebdav(remoteConfig, filename, finalPath);
+      await uploadWebdav(remoteConfig, `${filename}.json`, manifestPath);
     }
     await query(
       "UPDATE backup_jobs SET status='completed',filename=$2,size_bytes=$3,checksum=$4,completed_at=now() WHERE id=$1",
       [jobId, filename, stat.size, sum]
     );
     await setSetting('backup_last_at', new Date().toISOString());
-    if (!restoreRunning && !remoteRestoreRunning) await retireRemoteBackups();
+    if (!restoreRunning && !remoteRestoreRunning) await retireRemoteBackups(remoteConfig);
     return { id: jobId, filename, size: stat.size, checksum: sum, encrypted: Boolean(encryptionPassword), destination };
   } catch (error) {
     if (jobId) await query("UPDATE backup_jobs SET status='failed',error=$2,completed_at=now() WHERE id=$1", [jobId, error.message.slice(0, 2000)]).catch(() => {});
-    if (remoteUploadStarted) {
-      const cfg = await webdavConfig().catch(() => null);
-      if (cfg) {
-        await Promise.allSettled([
-          webdavRequest(cfg, 'DELETE', filename).then(({ response }) => discardResponse(response)),
-          webdavRequest(cfg, 'DELETE', `${filename}.json`).then(({ response }) => discardResponse(response))
-        ]);
-      }
+    if (remoteConfig) {
+      // Best effort, still on the original endpoint. Bound compensation even
+      // when the main deadline expired and require positive file metadata.
+      const cfg = { ...remoteConfig, signal: AbortSignal.timeout(WEBDAV_CLEANUP_MS) };
+      await Promise.allSettled([deleteWebdavFile(cfg, filename), deleteWebdavFile(cfg, `${filename}.json`)]);
     }
     await Promise.allSettled([
       fsPromises.rm(finalPath, { force: true }),
@@ -1297,7 +1306,11 @@ export async function deleteBackups(destination, filenames) {
     const cfg = destination === 'webdav' ? await webdavConfig() : null;
     const deleted = [];
     const failed = [];
-    for (const filename of names) {
+    for (const [index, filename] of names.entries()) {
+      if (cfg?.signal.aborted) {
+        failed.push(...names.slice(index));
+        break;
+      }
       try {
         if (cfg) await removeRemoteBackup(cfg, filename);
         else await removeLocalBackup(filename);
@@ -1325,13 +1338,14 @@ export async function retireLocalBackups() {
   if (expired.length) await deleteBackups('local', expired);
 }
 
-async function retireRemoteBackups() {
+async function retireRemoteBackups(remoteConfig) {
   try {
     if (await getSetting('backup_location', 'local') !== 'webdav') return;
     const days = Math.max(1, Number(await getSetting('backup_retention_days', 14)));
     const cutoff = Date.now() - days * 86400000;
-    const cfg = await webdavConfig();
+    const cfg = remoteConfig ?? await webdavConfig();
     for (const { filename } of await readRemoteBackups(cfg)) {
+      cfg.signal.throwIfAborted();
       const timestamp = backupFilenameTime(filename);
       if (timestamp == null || timestamp >= cutoff) continue;
       await removeRemoteBackup(cfg, filename).catch((error) => console.error(`[backup] WebDAV 旧备份清理失败 ${filename}: ${error.message}`));
@@ -1554,7 +1568,9 @@ async function restoreRemoteBackupExclusive(filename, password, createdBy, gate)
         else callback(null, chunk);
       }
     });
-    await pipeline(response, limiter, fs.createWriteStream(target, { mode: 0o600 }));
+    await pipeline(response, limiter, fs.createWriteStream(target, { mode: 0o600 }), { signal: cfg.signal });
+    // The remote deadline must never interrupt a local database transaction.
+    cfg.signal.throwIfAborted();
     return await restoreBackupFile(target, {
       password, createdBy, cleanupSource: true, manifest, expectedFilename: safe, remote: true, gate
     });

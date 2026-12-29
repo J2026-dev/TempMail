@@ -15,6 +15,7 @@ test('H-01 maintenance state survives release after failed restore, blocks stale
       if (sql.includes('pg_try_advisory_lock_shared')) { if (exclusive) return { rows: [{ locked: false }] }; shared++; held = 's'; return { rows: [{ locked: true }] }; }
       if (sql.includes('pg_try_advisory_lock') && sql.includes('741291037')) { if (exclusive || shared) return { rows: [{ locked: false }] }; exclusive = true; held = 'x'; return { rows: [{ locked: true }] }; }
       if (sql.includes('pg_try_advisory_lock')) return { rows: [{ locked: true }] };
+      if (sql.includes('pg_advisory_unlock')) return { rows: [{ unlocked: true }] };
       if (sql.includes('SELECT pending')) return { rows: [{ pending, generation }] };
       if (sql.includes('SET pending=true')) { pending = true; generation++; return { rows: [{ generation }] }; }
       if (sql.includes('SET pending=false')) { pending = false; return { rowCount: 1 }; }
@@ -22,18 +23,66 @@ test('H-01 maintenance state survives release after failed restore, blocks stale
     } };
   } };
   const live = await acquireRestoreGate({ pool: mock });
+  await assert.rejects(live.markPending(), { status: 503 });
+  await assert.rejects(live.markComplete(), { status: 503 });
   await assert.rejects(acquireRestoreGate({ pool: mock, exclusive: true }), { status: 503 });
   await live.release();
   const restore = await acquireRestoreGate({ pool: mock, exclusive: true, expectedGeneration: '0' });
-  await restore.markPending();
+  await assert.rejects(restore.markComplete(), { status: 503 });
+  const starting = restore.markPending();
+  await assert.rejects(restore.markPending(), { status: 503 });
+  assert.equal(await starting, '1');
   await assert.rejects(acquireRestoreGate({ pool: mock }), { status: 503 });
   await restore.release(); // simulate migration/cleanup error or process exit
+  await assert.rejects(acquireRestoreGate({ pool: mock, recovery: true }), { status: 503 });
   await assert.rejects(acquireRestoreGate({ pool: mock }), { status: 503 });
   await assert.rejects(acquireRestoreGate({ pool: mock, exclusive: true }), { status: 503 });
   const retry = await acquireRestoreGate({ pool: mock, exclusive: true, recovery: true });
-  await retry.markPending(); await retry.markComplete(); await retry.release();
+  await assert.rejects(retry.markComplete(), { status: 503 });
+  assert.equal(pending, true);
+  assert.equal(await retry.markPending(), '2');
+  await retry.markComplete();
+  await assert.rejects(retry.markComplete(), { status: 503 });
+  await retry.release();
   await assert.rejects(acquireRestoreGate({ pool: mock, expectedGeneration: '0' }), { status: 503 });
   await (await acquireRestoreGate({ pool: mock })).release();
+});
+
+test('H-01 ambiguous handoff or a stale generation cannot complete a restore', async () => {
+  for (const mode of ['generation changed', 'unlock failed', 'disconnected', 'completion rejected']) {
+    const writes = [];
+    let loseConnection;
+    const mock = { connect: async () => ({
+      on(event, listener) { if (event === 'error') loseConnection = listener; },
+      release() {},
+      async query(sql, args) {
+        if (sql.includes('pg_try_advisory_lock')) return { rows: [{ locked: true }] };
+        if (sql.includes('SELECT pending')) return { rows: [{ pending: true, generation: '4' }] };
+        if (sql.includes('SET pending=true')) {
+          writes.push('start');
+          assert.deepEqual(args, ['4']);
+          return { rows: mode === 'generation changed' ? [] : [{ generation: '5' }] };
+        }
+        if (sql.includes('pg_advisory_unlock')) return { rows: [{ unlocked: mode !== 'unlock failed' }] };
+        if (sql.includes('SET pending=false')) {
+          writes.push('finish');
+          assert.deepEqual(args, ['5']);
+          return { rowCount: 0 };
+        }
+        return { rows: [] };
+      }
+    }) };
+    const gate = await acquireRestoreGate({ pool: mock, exclusive: true, recovery: true });
+    if (mode === 'disconnected' || mode === 'completion rejected') {
+      await gate.markPending();
+      if (mode === 'disconnected') loseConnection();
+    } else await assert.rejects(gate.markPending(), { status: 503 });
+    await assert.rejects(gate.markComplete(), { status: 503 });
+    await assert.rejects(gate.markComplete(), { status: 503 });
+    await assert.rejects(gate.markPending(), { status: 503 });
+    await gate.release();
+    assert.deepEqual(writes, mode === 'completion rejected' ? ['start', 'finish'] : ['start']);
+  }
 });
 
 test('H-01 restore and credential invalidation are in one psql transaction, maintenance schema excluded', () => {

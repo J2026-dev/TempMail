@@ -5,11 +5,13 @@ import nodemailer from 'nodemailer';
 import express from 'express';
 import { config } from '../src/config.js';
 import { pool } from '../src/db.js';
-import { classifyRspamd, scanInboundMail, canTrustWhitelistedSender, normalizeWhitelistSender } from '../src/mail/inbound-security.js';
+import * as inboundSecurity from '../src/mail/inbound-security.js';
 import { createSmtpServer } from '../src/mail/smtp.js';
 import { eventBus } from '../src/events.js';
 import { prepareTelegramMailNotification } from '../src/telegram.js';
 import messages from '../src/routes/messages.js';
+
+const { classifyRspamd, scanInboundMail, canTrustWhitelistedSender, normalizeWhitelistSender, scannerStatus } = inboundSecurity;
 
 const result = (score = 0, action = 'no action', symbols = {}) => ({ score, action, symbols });
 const context = { remoteAddress: '::ffff:198.51.100.17', helo: 'mx.sender.example', mailFrom: { address: '' }, rcptTo: [{ address: 'first@example.net' }, { address: 'second@example.net' }] };
@@ -55,6 +57,9 @@ test('checkv2 receives byte-identical MIME and real SMTP headers including repea
 });
 
 test('scanner failures allow delivery without a safe verdict, but invalid SMTP context is quarantined', async t => {
+  const previous = config.rspamdQuarantineOnFailure;
+  t.after(() => { config.rspamdQuarantineOnFailure = previous; });
+  config.rspamdQuarantineOnFailure = false;
   let mode = 'timeout';
   const server = http.createServer((req, res) => {
     req.resume();
@@ -81,8 +86,60 @@ test('scanner failures allow delivery without a safe verdict, but invalid SMTP c
     assert.equal(quarantined.folder, 'spam');
     assert.equal(quarantined.authSummary.reason, 'missing_context');
   }
-  assert.equal((await scanInboundMail(Buffer.from('raw'), context, { url: '' })).authSummary.status, 'disabled');
+  const disabled = await scanInboundMail(Buffer.from('raw'), context, { url: '' });
+  assert.equal(disabled.authSummary.status, 'disabled');
+  assert.deepEqual(disabled.securityTags, ['SCAN_DISABLED']);
+  assert.equal(disabled.folder, 'inbox');
   assert.equal((await scanInboundMail(Buffer.from('raw'), context, { url: 'http://127.0.0.1:1', timeoutMs: 50 })).folder, 'inbox');
+});
+
+test('R-04 scanner health follows real scan results, not malformed context; strict mode isolates unscanned mail', async t => {
+  const previous = { rspamdUrl: config.rspamdUrl, rspamdQuarantineOnFailure: config.rspamdQuarantineOnFailure };
+  t.after(() => Object.assign(config, previous));
+  let available = true;
+  config.rspamdUrl = await listen(http.createServer((req, res) => {
+    req.resume();
+    if (available) res.end(JSON.stringify(result()));
+    else { res.writeHead(503); res.end(); }
+  }), t);
+  config.rspamdQuarantineOnFailure = true;
+  const scan = (envelope = context) => scanInboundMail(Buffer.from('fixture'), envelope, { policy: { enabled: false } });
+  assert.equal((await scan()).folder, 'inbox');
+  assert.equal(scannerStatus().state, 'checked');
+  const logs = t.mock.method(console, 'warn', () => {});
+  available = false;
+  for (let count = 1; count <= 2; count++) {
+    const verdict = await scan();
+    assert.equal(verdict.folder, 'spam');
+    assert.equal(canTrustWhitelistedSender(verdict), false);
+    assert.deepEqual(verdict.securityTags, ['SCAN_UNAVAILABLE']);
+    assert.equal(scannerStatus().consecutiveFailures, count);
+    assert.equal(scannerStatus().state, 'unavailable');
+  }
+  assert.equal(logs.mock.callCount(), 1);
+  const status = scannerStatus();
+  assert.equal(status.failureFolder, 'spam');
+  assert.ok(Number.isFinite(Date.parse(status.lastCheck)));
+  const invalid = await scan({});
+  assert.deepEqual(invalid.securityTags, ['SCAN_CONTEXT_INVALID']);
+  assert.deepEqual(scannerStatus(), status);
+  available = true;
+  assert.equal((await scan()).folder, 'inbox');
+  assert.equal(scannerStatus().consecutiveFailures, 0);
+  config.rspamdUrl = '';
+  assert.equal((await scan()).folder, 'spam');
+  assert.equal(scannerStatus().state, 'disabled');
+});
+
+test('R-04 Telegram previews explain unverified sender status even for inbox and summarized mail', async () => {
+  for (const tag of ['SCAN_UNAVAILABLE', 'SCAN_CONTEXT_INVALID', 'SCAN_DISABLED']) {
+    const text = await prepareTelegramMailNotification({ folder: 'inbox', security_tags: [tag], text_body: 'x'.repeat(5000) }, { summarize: async () => 'summary' });
+    assert.match(text, /安全检测未完成/);
+    assert.match(text, /发件人身份未核实/);
+    assert.match(text, /AI 摘要/);
+    assert.ok(text.length <= 4096);
+  }
+  assert.doesNotMatch(await prepareTelegramMailNotification({ security_tags: [] }), /安全检测未完成/);
 });
 
 test('whitelist normalization and identity guard prevent forged sender bypasses', () => {
@@ -102,6 +159,9 @@ test('whitelist normalization and identity guard prevent forged sender bypasses'
 
 test('SMTP DATA returns 250 for reject recommendations, stores verdict once and emits Telegram notification events', async t => {
   const originalUrl = config.rspamdUrl;
+  const previous = config.rspamdQuarantineOnFailure;
+  t.after(() => { config.rspamdQuarantineOnFailure = previous; });
+  config.rspamdQuarantineOnFailure = false;
   t.after(() => { config.rspamdUrl = originalUrl; });
   let requests = 0;
   let authPass = false;
@@ -153,6 +213,15 @@ test('SMTP DATA returns 250 for reject recommendations, stores verdict once and 
     assert.deepEqual(JSON.parse(args[21]), ['SCAN_UNAVAILABLE']);
   }
   assert.equal(events.length, 6);
+  config.rspamdQuarantineOnFailure = true;
+  assert.match((await send()).response, /^250/);
+  assert.equal(requests, 4);
+  assert.equal(inserts.length, 8);
+  for (const args of inserts.slice(6)) {
+    assert.equal(args[16], 'spam');
+    assert.deepEqual(JSON.parse(args[21]), ['SCAN_UNAVAILABLE']);
+  }
+  assert.deepEqual(events.slice(6).map(item => item.folder), ['spam', 'spam']);
 });
 
 test('not-spam restores only the scoped message and remembers sender transactionally; whitelist is manageable', async t => {

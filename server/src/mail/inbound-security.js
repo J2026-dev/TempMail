@@ -11,6 +11,35 @@ const AUTH = { spf: /^(?:(?:R_)?SPF_)/, dkim: /^(?:R_DKIM_|DKIM_)/, dmarc: /^DMA
 const HEADER_VALUE = /^[\x20-\x7e]*$/;
 const SYMBOL_NAME = /^[A-Z0-9_]{1,120}$/;
 
+// Per-process observations, not a probe. Keep only bounded, non-message data.
+let lastCheck = null;
+let failures = 0;
+let lastWarning = 0;
+export function scannerStatus() {
+  const enabled = Boolean(config.rspamdUrl);
+  return {
+    state: !enabled ? 'disabled' : !lastCheck ? 'unknown' : failures ? 'unavailable' : 'checked',
+    lastCheck: enabled ? lastCheck : null,
+    consecutiveFailures: enabled ? failures : 0,
+    failureFolder: config.rspamdQuarantineOnFailure ? 'spam' : 'inbox'
+  };
+}
+
+function observeScan(reason) {
+  const now = Date.now();
+  lastCheck = new Date(now).toISOString();
+  if (!reason) {
+    if (failures) console.info('[inbound-security] Rspamd 检测已恢复');
+    failures = 0;
+    return;
+  }
+  failures++;
+  if (failures === 1 || now - lastWarning >= 60000) {
+    lastWarning = now;
+    console.warn('[inbound-security] Rspamd 检测不可用:', reason, '连续失败:', failures, '投递位置:', scannerStatus().failureFolder);
+  }
+}
+
 export function uncheckedSecurity(status, reason) {
   return { folder: 'inbox', spamScore: null, securityTags: status === 'unavailable' ? ['SCAN_UNAVAILABLE'] : [],
     authSummary: { status, reason, spf: {}, dkim: {}, dmarc: {} } };
@@ -100,7 +129,9 @@ export async function scanInboundMail(raw, envelope, { url = config.rspamdUrl, t
     catch { policy = {}; }
   }
   const threshold = Number.isInteger(policy?.threshold) && policy.threshold >= 1 && policy.threshold <= 20 ? policy.threshold : 6;
-  if (!url) return uncheckedSecurity('disabled', 'not_configured');
+  if (!url && !config.rspamdQuarantineOnFailure) {
+    return { ...uncheckedSecurity('disabled', 'not_configured'), securityTags: ['SCAN_DISABLED'] };
+  }
   try {
     const ip = String(envelope.remoteAddress || '').replace(/^::ffff:/, '');
     const helo = String(envelope.helo || '');
@@ -109,16 +140,19 @@ export async function scanInboundMail(raw, envelope, { url = config.rspamdUrl, t
     if (!net.isIP(ip) || !recipients.length || ![helo, mailFrom, ...recipients].every(value => HEADER_VALUE.test(value))) {
       throw new Error('missing_context');
     }
+    if (!url) return { ...uncheckedSecurity('unavailable', 'not_configured'), folder: 'spam' };
     const endpoint = new URL('/checkv2', url);
     if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password) throw new Error('invalid_endpoint');
-    return await scanRequest(raw, { ip, helo, mailFrom, recipients }, endpoint, timeoutMs, { threshold, enabled: policy?.enabled !== false });
+    const verdict = await scanRequest(raw, { ip, helo, mailFrom, recipients }, endpoint, timeoutMs, { threshold, enabled: policy?.enabled !== false });
+    observeScan();
+    return verdict;
   } catch (error) {
     const reason = ['timeout', 'invalid_result', 'http_error', 'response_too_large', 'missing_context', 'invalid_endpoint'].includes(error.message)
       ? error.message : 'connection_error';
     if (reason === 'missing_context') {
       return { ...uncheckedSecurity('unavailable', reason), folder: 'spam', securityTags: ['SCAN_CONTEXT_INVALID'] };
     }
-    console.warn('[inbound-security] 检测不可用，邮件继续接收:', reason);
-    return uncheckedSecurity('unavailable', reason);
+    observeScan(reason);
+    return { ...uncheckedSecurity('unavailable', reason), folder: scannerStatus().failureFolder };
   }
 }

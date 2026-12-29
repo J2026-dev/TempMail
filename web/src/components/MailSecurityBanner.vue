@@ -8,6 +8,10 @@ const risk = computed(() => {
     return { level: 'red', label: '发件人伪造风险', text: '发件人身份验证失败，可能存在域名伪造。请勿转账或点击不明链接。' };
   if (tags.value.some(tag => /SPAMHAUS|BARRACUDA/.test(tag)))
     return { level: 'orange', label: '高危黑名单 IP', text: '发件服务器命中信誉黑名单，请谨慎核实邮件内容。' };
+  if (tags.value.includes('SCAN_CONTEXT_INVALID'))
+    return { level: 'orange', label: '发件人身份未核实', text: '缺少有效的投递信息，未完成安全检测。请谨慎处理链接、附件和验证码。' };
+  if (tags.value.includes('SCAN_DISABLED'))
+    return { level: 'yellow', label: '未启用安全检测', text: '本次未进行垃圾邮件与身份检测，请自行核实发件人。' };
   if (tags.value.includes('SCAN_UNAVAILABLE'))
     return { level: 'yellow', label: '安全检测暂不可用', text: '邮件已正常接收，但本次未完成垃圾邮件与身份检测，请谨慎处理。' };
   if (props.mail.folder === 'spam' || Number(props.mail.spam_score) >= 6 || tags.value.length)

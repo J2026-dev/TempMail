@@ -74,6 +74,7 @@ const deletedMailboxRows = ref([]); const deletedMailboxTotal = ref(0); const de
 const queueRows = ref([]); const queueTotal = ref(0); const queuePage = ref(1); const queueStatus = ref('');
 const auditRows = ref([]); const auditTotal = ref(0); const auditPage = ref(1); const auditSearch = ref('');
 const spamPolicy = reactive({ enabled: true, threshold: 6 });
+const scanner = ref(null);
 const spamPolicyBusy = ref(false);
 const markingMessageId = ref('');
 const allMailRows = ref([]); const allMailTotal = ref(0); const allMailPage = ref(1);
@@ -454,6 +455,7 @@ function folderLabel(value) {
 async function loadSettings() { return readLatest('settings', signal => api('/api/admin/settings', { signal }), hydrateSettings); }
 async function loadSpamPolicy() {
   return readLatest('spam-policy', signal => api('/api/admin/spam-policy', { signal }), data => {
+    scanner.value = data.scanner || null;
     spamPolicy.enabled = data.enabled !== false;
     spamPolicy.threshold = Number(data.threshold || 6);
   });
@@ -1397,7 +1399,15 @@ onMounted(loadCurrent);
           <form class="form-stack" @submit.prevent="saveSpamPolicy">
             <label class="toggle-row"><span><strong>启用内容自动识别</strong><small>关闭后仍扫描并记录分数，但不按评分或 Rspamd 建议动作分流。身份验证失败、黑名单和异常扫描上下文仍会触发隔离。</small></span><input v-model="spamPolicy.enabled" type="checkbox" class="switch"></label>
             <label class="field"><span>垃圾邮件评分阈值</span><input v-model.number="spamPolicy.threshold" class="input" type="number" min="1" max="20" step="1" required><small>启用内容识别时，达到阈值或收到垃圾邮件判定即归入垃圾邮件夹。</small></label>
-            <div class="alert"><strong>注意：</strong>未配置或暂不可用的扫描器仍按现有安全策略接收邮件；人工标记会立即更新邮件文件夹，并写入管理员审计日志。</div>
+            <div v-if="scanner" class="alert" role="status">
+              <strong>本实例扫描状态：</strong>
+              <span v-if="scanner.state === 'disabled'">未配置扫描器</span>
+              <span v-else-if="scanner.state === 'unavailable'">最近检测失败，已连续失败 {{ scanner.consecutiveFailures }} 次</span>
+              <span v-else-if="scanner.state === 'checked'">最近检测成功</span>
+              <span v-else>本次启动后尚无检测记录</span>
+              <span v-if="scanner.lastCheck">（{{ formatDate(scanner.lastCheck) }}）</span>。
+              扫描器不可用时，外部来信进入{{ scanner.failureFolder === 'spam' ? '垃圾邮件夹' : '收件箱' }}。此项由部署配置控制。
+            </div>
             <div class="form-actions"><button class="btn primary" type="submit" :disabled="spamPolicyBusy"><LoaderCircle v-if="spamPolicyBusy" class="spin" :size="15" /><Save v-else :size="15" />保存识别策略</button></div>
           </form>
         </section>

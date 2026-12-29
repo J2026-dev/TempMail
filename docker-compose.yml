@@ -88,6 +88,7 @@ services:
       SMTP_TLS_CERT_PATH: /run/tempmail-tls/tls.crt
       RSPAMD_URL: http://rspamd:11333
       RSPAMD_TIMEOUT_MS: ${RSPAMD_TIMEOUT_MS:-15000}
+      RSPAMD_QUARANTINE_ON_FAILURE: ${RSPAMD_QUARANTINE_ON_FAILURE:-0}
     depends_on:
       tempmail-db:
         condition: service_healthy
