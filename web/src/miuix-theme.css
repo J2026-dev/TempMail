@@ -5,31 +5,17 @@
  * Design system synced with cloudflare_temp_email_miuix_frontend.
  * ============================================================================ */
 
-:root[data-miuix="true"] {
-  /* Miuix Crisp Light Palette */
-  --bg: #f5f7f5;
-  --surface: #ffffff;
-  --surface-2: #f8faf9;
-  --surface-3: #eaf0ee;
-  --ink: #1c292d;
-  --ink-soft: #405258;
-  --muted: #65757a;
-  --faint: #829095;
-  --line: #dce5e2;
-  --line-soft: #e8eeec;
-  --primary: #386a70;
-  --primary-strong: #2b555b;
-  --primary-soft: #e5f0ef;
-  --on-primary: #ffffff;
-  --blue: #496b91;
-  --blue-soft: #eaf0f6;
+:root[data-miuix="true"]:not([data-theme="dark"]) {
   --coral: #dc2626;
   --coral-soft: #fef2f2;
   --amber: #b45309;
   --amber-soft: #fef9c3;
+}
 
-  --miuix-dark-cta: #263b3e;
-  --miuix-active-bg: #e8efed;
+:root[data-miuix="true"] {
+  /* Brand and surface colors come from the shared theme-tokens.css. */
+  --miuix-dark-cta: var(--primary);
+  --miuix-active-bg: var(--primary-soft);
   --miuix-list-bg: #ffffff;
   --miuix-success: #237553;
   --miuix-success-soft: #eaf5ef;
@@ -42,9 +28,9 @@
   --panel-padding: 22px;
   --panel-gap: 16px;
   --bar-height: 56px;
-  --focus-ring: 0 0 0 3px rgba(56, 106, 112, 0.18);
-  --shadow-tight: 0 8px 24px rgba(28, 41, 45, 0.08);
-  --shadow: 0 24px 60px rgba(28, 41, 45, 0.2);
+  --focus-ring: 0 0 0 3px color-mix(in srgb, var(--primary) 18%, transparent);
+  --shadow-tight: 0 8px 24px rgba(25, 41, 65, 0.08);
+  --shadow: 0 24px 60px rgba(25, 41, 65, 0.2);
 
   /* Typography */
   --miuix-font-misans: "MiSans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
@@ -60,36 +46,13 @@
 }
 
 :root[data-miuix="true"][data-theme="dark"] {
-  /* Miuix Crisp Dark OLED-Slate Palette */
-  --bg: #151b1d;
-  --surface: #1d2628;
-  --surface-2: #202a2c;
-  --surface-3: #2a3738;
-  --ink: #edf3f1;
-  --ink-soft: #d0ddda;
-  --muted: #a3b5b2;
-  --faint: #829491;
-  --line: #344344;
-  --line-soft: #2a3738;
-  --primary: #91c9bf;
-  --primary-strong: #b2ddd5;
-  --primary-soft: rgba(89, 151, 141, 0.19);
-  --on-primary: #142321;
-  --blue: #a8bfd8;
-  --blue-soft: rgba(89, 119, 151, 0.2);
-  --coral: #f87171;
-  --coral-soft: rgba(239, 68, 68, 0.14);
-  --amber: #fbbf24;
-  --amber-soft: rgba(245, 158, 11, 0.16);
-
-  --miuix-dark-cta: #386a70;
-  --miuix-active-bg: #2a3939;
-  --miuix-list-bg: #182123;
+  --miuix-dark-cta: #3865c7;
+  --miuix-list-bg: #131f33;
   --miuix-success: #78c69b;
   --miuix-success-soft: rgba(53, 134, 90, 0.18);
   --miuix-dimming: rgba(0, 0, 0, 0.65);
 
-  --focus-ring: 0 0 0 3px rgba(145, 201, 191, 0.24);
+  --focus-ring: 0 0 0 3px color-mix(in srgb, var(--primary) 24%, transparent);
   --shadow-tight: 0 10px 28px rgba(0, 0, 0, 0.45);
   --shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
 }
@@ -255,7 +218,7 @@ html[data-miuix="true"] body .themed-select-menu .themed-select-option {
 }
 html[data-miuix="true"] body .themed-select-menu .themed-select-option[data-active="true"] {
   background: var(--miuix-active-bg);
-  color: var(--ink);
+  color: var(--primary-strong);
 }
 html[data-miuix="true"] body .themed-select-menu .themed-select-option[aria-selected="true"] {
   color: var(--primary);
@@ -551,7 +514,7 @@ html[data-miuix="true"] #app .mailbox-switcher .mailbox-item:hover {
 }
 html[data-miuix="true"] #app .mailbox-switcher .mailbox-item[aria-pressed="true"] {
   background: var(--miuix-active-bg);
-  color: var(--ink);
+  color: var(--primary-strong);
   font-weight: 600;
 }
 
@@ -595,12 +558,12 @@ html[data-miuix="true"] #app .mail-shell .sidebar-link:hover {
 }
 html[data-miuix="true"] #app .mail-shell .folder-nav .active {
   background: var(--miuix-active-bg);
-  color: var(--ink);
+  color: var(--primary-strong);
   font-weight: 600;
   box-shadow: none;
 }
 html[data-miuix="true"] #app .mail-shell .folder-nav .active svg {
-  color: var(--ink);
+  color: var(--primary-strong);
 }
 html[data-miuix="true"] #app .mail-shell .folder-nav b {
   font-size: 12px;
@@ -714,8 +677,8 @@ html[data-miuix="true"] #app .preview {
 html[data-miuix="true"] #app .code-badge {
   border-radius: 999px;
   padding: 1px 7px;
-  background: var(--miuix-success-soft);
-  color: var(--miuix-success);
+  background: var(--primary-soft);
+  color: var(--primary);
   font-size: 11.5px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -760,14 +723,14 @@ html[data-miuix="true"] #app .sender-info {
   color: var(--muted);
 }
 
-/* Verification Code Banner: Fresh Soft Green + Left-Aligned Code */
+/* Verification Code Banner: Soft Blue + Left-Aligned Code */
 html[data-miuix="true"] #app .code-callout {
   justify-content: flex-start;
   gap: 14px;
   padding: 10px 15px;
   border-radius: 10px;
-  background: var(--miuix-success-soft);
-  color: var(--miuix-success);
+  background: var(--primary-soft);
+  color: var(--primary);
   font-size: 13.5px;
   font-weight: 600;
 }
@@ -781,7 +744,7 @@ html[data-miuix="true"] #app .code-callout div {
 html[data-miuix="true"] #app .code-callout strong {
   display: inline-block;
   margin-top: 0;
-  color: var(--miuix-success);
+  color: var(--primary);
   font-size: 17px;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.06em;
@@ -790,14 +753,14 @@ html[data-miuix="true"] #app .code-callout .btn {
   min-height: 32px;
   padding: 0 12px;
   font-size: 13px;
-  color: var(--miuix-success);
+  color: var(--primary);
   border-color: currentColor;
   background: var(--surface);
 }
 html[data-miuix="true"] #app .code-callout .btn:hover {
-  background: var(--miuix-success);
-  color: #ffffff;
-  border-color: var(--miuix-success);
+  background: var(--primary);
+  color: var(--on-primary);
+  border-color: var(--primary);
 }
 
 /* High-Contrast Deep Ink Mail Body */
@@ -857,7 +820,7 @@ html[data-miuix="true"] #app .console-nav > :is(a, button):hover {
 }
 html[data-miuix="true"] #app .console-nav > :is(a, button).active {
   background: var(--miuix-active-bg);
-  color: var(--ink);
+  color: var(--primary-strong);
   font-weight: 600;
   box-shadow: none;
 }

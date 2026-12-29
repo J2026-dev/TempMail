@@ -8,6 +8,7 @@ import { config, validateConfig } from './config.js';
 import { query, migrate, closeDb } from './db.js';
 import { loadSession } from './auth.js';
 import { asyncRoute, clientIp, originGuard, csrfGuard } from './http.js';
+import { pluginKeys, publicPlugins } from './plugins.js';
 import { getSettings } from './settings.js';
 import { bootstrap } from './bootstrap.js';
 import { registerRemoteImageRoute } from './mail/remote-images.js';
@@ -92,10 +93,11 @@ app.get('/health', asyncRoute(async (req, res) => {
 }));
 
 app.get('/api/meta', asyncRoute(async (req, res) => {
-  const settings = await getSettings(['app_name', 'setup_completed', 'registration_enabled', 'anonymous_mailbox_enabled', 'mail_auto_load_remote_images']);
+  const settings = await getSettings(['app_name', 'setup_completed', 'registration_enabled', 'anonymous_mailbox_enabled', ...pluginKeys, 'mail_auto_load_remote_images']);
   res.json({
     ok: true,
     data: {
+      plugins: publicPlugins(settings),
       appName: settings.app_name ?? config.appName,
       setupCompleted: Boolean(settings.setup_completed),
       registrationEnabled: Boolean(settings.registration_enabled),

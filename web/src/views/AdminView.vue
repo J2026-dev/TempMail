@@ -1,11 +1,13 @@
 <script setup>
+import PluginCard from '../components/PluginCard.vue';
+import { plugins } from '../lib/plugins.js';
 import ThemedSelect from '../components/ThemedSelect.vue';
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   Activity, ArrowLeftRight, AtSign, Bot, CheckCircle2, ChevronLeft, ChevronRight,
   CircleAlert, Cloud, Copy, DatabaseBackup, Download, ExternalLink, Eye, Globe2, Inbox,
-  KeyRound, LoaderCircle, LockKeyhole, Mail, MailOpen, Play, Plus, Power, RefreshCw, RotateCcw, Save,
+  KeyRound, LoaderCircle, LockKeyhole, Mail, MailOpen, Play, Plus, Power, Puzzle, RefreshCw, RotateCcw, Save,
   ScrollText, Send, ShieldAlert, ShieldCheck, SlidersHorizontal, Sparkles, Trash2, Upload, UserRound,
   Users, X
 } from 'lucide-vue-next';
@@ -35,6 +37,7 @@ const tabs = [
   { id: 'queue', label: '发件队列', icon: Send },
   { id: 'audit', label: '审计日志', icon: ScrollText },
   { id: 'settings', label: '系统设置', icon: SlidersHorizontal },
+  { id: 'plugins', label: '插件管理', icon: Puzzle },
   { id: 'telegram', label: 'Telegram', icon: Bot },
   { id: 'backup', label: '备份与恢复', icon: DatabaseBackup },
   { id: 'migration', label: 'Cloudflare 迁移', icon: ArrowLeftRight }
@@ -66,6 +69,7 @@ async function readLatest(key, fetcher, apply) {
 }
 const busy = ref('');
 const overview = ref(null);
+const pluginsReady = ref(false);
 const users = ref([]); const usersTotal = ref(0); const userPage = ref(1); const userSearch = ref('');
 const domains = ref([]); const expandedDomain = ref('');
 const domainMailboxes = reactive({}); const catchAllDrafts = reactive({}); const domainMailboxLoading = ref('');
@@ -571,6 +575,13 @@ async function loadCurrent() {
     else if (activeTab.value === 'queue') await loadQueue();
     else if (activeTab.value === 'audit') await loadAudit();
     else if (activeTab.value === 'settings' || activeTab.value === 'telegram') await loadSettings();
+    else if (activeTab.value === 'plugins') {
+      pluginsReady.value = false;
+      await readLatest('plugins', signal => api('/api/admin/plugins', { signal }), data => {
+        appState.meta.plugins = data;
+        pluginsReady.value = true;
+      });
+    }
     else if (activeTab.value === 'backup') await Promise.all([loadSettings(), loadBackups()]);
     else if (activeTab.value === 'migration') await loadMigration();
   } catch (error) { if (request === currentRequest && !disposed) toastError(error); }
@@ -1535,6 +1546,16 @@ onMounted(loadCurrent);
           </section>
           <div class="settings-actions"><button class="btn primary" type="submit" :disabled="busy === 'system'"><LoaderCircle v-if="busy === 'system'" class="spin" :size="15" /><ShieldCheck v-else :size="15" />保存系统设置</button></div>
         </form>
+      </section>
+
+      <section v-else-if="activeTab === 'plugins'" class="stack">
+        <p class="small">启用后显示在首页和收件箱。修改自动保存，访客刷新后生效。小屏幕会自动缩小。</p>
+        <template v-if="pluginsReady">
+          <template v-for="plugin in plugins" :key="plugin.id">
+            <PluginCard v-if="appState.meta.plugins?.[plugin.id]" :plugin="plugin" :options="appState.meta.plugins[plugin.id]" />
+          </template>
+        </template>
+        <p v-else-if="!loading" role="alert">无法读取插件设置，请刷新重试。</p>
       </section>
 
       <section v-else-if="activeTab === 'telegram'" class="stack">

@@ -10,6 +10,7 @@ import { config } from '../config.js';
 import { scannerStatus } from '../mail/inbound-security.js';
 import { asyncRoute, sendData, ApiError, boundRequestBody } from '../http.js';
 import { requireAdmin } from '../auth.js';
+import { pluginKeys, plugins, publicPlugins } from '../plugins.js';
 import { getSetting, getSettings, setSetting, setSettings } from '../settings.js';
 import { applyPrivateSiteChange, preparePrivateSiteChange } from '../private-site.js';
 import { normalizeDomain, normalizeMailboxLocalPart, generateDkim, encryptedDkim, dnsRecords, isUsableCatchAllMailbox } from '../domains.js';
@@ -924,6 +925,23 @@ const settingKeys = [
   'webdav_allow_http', 'backup_schedule', 'backup_location', 'backup_retention_days', 'backup_local_retention_days', 'web_domain', 'public_ip',
   'private_site_enabled', 'ai_enabled', 'ai_base_url', 'ai_model', 'ai_system_prompt'
 ];
+
+router.get('/plugins', asyncRoute(async (req, res) => {
+  sendData(res, publicPlugins(await getSettings(pluginKeys)));
+}));
+
+router.patch('/plugins/:id', asyncRoute(async (req, res) => {
+  const plugin = plugins.get(req.params.id);
+  if (!plugin) throw new ApiError(404, '插件不存在', 'unknown_plugin');
+  const options = plugin.schema.parse(req.body);
+  await transaction(async client => {
+    await setSetting(plugin.key, options, client.query.bind(client));
+    await audit(req, 'admin.plugin.update', {
+      targetType: 'plugin', targetId: req.params.id, metadata: options
+    }, client);
+  });
+  sendData(res, options);
+}));
 
 router.get('/spam-policy', asyncRoute(async (req, res) => {
   const stored = await getSetting('spam_policy', {});

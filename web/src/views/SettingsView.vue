@@ -1,4 +1,5 @@
 <script setup>
+import { plugins, hidePlugin, hiddenPlugins } from '../lib/plugins.js';
 import ThemedSelect from '../components/ThemedSelect.vue';
 import { vDialogFocus } from '../components/dialogFocus.js';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
@@ -316,7 +317,7 @@ onMounted(refreshAll);
         <RouterLink v-for="tab in tabs" :key="tab.id" :to="`/settings/${tab.id}`" :class="{ active: activeTab === tab.id }" :aria-current="activeTab === tab.id ? 'page' : undefined">
           <component :is="tab.icon" :size="16" /><span>{{ tab.label }}</span>
         </RouterLink>
-        <div class="settings-nav-note"><ShieldCheck :size="15" /><span>所有修改都会写入审计日志。</span></div>
+        <div class="settings-nav-note"><ShieldCheck :size="15" /><span>账户和邮箱的修改会写入审计日志。</span></div>
       </nav>
     </template>
     <div class="settings-main">
@@ -331,6 +332,15 @@ onMounted(refreshAll);
             </div>
             <div class="alert"><strong>账户与邮箱是两种身份。</strong>账户可以统一管理多个邮箱。使用邮箱密码登录时只能访问指定信箱。管理员账户还可以进入管理后台处理域名、发件队列与备份。</div>
             <div class="btn-row"><RouterLink to="/mail" class="btn primary"><Mail :size="15" />进入邮箱工作台</RouterLink><RouterLink v-if="appState.session?.role === 'admin'" to="/admin" class="btn"><ShieldCheck :size="15" />管理后台</RouterLink></div>
+          </div>
+          <div v-if="plugins.some(p => appState.meta.plugins?.[p.id]?.enabled)" class="card settings-card">
+            <div class="section-heading"><div><h2>插件显示</h2><p>仅保存在当前浏览器，不影响其他访客。</p></div></div>
+            <template v-for="plugin in plugins" :key="plugin.id">
+              <label v-if="appState.meta.plugins?.[plugin.id]?.enabled" class="btn-row">
+                <input type="checkbox" :checked="!hiddenPlugins[plugin.id]" @change="hidePlugin(plugin.id, !$event.target.checked)" />
+                在本机显示{{ plugin.name }}
+              </label>
+            </template>
           </div>
           <div class="card settings-card">
             <div class="section-heading"><div><h2>会话保护</h2></div><Settings2 :size="22" /></div>
