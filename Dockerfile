@@ -34,7 +34,11 @@ COPY --from=build /app/package.json ./package.json
 COPY --from=build /app/server ./server
 COPY db ./db
 COPY --from=build /app/web/dist ./web/dist
-RUN groupadd --system --gid 10001 tempmail \
+# The updater deliberately uses umask 077. Git/tar can therefore supply root-only
+# files even though the container runs as UID 10001. Normalize only packaged
+# code and static assets; keep them root-owned and not writable by the app.
+RUN chmod -R a+rX,go-w /app/server /app/db /app/web /app/package.json \
+    && groupadd --system --gid 10001 tempmail \
     && useradd --system --uid 10001 --gid tempmail --home-dir /app --shell /usr/sbin/nologin tempmail \
     && mkdir -p /app/backups /app/uploads \
     && chown -R tempmail:tempmail /app/backups /app/uploads

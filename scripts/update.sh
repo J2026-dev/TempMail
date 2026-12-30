@@ -7,7 +7,7 @@ ROOT_DIR="${TEMPMAIL_DIR:-/opt/tempmail}"
 REPO_SLUG="${TEMPMAIL_REPO:-J2026-dev/TempMail}"
 REPO_REF="${TEMPMAIL_REF:-}"
 WORK_DIR=""
-MODE="${1:-update}"
+MODE="${1:-}"
 [[ $# -gt 0 ]] && shift || true
 
 log() { printf '\033[1;32m[tempmail-update]\033[0m %s\n' "$*"; }
@@ -449,7 +449,7 @@ case "$MODE" in
       die "回滚未完成，请检查上方恢复状态"
     fi
     ;;
-  update|--update) ;;
+  ""|update|--update) ;;
   *)
     die "用法：$0 [update|rollback [快照|latest] [--yes]|list]"
     ;;
@@ -464,32 +464,42 @@ if [[ $# -ne 0 ]]; then
     || die "--git-ref 不能与其他更新来源参数同时使用"
   GIT_REF="$2"
   [[ "$GIT_REF" =~ ^[0-9a-f]{40}$ ]] || die "必须指定完整的 40 位提交号"
-elif [[ -z "$SOURCE_DIR" && -z "$REPO_REF" && -z "$ARCHIVE_SHA256" && -t 0 ]]; then
-  choose_update_source
+elif [[ -z "$SOURCE_DIR" && -z "$REPO_REF" && -z "$ARCHIVE_SHA256" ]]; then
+  if [[ -t 0 ]]; then
+    choose_update_source
+  elif [[ -z "$MODE" ]]; then
+    die "非交互更新 main 请显式运行 tempmail update"
+  fi
 fi
 
 if [[ -z "$SOURCE_DIR" ]]; then
   valid_repo
-  if [[ -n "$GIT_REF" ]]; then
+  if [[ -z "$REPO_REF" && -z "$ARCHIVE_SHA256" ]]; then
     require_git
     WORK_DIR="$(mktemp -d)"
     SOURCE_DIR="$WORK_DIR/source"
-    log "核验并获取固定 Git 提交 $REPO_SLUG@$GIT_REF"
+    log "获取 GitHub 仓库 $REPO_SLUG@${GIT_REF:-main}"
     safe_git init --quiet --template= --object-format=sha1 "$SOURCE_DIR" || die "无法初始化独立 Git 目录"
+    # Resolve main only once. Checkout and record the exact commit from this fetch.
     safe_git -C "$SOURCE_DIR" fetch --quiet --no-tags --depth=1 --no-recurse-submodules \
-      "https://github.com/$REPO_SLUG.git" "$GIT_REF" || die "固定提交下载或对象校验失败"
-    [[ "$(safe_git -C "$SOURCE_DIR" rev-parse --verify 'FETCH_HEAD^{commit}')" == "$GIT_REF" ]] \
+      "https://github.com/$REPO_SLUG.git" "${GIT_REF:-refs/heads/main}" || die "Git 下载或对象校验失败"
+    REPO_REF="$(safe_git -C "$SOURCE_DIR" rev-parse --verify 'FETCH_HEAD^{commit}')" \
+      || die "无法解析下载的 Git 提交"
+    [[ "$REPO_REF" =~ ^[0-9a-f]{40}$ ]] || die "下载的 Git 提交号无效"
+    [[ -z "$GIT_REF" || "$REPO_REF" == "$GIT_REF" ]] \
       || die "下载的 Git 提交与可信提交号不匹配，更新已中止"
-    safe_git -C "$SOURCE_DIR" checkout --quiet --detach --no-recurse-submodules "$GIT_REF" \
-      || die "检出固定提交失败"
-    [[ "$(safe_git -C "$SOURCE_DIR" rev-parse --verify HEAD)" == "$GIT_REF" ]] \
+    log "检出 $REPO_SLUG@$REPO_REF"
+    safe_git -C "$SOURCE_DIR" checkout --quiet --detach --no-recurse-submodules "$REPO_REF" \
+      || die "检出 Git 提交失败"
+    [[ "$(safe_git -C "$SOURCE_DIR" rev-parse --verify HEAD)" == "$REPO_REF" ]] \
       || die "检出版本不匹配，更新已中止"
   else
     [[ "$REPO_REF" =~ ^[0-9a-f]{40}$ && "$ARCHIVE_SHA256" =~ ^[0-9a-f]{64}$ ]] \
-      || die "请使用交互更新、--git-ref <可信完整提交>、可信 TEMPMAIL_REF 和 TEMPMAIL_SHA256，或已验证的 TEMPMAIL_SOURCE_DIR"
+      || die "归档更新必须同时指定可信的 TEMPMAIL_REF（40 位提交号）和 TEMPMAIL_SHA256（64 位摘要）"
     WORK_DIR="$(mktemp -d)"
     log "下载固定版本 $REPO_SLUG@$REPO_REF"
-    retry curl -fL --connect-timeout 20 --max-time 180 \
+    # Treat a redirect as a download error rather than following it or saving its body.
+    retry curl -q --proto '=https' --fail --location --max-redirs 0 --connect-timeout 20 --max-time 180 \
       "https://codeload.github.com/$REPO_SLUG/tar.gz/$REPO_REF" -o "$WORK_DIR/repo.tar.gz" || die "下载失败"
     (cd "$WORK_DIR" && printf '%s  repo.tar.gz\n' "$ARCHIVE_SHA256" | sha256sum -c -) || die "归档摘要不匹配，更新已中止"
     SOURCE_DIR="$WORK_DIR/source"

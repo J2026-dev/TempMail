@@ -32,9 +32,7 @@ disable_admin_reset() {
   fi
 }
 
-# Do not turn a moving branch or an archive's self-calculated digest into a trust anchor.
-# The Git route accepts an independently verified exact commit, checks its object ID,
-# and fetches by that ID (never by the displayed branch name).
+# Only a GitHub owner/repository slug may be configured, never a transport or URL.
 valid_repo() {
   [[ "$REPO_SLUG" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] \
     || die "GitHub 仓库格式无效，应为 owner/repo"
@@ -51,29 +49,27 @@ safe_git() {
 }
 
 require_git() {
-  command -v git >/dev/null 2>&1 || die "Git 提交更新需要 git，请通过可信系统软件源安装 git，或选择归档/本地源码更新"
+  command -v git >/dev/null 2>&1 || die "Git 更新需要 git，请通过可信系统软件源安装 git，或选择归档/本地源码更新"
 }
 
 choose_update_source() {
-  local choice candidate advertised_ref answer
-  printf '\n更新方式（不信任未经确认的 main 或自算摘要）：\n' >&2
-  printf '  1. GitHub 固定提交（推荐，只需可信完整提交号）\n' >&2
+  local choice answer
+  printf '\n更新方式（GitHub 仓库：%s）：\n' "$REPO_SLUG" >&2
+  printf '  M. GitHub main 最新提交（默认）\n' >&2
+  printf '  1. GitHub 固定提交（需可信完整提交号）\n' >&2
   printf '  2. GitHub 固定归档（需可信提交号和 SHA-256）\n' >&2
   printf '  3. 已验证的本地源码目录\n  0. 取消\n' >&2
-  read -r -p '请选择 [1]: ' choice || die "输入已结束，更新已中止"
-  case "${choice:-1}" in
+  read -r -p '请选择 [M]: ' choice || die "输入已结束，更新已中止"
+  case "${choice:-M}" in
+    M|m)
+      valid_repo
+      require_git
+      log "目标：$REPO_SLUG@main"
+      ;;
     1)
       valid_repo
       require_git
-      if candidate="$(safe_git ls-remote --exit-code "https://github.com/$REPO_SLUG.git" refs/heads/main 2>/dev/null)"; then
-        read -r candidate advertised_ref <<< "$candidate"
-        if [[ "$candidate" =~ ^[0-9a-f]{40}$ && "$advertised_ref" == refs/heads/main ]]; then
-          log "GitHub main 当前报告的提交：$candidate（仅供查看，不是独立可信证明）"
-        fi
-      else
-        warn "无法查询 main；仍可输入独立核验的指定提交"
-      fi
-      read -r -p '请输入已从可信渠道核验的完整 40 位提交号（不能直接信任上述查询结果）: ' GIT_REF \
+      read -r -p '请输入已从可信渠道核验的完整 40 位提交号: ' GIT_REF \
         || die "输入已结束，更新已中止"
       [[ "$GIT_REF" =~ ^[0-9a-f]{40}$ ]] || die "必须指定完整的 40 位提交号"
       log "目标：$REPO_SLUG@$GIT_REF"

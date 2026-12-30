@@ -70,5 +70,18 @@ jobs:
           cp .env.example .env
           docker compose --env-file .env config --quiet
 
-      - name: Build container image
-        run: docker build --tag tempmail-app:ci .
+      - name: Build container image from restrictive update source
+        run: |
+          context="$(mktemp -d)"
+          trap 'rm -rf -- "$context"' EXIT
+          git archive HEAD | (umask 077; tar --no-same-permissions -xf - -C "$context")
+          test "$(stat -c %a "$context/server/src/index.js")" = 600
+          test "$(stat -c %a "$context/db")" = 700
+          docker build --tag tempmail-app:ci "$context"
+
+      - name: Start non-root container and migrate disposable PostgreSQL 15
+        run: |
+          pg_image="$(awk '$1=="image:" && $2 ~ /^postgres:15-alpine@sha256:/ {print $2}' docker-compose.yml)"
+          [[ "$pg_image" =~ ^postgres:15-alpine@sha256:[0-9a-f]{64}$ ]]
+          docker pull "$pg_image"
+          bash scripts/test-container-start.sh

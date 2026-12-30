@@ -38,7 +38,7 @@
 bash scripts/install.sh
 ```
 
-从 [项目仓库](https://github.com/J2026-dev/TempMail) 取得源码，并用独立可信渠道提供的完整提交号核对版本。远程升级必须同时指定完整提交和压缩包 SHA-256，详见部署文档。
+从 [项目仓库](https://github.com/J2026-dev/TempMail) 取得源码。默认远程升级使用该 GitHub 仓库的 main；需要可复现的版本时仍可指定完整提交号，使用归档时须同时提供可信的 SHA-256。
 
 安装器会引导填写：
 
@@ -96,7 +96,7 @@ tempmail backup create webdav
 tempmail backup restore tempmail-20261202T030000Z.tmbackup
 ```
 
-`tempmail update` 或菜单第 8 项可交互选择固定 Git 提交、固定归档或已验证的本地源码。推荐从可信渠道取得完整提交号后输入并确认；`main` 查询结果仅供参考，不会直接执行。非交互方式为 `tempmail update --git-ref <可信完整40位提交号>`，也保留上述本地目录方式。旧版更新器需要先使用已核验源码升级一次。
+`tempmail update` 或菜单第 8 项默认从配置的 GitHub 仓库（默认 J2026-dev/TempMail）的 main 获取最新提交，交互终端确认一次即可；显式非交互执行 `tempmail update` 也可更新。更新器仍校验 HTTPS 和 Git 对象，单次获取后以实际提交号检出并记录，不在执行过程中再次跟随分支。需要固定版本时使用 `tempmail update --git-ref <完整40位提交号>`；归档摘要、本地已验证目录和自动回滚均保留。默认模式信任仓库维护者及 GitHub HTTPS，不代替独立的发布签名。旧版更新器需要先使用固定提交或已核验源码升级一次。
 
 也可以进入安装目录后运行 `./scripts/manage.sh`：
 

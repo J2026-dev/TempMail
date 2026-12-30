@@ -79,6 +79,26 @@ install_docker() {
   docker compose version >/dev/null 2>&1 || die "请先通过可信软件源安装 Docker Engine 和 Compose 插件"
 }
 
+prepare_bind_mounts() {
+  # umask 077 also applies to extracted sources. Only expose static mounts.
+  local base="$INSTALL_DIR/docker" path
+  [[ -d "$base" && ! -L "$base" ]] || return 0
+  local -a files=("$base/caddy-entrypoint.sh" "$base/tls-sync.sh")
+  if [[ -d "$base/postgres-init" && ! -L "$base/postgres-init" ]]; then
+    chmod a+rX,go-w -- "$base/postgres-init"
+    files+=("$base"/postgres-init/*.sh)
+  fi
+  if [[ ! -L "$base/rspamd" && -d "$base/rspamd/local.d" && ! -L "$base/rspamd/local.d" ]]; then
+    chmod a+rX,go-w -- "$base/rspamd/local.d"
+    files+=("$base"/rspamd/local.d/*.{conf,inc})
+  fi
+  for path in "${files[@]}"; do
+    [[ -f "$path" && ! -L "$path" ]] || continue
+    if [[ "$path" == "$base"/postgres-init/* ]]; then chmod u+x -- "$path"; fi
+    chmod a+rX,go-w -- "$path"
+  done
+}
+
 prepare_source() {
   local source_dir launcher_tmp
   source_dir="$(cd "$SCRIPT_DIR/.." && pwd -P)"
@@ -86,7 +106,8 @@ prepare_source() {
   if [[ "$source_dir" != "$(cd "$INSTALL_DIR" && pwd -P)" ]]; then
     copy_project "$source_dir" "$INSTALL_DIR" || die "复制项目文件失败"
   fi
-  chmod +x "$INSTALL_DIR"/scripts/*.sh "$INSTALL_DIR"/docker/postgres-init/*.sh 2>/dev/null || true
+  chmod +x "$INSTALL_DIR"/scripts/*.sh 2>/dev/null || true
+  prepare_bind_mounts
   launcher_tmp="$(mktemp)"
   printf '#!/usr/bin/env bash\nexec env TEMPMAIL_DIR=%q bash %q "$@"\n' \
     "$INSTALL_DIR" "$INSTALL_DIR/scripts/manage.sh" > "$launcher_tmp"
@@ -101,14 +122,62 @@ detect_ip() {
   printf '%s' "$detected"
 }
 
+# Consume both streams without retaining or printing any source lines.
+startup_hints() {
+  LC_ALL=C awk '
+    /EACCES|permission denied/ { access_error=1 }
+    /MODULE_NOT_FOUND|Cannot find (module|package)|ERR_ACCESS_DENIED/ { module=1 }
+    /数据库迁移文件已被修改|[Mm]igration checksum mismatch/ { migration=1 }
+    /ECONNREFUSED|ENOTFOUND tempmail-db|password authentication failed|database system is not yet accepting connections|tempmail-db is unhealthy/ { db=1 }
+    /[Oo]ut of memory|OOMKilled|heap limit Allocation failed/ { oom=1 }
+    END {
+      if (access_error) print "EACCES"
+      if (module) print "MODULE_UNREADABLE"
+      if (migration) print "MIGRATION_CHECKSUM"
+      if (db) print "DB_UNAVAILABLE"
+      if (oom) print "OOM"
+    }'
+}
+
+diagnose_startup() {
+  local message=APP_HEALTH_TIMEOUT hints="${2:-}" state kind summary=''
+  if [[ ${1:-} =~ ^[1-9][0-9]{0,2}$ ]]; then message="COMPOSE_UP_FAILED exit=$1"; fi
+  # Probe before rollback, with a time limit. Never dump inspect or health data.
+  state="$(timeout -k 1 5 docker inspect -f '{{.State.ExitCode}} {{.State.OOMKilled}}' tempmail-app 2>/dev/null)" || state=''
+  if [[ "$state" =~ ^(0|[1-9][0-9]{0,2})\ (true|false)$ ]]; then
+    message+=" app_exit=${BASH_REMATCH[1]}"
+    [[ ${BASH_REMATCH[2]} == true ]] && hints+=' OOM'
+  fi
+  hints+="$(timeout -k 1 5 docker logs --tail 80 tempmail-app 2>&1 | startup_hints 2>/dev/null)" || :
+  for kind in EACCES MODULE_UNREADABLE MIGRATION_CHECKSUM DB_UNAVAILABLE OOM; do
+    [[ "$hints" == *"$kind"* ]] && summary+=" $kind"
+  done
+  warn "$message${summary:- UNKNOWN}"
+}
+
+compose_up() {
+  local hints status
+  if hints="$(
+    (cd "$INSTALL_DIR" && "${COMPOSE[@]}" up -d "$@") 2>&1 | startup_hints 2>/dev/null
+    # The filter must not mask or replace the Compose exit code.
+    exit "${PIPESTATUS[0]}"
+  )"; then
+    return 0
+  else
+    status=$?
+  fi
+  diagnose_startup "$status" "$hints" || :
+  return "$status"
+}
+
 wait_healthy() {
-  local attempt state
-  for attempt in $(seq 1 40); do
+  local attempt state attempts="${1:-40}" delay="${2:-3}"
+  for ((attempt=0; attempt<attempts; attempt++)); do
     state="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' tempmail-app 2>/dev/null || true)"
     [[ "$state" == "healthy" ]] && return 0
-    sleep 3
+    sleep "$delay"
   done
-  warn "tempmail-app 当前状态：${state:-未知}"
+  diagnose_startup || :
   return 1
 }
 
@@ -280,7 +349,7 @@ main() {
   check_ports
 
   if [[ ! -f "$ENV_FILE" ]]; then
-    log "写入 $ENV_FILE"
+    log "写入安装配置"
     cat > "$ENV_FILE" <<ENV
 NODE_ENV=production
 APP_NAME=Temp Mail
@@ -332,16 +401,11 @@ ENV
   fi
 
   log "构建并启动 tempmail-db / tempmail-app / tempmail-caddy"
-  (cd "$INSTALL_DIR" && "${COMPOSE[@]}" up -d --build)
+  # Already diagnosed: preserve the failure without repeating the ERR warning.
+  compose_up --build || exit $?
+  wait_healthy 60 5 || exit $?
 
-  local attempt health admin_count
-  for attempt in $(seq 1 60); do
-    health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' tempmail-app 2>/dev/null || true)"
-    [[ "$health" == "healthy" ]] && break
-    sleep 5
-  done
-  [[ "$health" == "healthy" ]] || die "tempmail-app 未通过健康检查，请运行 cd $INSTALL_DIR && docker compose logs tempmail-app"
-
+  local attempt admin_count
   admin_count="$(docker exec tempmail-db psql -U postgres -d tempmail -Atc "SELECT count(*) FROM users WHERE role='admin'" 2>/dev/null || printf '0')"
   if [[ "${admin_count:-0}" == "0" && -z "${ADMIN_PASSWORD:-}" ]]; then
     ADMIN_PASSWORD="$(openssl rand -hex 12)"
@@ -361,13 +425,8 @@ ENV
     }
     set_env_line ADMIN_PASSWORD "$ADMIN_PASSWORD"
     warn "数据库中没有管理员，已生成新的管理员密码并重启应用"
-    (cd "$INSTALL_DIR" && "${COMPOSE[@]}" up -d --no-deps --force-recreate tempmail-app)
-    for attempt in $(seq 1 40); do
-      health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' tempmail-app 2>/dev/null || true)"
-      [[ "$health" == "healthy" ]] && break
-      sleep 3
-    done
-    [[ "$health" == "healthy" ]] || die "重建 tempmail-app 后健康检查失败"
+    compose_up --no-deps --force-recreate tempmail-app || exit $?
+    wait_healthy || exit $?
     admin_count="$(docker exec tempmail-db psql -U postgres -d tempmail -Atc "SELECT count(*) FROM users WHERE role='admin'" 2>/dev/null || printf '0')"
   fi
   if [[ "${admin_count:-0}" == "0" ]]; then
@@ -378,13 +437,8 @@ ENV
   if [[ -n "${ADMIN_PASSWORD:-}" ]]; then
     unset ADMIN_PASSWORD
     sed -i 's/^ADMIN_PASSWORD=.*/ADMIN_PASSWORD=/' "$ENV_FILE"
-    (cd "$INSTALL_DIR" && "${COMPOSE[@]}" up -d --no-deps --force-recreate tempmail-app)
-    for attempt in $(seq 1 30); do
-      health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' tempmail-app 2>/dev/null || true)"
-      [[ "$health" == "healthy" ]] && break
-      sleep 3
-    done
-    [[ "$health" == "healthy" ]] || die "清理初始密码后应用健康检查失败"
+    compose_up --no-deps --force-recreate tempmail-app || exit $?
+    wait_healthy 30 || exit $?
   fi
 
   local dkim_selector="" dkim_key="" cert_state="待 DNS 生效" tls_state="待 DNS 生效"
@@ -408,7 +462,7 @@ ENV
       if docker exec tempmail-app test -s /run/tempmail-tls/tls.crt \
         && docker exec tempmail-app test -s /run/tempmail-tls/tls.key; then
         docker restart tempmail-app >/dev/null
-        wait_healthy || die "重载 SMTP TLS 证书后应用健康检查失败"
+        wait_healthy || exit $?
         if timeout 15 openssl s_client -starttls smtp -connect "127.0.0.1:25" \
           -servername "$SMTP_HOSTNAME" -verify_hostname "$SMTP_HOSTNAME" \
           -verify_return_error </dev/null >/dev/null 2>&1; then

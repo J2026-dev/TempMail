@@ -5,6 +5,16 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_DIR="$(mktemp -d)"
 trap 'rm -rf -- "$TEST_DIR"' EXIT
 
+# Stub the snapshot health probe and allow only local Git transport.
+unset TEMPMAIL_UPDATER_TMP TEMPMAIL_REPO TEMPMAIL_REF TEMPMAIL_SHA256 TEMPMAIL_SOURCE_DIR
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+export GIT_ALLOW_PROTOCOL=file GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_COUNT=0
+FIXTURE_BIN="$TEST_DIR/fixture-bin"
+mkdir -p "$FIXTURE_BIN"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$FIXTURE_BIN/docker"
+chmod +x "$FIXTURE_BIN/docker"
+export PATH="$FIXTURE_BIN:$PATH"
+
 make_root() {
   local root="$1"
   mkdir -p "$root/scripts"
@@ -101,9 +111,7 @@ grep -qx 'state=failed_rolled_back' "$failed_snapshot/metadata.env"
 # A wrapper redirects only the expected URL to that fixture; no test contacts GitHub.
 REAL_GIT="$(command -v git)"
 FIXTURE_REPO="$TEST_DIR/git-fixture"
-FIXTURE_BIN="$TEST_DIR/fixture-bin"
 GIT_CALLS="$TEST_DIR/git-calls"
-mkdir -p "$FIXTURE_BIN"
 make_source "$FIXTURE_REPO"
 cat > "$FIXTURE_REPO/scripts/install.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -121,11 +129,20 @@ export REAL_GIT FIXTURE_REPO GIT_CALLS PINNED_REF OTHER_REF
 cat > "$FIXTURE_BIN/git" <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
+printf '%s\n' "$*" >> "$GIT_CALLS"
+if [[ " $* " == *' fetch '* ]]; then
+  for flag in http.sslVerify=true http.followRedirects=false fetch.fsckObjects=true transfer.fsckObjects=true; do
+    [[ " $* " == *" -c $flag "* ]] || exit 99
+  done
+fi
+if [[ "${FIXTURE_BAD_REF:-}" == "${!#}" ]]; then
+  printf '%s\n' "${FIXTURE_RESULT:-invalid}"
+  exit 0
+fi
 args=("$@")
 for i in "${!args[@]}"; do
   case "${args[$i]}" in
     https://github.com/J2026-dev/TempMail.git)
-      printf '%s\n' "${args[*]}" >> "$GIT_CALLS"
       args[$i]="$FIXTURE_REPO"
       ;;
     https://*) echo 'Unexpected remote URL' >&2; exit 99 ;;
@@ -144,6 +161,7 @@ export FIXTURE_ARCHIVE
 cat > "$FIXTURE_BIN/curl" <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
+[[ "$1" == -q && " $* " == *" --proto =https "* && " $* " == *" --location --max-redirs 0 "* ]]
 [[ " $* " == *" https://codeload.github.com/J2026-dev/TempMail/tar.gz/$PINNED_REF "* ]]
 while [[ $# -gt 0 ]]; do
   if [[ "$1" == -o ]]; then cp -- "$FIXTURE_ARCHIVE" "$2"; exit 0; fi
@@ -157,8 +175,7 @@ export UPDATE_SCRIPT
 
 run_fixture_update() {
   local root="$1"; shift
-  PATH="$FIXTURE_BIN:$PATH" TEMPMAIL_DIR="$root" TEMPMAIL_UPDATE_TEST_MODE=1 \
-    TEMPMAIL_REPO=J2026-dev/TempMail TEMPMAIL_REF= TEMPMAIL_SHA256= TEMPMAIL_SOURCE_DIR= \
+  TEMPMAIL_DIR="$root" TEMPMAIL_UPDATE_TEST_MODE=1 \
     bash "$UPDATE_SCRIPT" update "$@" </dev/null
 }
 assert_untouched() {
@@ -166,6 +183,19 @@ assert_untouched() {
   grep -qx ADMIN_FORCE_RESET=1 "$1/.env"
   [[ ! -e "$1/.updates" ]]
 }
+# No repository override, pin or digest: fetch only main and detach at its actual tip.
+ROOT_MAIN="$TEST_DIR/root-main"
+make_root "$ROOT_MAIN" 1
+run_fixture_update "$ROOT_MAIN" > "$TEST_DIR/main.log"
+grep -Fq 'J2026-dev/TempMail@main' "$TEST_DIR/main.log"
+grep -Fq "J2026-dev/TempMail@$OTHER_REF" "$TEST_DIR/main.log"
+grep -qx other "$ROOT_MAIN/version-marker"
+grep -qx "source_ref=$OTHER_REF" "$ROOT_MAIN"/.updates/rollback-*/metadata.env
+[[ "$(grep -c ' fetch ' "$GIT_CALLS")" == 1 ]]
+if grep -q ' ls-remote ' "$GIT_CALLS"; then echo 'Unexpected remote lookup' >&2; exit 1; fi
+grep -Fq 'https://github.com/J2026-dev/TempMail.git refs/heads/main' "$GIT_CALLS"
+grep -Fq " checkout --quiet --detach --no-recurse-submodules $OTHER_REF" "$GIT_CALLS"
+
 ROOT_PIN="$TEST_DIR/root-pin"
 make_root "$ROOT_PIN" 1
 run_fixture_update "$ROOT_PIN" --git-ref "$PINNED_REF"
@@ -174,7 +204,26 @@ grep -Fq "https://github.com/J2026-dev/TempMail.git $PINNED_REF" "$GIT_CALLS"
 
 ROOT_REJECT="$TEST_DIR/root-reject"
 make_root "$ROOT_REJECT" 1
-if run_fixture_update "$ROOT_REJECT"; then echo 'Missing noninteractive pin accepted' >&2; exit 1; fi
+: > "$GIT_CALLS"
+if TEMPMAIL_DIR="$ROOT_REJECT" TEMPMAIL_UPDATE_TEST_MODE=1 bash "$UPDATE_SCRIPT" </dev/null; then
+  echo 'Implicit noninteractive update accepted' >&2; exit 1
+fi
+if TEMPMAIL_REPO=https://example.test/repo run_fixture_update "$ROOT_REJECT"; then
+  echo 'Repository URL accepted' >&2; exit 1
+fi
+if TEMPMAIL_REF="$PINNED_REF" run_fixture_update "$ROOT_REJECT" ||
+   TEMPMAIL_SHA256="$FIXTURE_SHA256" run_fixture_update "$ROOT_REJECT"; then
+  echo 'Incomplete archive settings fell back to main' >&2; exit 1
+fi
+[[ ! -s "$GIT_CALLS" ]]
+assert_untouched "$ROOT_REJECT"
+if FIXTURE_BAD_REF='FETCH_HEAD^{commit}' run_fixture_update "$ROOT_REJECT"; then
+  echo 'Malformed FETCH_HEAD accepted' >&2; exit 1
+fi
+assert_untouched "$ROOT_REJECT"
+if FIXTURE_BAD_REF=HEAD FIXTURE_RESULT="$PINNED_REF" run_fixture_update "$ROOT_REJECT"; then
+  echo 'Mismatched checkout accepted' >&2; exit 1
+fi
 assert_untouched "$ROOT_REJECT"
 if run_fixture_update "$ROOT_REJECT" --git-ref main; then echo 'Moving branch accepted' >&2; exit 1; fi
 assert_untouched "$ROOT_REJECT"
@@ -186,7 +235,7 @@ assert_untouched "$ROOT_REJECT"
 # Legacy archive mode must still verify a separately supplied checksum.
 run_fixture_archive() {
   local root="$1" digest="$2"
-  PATH="$FIXTURE_BIN:$PATH" TEMPMAIL_DIR="$root" TEMPMAIL_UPDATE_TEST_MODE=1 \
+  TEMPMAIL_DIR="$root" TEMPMAIL_UPDATE_TEST_MODE=1 \
     TEMPMAIL_REPO=J2026-dev/TempMail TEMPMAIL_REF="$PINNED_REF" TEMPMAIL_SHA256="$digest" TEMPMAIL_SOURCE_DIR= \
     bash "$UPDATE_SCRIPT" update </dev/null
 }
@@ -201,7 +250,6 @@ grep -qx pinned "$ROOT_ARCHIVE/version-marker"
 # This tests the selection/confirmation logic separately from terminal detection.
 choose_fixture() (
   source "$REPO_DIR/scripts/source.sh"
-  export PATH="$FIXTURE_BIN:$PATH"
   REPO_SLUG=J2026-dev/TempMail
   SOURCE_DIR= GIT_REF= REPO_REF= ARCHIVE_SHA256=
   log() { printf '%s\n' "$*" >&2; }
@@ -210,7 +258,13 @@ choose_fixture() (
   choose_update_source
   printf '%s|%s|%s|%s\n' "$GIT_REF" "$REPO_REF" "$ARCHIVE_SHA256" "$SOURCE_DIR"
 )
-selected="$(printf '\n%s\nUPDATE\n' "$PINNED_REF" | choose_fixture)"
+: > "$GIT_CALLS"
+selected="$(printf '\nUPDATE\n' | choose_fixture)"
+[[ "$selected" == '|||' ]]
+[[ -z "$(printf '\nNO\n' | choose_fixture)" ]]
+if printf '\n' | choose_fixture; then echo 'Main accepted EOF without confirmation' >&2; exit 1; fi
+[[ ! -s "$GIT_CALLS" ]]
+selected="$(printf '1\n%s\nUPDATE\n' "$PINNED_REF" | choose_fixture)"
 [[ "$selected" == "$PINNED_REF|||" ]]
 selected="$(printf '2\n%s\n%s\nUPDATE\n' "$PINNED_REF" "$FIXTURE_SHA256" | choose_fixture)"
 [[ "$selected" == "|$PINNED_REF|$FIXTURE_SHA256|" ]]
@@ -227,11 +281,13 @@ if printf '1\n%s\n' "$PINNED_REF" | choose_fixture; then echo 'Prompt accepted E
 if command -v script >/dev/null 2>&1; then
   run_fixture_interactive() {
     local root="$1"
-    PATH="$FIXTURE_BIN:$PATH" TEMPMAIL_DIR="$root" TEMPMAIL_UPDATE_TEST_MODE=1 \
+    TEMPMAIL_DIR="$root" TEMPMAIL_UPDATE_TEST_MODE=1 \
       TEMPMAIL_REPO=J2026-dev/TempMail TEMPMAIL_REF= TEMPMAIL_SHA256= TEMPMAIL_SOURCE_DIR= \
       script --quiet --return --command 'bash "$UPDATE_SCRIPT" update' /dev/null
   }
   printf '0\n' | run_fixture_interactive "$ROOT_REJECT"
+  assert_untouched "$ROOT_REJECT"
+  printf '\nNO\n' | run_fixture_interactive "$ROOT_REJECT"
   assert_untouched "$ROOT_REJECT"
   printf '1\n%s\nNO\n' "$PINNED_REF" | run_fixture_interactive "$ROOT_REJECT"
   assert_untouched "$ROOT_REJECT"
@@ -239,6 +295,12 @@ if command -v script >/dev/null 2>&1; then
     echo 'Interactive branch accepted' >&2; exit 1
   fi
   assert_untouched "$ROOT_REJECT"
+  [[ ! -s "$GIT_CALLS" ]]
+  ROOT_INTERACTIVE_MAIN="$TEST_DIR/root-interactive-main"
+  make_root "$ROOT_INTERACTIVE_MAIN" 1
+  printf '\nUPDATE\n' | run_fixture_interactive "$ROOT_INTERACTIVE_MAIN"
+  grep -qx other "$ROOT_INTERACTIVE_MAIN/version-marker"
+  [[ "$(grep -c ' fetch ' "$GIT_CALLS")" == 1 ]]
   ROOT_INTERACTIVE="$TEST_DIR/root-interactive"
   make_root "$ROOT_INTERACTIVE" 1
   printf '1\n%s\nUPDATE\n' "$PINNED_REF" | run_fixture_interactive "$ROOT_INTERACTIVE"

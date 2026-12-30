@@ -508,7 +508,9 @@ EOF
       5) "${COMPOSE[@]}" logs --tail=200 -f ;;
       6) show_https; pause_menu ;;
       7) diagnose; pause_menu ;;
-      8) update_source; pause_menu ;;
+      8)
+        [[ -t 0 ]] || die "菜单更新需要交互确认；非交互请显式运行 tempmail update"
+        update_source; pause_menu ;;
       9) configure_domain; pause_menu ;;
       10) menu_backup ;;
       11) reset_admin_password; pause_menu ;;
@@ -530,7 +532,7 @@ usage() {
   up                         启动或更新容器
   down                       停止容器（保留数据库和证书卷）
   restart                    重启所有容器
-  update                     交互选择可信 Git 提交、归档或本地更新源
+  update                     默认更新 GitHub main（交互时确认，可选固定提交、归档或本地源）
   update --git-ref <提交>    使用独立核验的 40 位 Git 提交升级（非交互）
   rollback [快照|latest]     回滚源码、配置和数据库；普通执行会要求确认
   updates                    列出可用的更新回滚快照
