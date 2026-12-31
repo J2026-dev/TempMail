@@ -43,6 +43,16 @@ export async function loadPlugins(signal) {
 
 const key = id => `tm_plugin_hidden:${id}`;
 export const hiddenPlugins = reactive({});
+export function visiblePlugins(state) {
+  if (!state.loaded || state.loadFailed || state.site?.locked) return [];
+  return plugins.filter(({ id }) => state.meta.plugins?.[id]?.enabled === true && !hiddenPlugins[id]);
+}
+export function syncPluginVisibility(event) {
+  if (event.storageArea !== localStorage) return;
+  for (const { id } of plugins) {
+    if (event.key === null || event.key === key(id)) hiddenPlugins[id] = event.newValue === '1';
+  }
+}
 for (const { id } of plugins) {
   try { hiddenPlugins[id] = localStorage.getItem(key(id)) === '1'; } catch { /* memory only */ }
 }

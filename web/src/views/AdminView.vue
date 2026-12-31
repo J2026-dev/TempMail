@@ -1638,7 +1638,7 @@ onMounted(loadCurrent);
       </section>
 
       <section v-else-if="activeTab === 'plugins'" class="stack">
-        <p class="small">启用后显示在首页和收件箱。修改自动保存，访客刷新后生效。小屏幕会自动缩小。</p>
+        <p class="small">启用后显示在首页和收件箱的邮件列表底部。小屏幕会自动缩小，弹窗和全屏读信时暂时隐藏。修改自动保存，访客刷新后生效。</p>
         <template v-if="pluginsReady">
           <template v-for="plugin in plugins" :key="plugin.id">
             <PluginCard v-if="appState.meta.plugins?.[plugin.id]" :plugin="plugin" :options="appState.meta.plugins[plugin.id]" />

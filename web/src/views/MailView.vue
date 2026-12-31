@@ -20,6 +20,7 @@ import MailHtmlBody from '../components/MailHtmlBody.vue';
 import MailSecurityBanner from '../components/MailSecurityBanner.vue';
 import { api, downloadBlob } from '../lib/api.js';
 import { appState, loadAppState, loadMailWorkspaceState, leaveMailWorkspace } from '../lib/store.js';
+import SitePlugins from '../components/SitePlugins.vue';
 import { defaultMailboxHours, temporaryPeriods } from '../lib/mailbox-creation.js';
 import { toast, toastError } from '../lib/toast.js';
 import { bytes, formatDate, formatRecipients, initials } from '../lib/format.js';
@@ -674,6 +675,9 @@ onBeforeUnmount(() => {
         </template>
       </div>
 
+      <!-- Desktop auto-opens the first message. Dock outside the scrolling
+           rows and reader so the companion stays visible without covering either. -->
+      <SitePlugins docked />
       <footer v-if="activeMailbox" class="pagination">
         <label class="page-size">
           <span>每页封数</span>
@@ -912,6 +916,17 @@ onBeforeUnmount(() => {
 .check-wrap, .row-check { gap: 10px; min-height: 36px; cursor: pointer; }
 .check-wrap input, .row-check input { height: 15px; width: 15px; margin: 0; }
 .message-list { min-height: 0; flex: 1; overflow-y: auto; }
+.message-panel > :deep(mail-muse) {
+  flex: none;
+  align-self: flex-end;
+  margin-inline: 8px;
+  max-width: min(calc(100% - 16px), 24dvh, 26vw);
+}
+.message-panel > :deep(mail-muse[side="left"]) { align-self: flex-start; }
+:global(body:has([aria-modal="true"]) .message-panel > mail-muse) { display: none; }
+@media (max-width: 900px), (max-height: 540px) {
+  .message-panel > :deep(mail-muse) { max-width: min(26vw, 14dvh); }
+}
 .message-row { position: relative; display: flex; border-bottom: 1px solid var(--line-soft); }
 .message-row:hover { background: var(--surface-2); }
 .message-row.active, .message-row.checked { background: var(--primary-soft); }

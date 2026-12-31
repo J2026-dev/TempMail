@@ -1,7 +1,7 @@
 <script setup>
 import { ref, watch } from 'vue';
 import { Download, LoaderCircle } from 'lucide-vue-next';
-import { savePlugin } from '../lib/plugins.js';
+import { hiddenPlugins, hidePlugin, savePlugin } from '../lib/plugins.js';
 import { appState } from '../lib/store.js';
 import { toast, toastError } from '../lib/toast.js';
 import PluginWidget from './PluginWidget.vue';
@@ -10,6 +10,11 @@ const props = defineProps({ plugin: Object, options: Object });
 const draft = ref({ ...props.options });
 const saving = ref(false);
 watch(() => props.options, value => { draft.value = { ...value }; });
+
+function restoreLocal() {
+  hidePlugin(props.plugin.id, false);
+  toast('已在本机恢复显示');
+}
 
 async function save(patch) {
   if (saving.value) return;
@@ -50,6 +55,10 @@ async function save(patch) {
         <span aria-live="polite"><LoaderCircle v-if="saving" class="spin" :size="15" />{{ saving ? '正在保存…' : draft.enabled ? '已启用' : '已关闭，仅预览' }}</span>
         <a :href="plugin.src" download><Download :size="16" />下载独立插件</a>
       </div>
+      <div v-if="draft.enabled && hiddenPlugins[plugin.id]" class="row local-notice">
+        <span>本机已隐藏，其他访客不受影响。</span>
+        <button type="button" class="btn sm" @click="restoreLocal">在本机恢复显示</button>
+      </div>
     </div>
   </article>
 </template>
@@ -75,5 +84,6 @@ output { color:var(--primary); font-weight:600; font-variant-numeric:tabular-num
 .row { flex-wrap:wrap; }
 .foot { border-top:1px solid var(--line-soft); padding-top:16px; margin-top:22px; font-size:14px; color:var(--muted); }
 .foot a { color:var(--primary); }
+.local-notice { margin-top:12px; color:var(--muted); font-size:14px; }
 @container workspace (max-width:760px) { .plugin-card { grid-template-columns:minmax(0,1fr); } .preview { height:min(352px, 96cqw); } }
 </style>

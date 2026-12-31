@@ -1,7 +1,7 @@
 <script setup>
 import { onMounted, ref } from 'vue';
 
-const props = defineProps({ plugin: Object, options: Object, preview: Boolean });
+const props = defineProps({ plugin: Object, options: Object, preview: Boolean, docked: Boolean });
 defineEmits(['hide']);
 const ready = ref(false);
 const failed = ref(false);
@@ -17,6 +17,6 @@ onMounted(async () => {
 
 <template>
   <component v-if="ready && !failed" :is="plugin.tag" :size="options.size" :side="options.side"
-    :inline="preview ? '' : null" :dismissible="preview ? null : ''" @muse-error="failed = true" @muse-hide="$emit('hide')" />
+    :inline="preview || docked ? '' : null" :dismissible="preview ? null : ''" @muse-error="failed = true" @muse-hide="$emit('hide')" />
   <span v-else-if="preview && failed" role="alert">预览加载失败，请检查插件文件。</span>
 </template>

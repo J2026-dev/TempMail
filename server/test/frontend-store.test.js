@@ -243,6 +243,44 @@ test('refresh drops cached plugin state on missing, invalid or unavailable metad
   assert.deepEqual(store.appState.meta.plugins, {});
 });
 
+test('site enablement and local dismissal stay independent across inbox views and tabs', async t => {
+  const { storage } = await fixture(t);
+  const id = 'mail-muse';
+  const key = 'tm_plugin_hidden:' + id;
+  storage.set(key, '1');
+  const { hidePlugin, visiblePlugins, syncPluginVisibility } = await import('../../web/src/lib/plugins.js?visibility');
+  const config = { enabled: true, size: 146, side: 'left' };
+  const state = { loaded: true, site: { locked: false }, meta: { plugins: { [id]: config } } };
+  const shown = () => visiblePlugins(state).map(plugin => plugin.id);
+  assert.deepEqual(shown(), []);
+  hidePlugin(id, false);
+  assert.equal(storage.has(key), false);
+  assert.deepEqual(shown(), [id]);
+  state.session = { mailboxId: 'fixture' };
+  assert.deepEqual(shown(), [id]);
+  hidePlugin(id, true);
+  assert.equal(storage.get(key), '1');
+  assert.equal(config.enabled, true);
+  assert.deepEqual(shown(), []);
+  const change = (changedKey, newValue, storageArea = localStorage) =>
+    syncPluginVisibility({ key: changedKey, newValue, storageArea });
+  change('other', null);
+  change(key, null, {});
+  assert.deepEqual(shown(), []);
+  change(key, null);
+  assert.deepEqual(shown(), [id]);
+  change(key, '1');
+  assert.deepEqual(shown(), []);
+  change(null, null);
+  assert.deepEqual(shown(), [id]);
+  for (const blocked of [{ loaded: false }, { loadFailed: true }, { site: { locked: true } }]) {
+    assert.deepEqual(visiblePlugins({ ...state, ...blocked }), []);
+  }
+  config.enabled = false;
+  hidePlugin(id, false);
+  assert.deepEqual(shown(), []);
+});
+
 test('plugin refresh waits for pending saves and ignores malformed or cancelled responses', async t => {
   const { requests } = await fixture(t);
   const { loadPlugins, savePlugin } = await import('../../web/src/lib/plugins.js');

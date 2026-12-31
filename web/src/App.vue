@@ -4,24 +4,15 @@ import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router';
 import PostHeader from './components/PostHeader.vue';
 import { appState, clearAppState, loadAppState, leaveMailWorkspace } from './lib/store.js';
 import { api } from './lib/api.js';
-import PluginWidget from './components/PluginWidget.vue';
-import { plugins, hidePlugin, hiddenPlugins } from './lib/plugins.js';
-import { toast, toastError, toasts } from './lib/toast.js';
+import SitePlugins from './components/SitePlugins.vue';
+import { syncPluginVisibility } from './lib/plugins.js';
+import { toastError, toasts } from './lib/toast.js';
 
 const route = useRoute();
 const router = useRouter();
 const theme = ref(localStorage.getItem('tm_theme') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
 const isHome = computed(() => route.path === '/');
 const standalone = computed(() => Boolean(route.meta.standalone));
-const activePlugins = computed(() => {
-  const inMail = route.matched.some(record => record.path === '/mail/:mailboxId?') && appState.session;
-  if (!appState.loaded || appState.site?.locked || (!isHome.value && !inMail)) return [];
-  return plugins.filter(({ id }) => appState.meta.plugins?.[id]?.enabled && !hiddenPlugins[id]);
-});
-function dismissPlugin(id) {
-  hidePlugin(id, true);
-  toast('已在本机隐藏，可在「用户设置 → 账户」恢复');
-}
 const isSetup = computed(() => route.path === '/setup');
 const session = computed(() => appState.session);
 const needsLogin = computed(() => appState.loaded && !session.value && !standalone.value);
@@ -79,11 +70,13 @@ onMounted(() => {
   applyMiuixScope(isHome.value);
   window.addEventListener('tm:site-locked', onSiteLocked);
   window.addEventListener('online', reconnect);
+  window.addEventListener('storage', syncPluginVisibility);
   connect();
 });
 onBeforeUnmount(() => {
   window.removeEventListener('tm:site-locked', onSiteLocked);
   window.removeEventListener('online', reconnect);
+  window.removeEventListener('storage', syncPluginVisibility);
   stopNavigationRefresh();
 });
 watch(theme, applyTheme);
@@ -112,8 +105,7 @@ watch([() => route.fullPath, () => appState.loaded, () => appState.loading, site
       <RouterView v-else />
     </main>
 
-    <PluginWidget v-for="plugin in activePlugins" :key="plugin.id" :plugin="plugin"
-      :options="appState.meta.plugins[plugin.id]" @hide="dismissPlugin(plugin.id)" />
+    <SitePlugins v-if="isHome" />
     <div class="toast-stack" aria-live="polite">
       <TransitionGroup name="toast">
         <div v-for="item in toasts" :key="item.id" class="toast-item" :class="`is-${item.type}`">{{ item.message }}</div>
@@ -123,16 +115,11 @@ watch([() => route.fullPath, () => appState.loaded, () => appState.loading, site
 </template>
 
 <style>
-.mail-page mail-muse { --muse-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
-/* Give modal, reading and account creation controls priority over the companion. */
+/* Keep the homepage form and dialogs unobstructed. */
 body:has([aria-modal="true"]) .app-root > mail-muse,
-.mail-page:has(.reader-panel.visible) > mail-muse,
 .app-root:has(.quick-form:focus-within, .quick-form[role="status"]) > mail-muse { display:none; }
 @media (min-width:781px) {
   .app-root:has(> mail-muse[side="left"]) .landing-hero { grid-template-areas:"art intro" "art form"; }
-}
-@media (min-width:681px) {
-  .mail-page > mail-muse[side="left"] { --muse-edge:calc(var(--sidebar-width) + 6px); }
 }
 @media (max-width:780px) {
   .app-root > mail-muse { max-width:26vw; }
