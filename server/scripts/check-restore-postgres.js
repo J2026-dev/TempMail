@@ -120,6 +120,153 @@ async function verify(pool) {
   await (await gate({ exclusive: true })).release();
 }
 
+function readOperationalRestoreSql() {
+  const source = readFileSync(new URL('../../scripts/update.sh', import.meta.url), 'utf8');
+  const lines = source.replace(/\r\n/g, '\n').split('\n');
+  const declaration = 'restore_database() {';
+  const start = lines.indexOf(declaration);
+  assert.ok(start >= 0 && start === lines.lastIndexOf(declaration), 'Expected one restore_database function');
+  const end = lines.findIndex((line, index) => index > start && (line === '}' || /^\w+\(\) \{$/.test(line)));
+  assert.ok(end >= 0 && lines[end] === '}', 'Missing restore_database closing brace');
+
+  const body = lines.slice(start + 1, end);
+  const open = "    cat <<'SQL'";
+  const close = 'SQL';
+  const bounds = body.flatMap((line, index) => line === open || line === close ? [index] : []);
+  assert.deepEqual(bounds.map(index => body[index]), [open, close, open, close],
+    'Expected two SQL heredocs in restore_database');
+
+  function block(from, to, tag, trailer) {
+    const literal = body.slice(from + 1, to).join('\n') + '\n';
+    const delimiter = `$${tag}$`;
+    assert.ok(literal.startsWith(`DO ${delimiter}\n`) && literal.endsWith(`\n${delimiter};\n${trailer}`)
+      && literal.split(delimiter).length === 3, `Unexpected ${tag} SQL boundaries in restore_database`);
+    return literal.slice(0, literal.length - trailer.length);
+  }
+
+  const [maintenanceStart, maintenanceEnd, revokeStart, revokeEnd] = bounds;
+  return {
+    maintenance: block(maintenanceStart, maintenanceEnd, 'maintenance', ''),
+    revoke: block(revokeStart, revokeEnd, 'revoke', 'COMMIT;\n')
+  };
+}
+
+async function verifyOperationalRestore(pool, { maintenance, revoke }) {
+  const { initializeRestoreGuard } = await import('../src/restore-guard.js');
+  const guard = 'tempmail_runtime.restore_guard';
+  const grants = ['sessions', 'site_access_sessions', 'telegram_bind_codes', 'telegram_links', 'telegram_link_trash'];
+  const tables = ['marker', ...grants, 'api_keys', 'outbound_queue', 'sent_messages', 'mailboxes'];
+  await initializeRestoreGuard(pool);
+  await pool.query(`
+    CREATE TABLE public.marker (id int PRIMARY KEY);
+    INSERT INTO public.marker VALUES (1);
+    ${grants.map(name => `CREATE TABLE public.${name} (id int PRIMARY KEY); INSERT INTO public.${name} VALUES (1), (2);`).join('\n')}
+    CREATE TABLE public.api_keys (id int PRIMARY KEY, revoked_at timestamptz);
+    INSERT INTO public.api_keys VALUES (1, NULL), (2, '2000-01-01T00:00:00Z');
+    CREATE TABLE public.outbound_queue (id int PRIMARY KEY, status text, locked_at timestamptz, last_error text);
+    INSERT INTO public.outbound_queue VALUES (1, 'queued', now(), NULL), (2, 'retry', now(), 'fixture retry'),
+      (3, 'sending', now(), NULL), (4, 'sent', NULL, NULL), (5, 'failed', NULL, 'fixture failure');
+    CREATE TABLE public.sent_messages (id int PRIMARY KEY, status text, error text);
+    INSERT INTO public.sent_messages VALUES (1, 'queued', NULL), (2, 'sending', NULL), (3, 'sent', NULL),
+      (4, 'failed', 'fixture failure'), (5, 'draft', NULL);
+    CREATE TABLE public.mailboxes (id int PRIMARY KEY, deleted_by_type text, deleted_by_id text);
+    INSERT INTO public.mailboxes VALUES (1, 'telegram', 'fixture-telegram'), (2, 'user', 'fixture-user');
+  `);
+
+  const rows = async table => (await pool.query(`SELECT * FROM ${table} ORDER BY id`)).rows;
+  async function snapshot() {
+    const state = { guard: await rows(guard) };
+    for (const table of tables) state[table] = await rows(`public.${table}`);
+    return state;
+  }
+
+  const restoreFixture = `DROP TABLE public.marker;
+    CREATE TABLE public.marker (id int PRIMARY KEY, restored_at timestamptz NOT NULL DEFAULT now());
+    INSERT INTO public.marker (id) VALUES (2);
+    INSERT INTO public.sessions VALUES (3);
+    INSERT INTO public.api_keys VALUES (3, NULL);`;
+  async function restore(fixtureSql) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(maintenance);
+      await client.query(fixtureSql);
+      await client.query(revoke);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release(true);
+    }
+  }
+
+  const before = await snapshot();
+  assert.deepEqual(before.guard, [{ id: 1, pending: false, generation: '0' }]);
+  const busy = { code: 'P0001', message: 'TEMPMAIL_RESTORE_MAINTENANCE_DENIED: database busy' };
+  const blocker = await pool.connect();
+  try {
+    const locks = ['pg_advisory_xact_lock_shared(1731843695, 741291037)', 'pg_advisory_xact_lock(1731843695, 741291038)'];
+    for (const lock of locks) {
+      await blocker.query('BEGIN');
+      await blocker.query(`SELECT ${lock}`);
+      await assert.rejects(restore(restoreFixture), busy, lock);
+      await blocker.query('ROLLBACK');
+      assert.deepEqual(await snapshot(), before, lock);
+    }
+  } finally {
+    blocker.release(true);
+  }
+
+  await pool.query(`UPDATE ${guard} SET pending=true WHERE id=1`);
+  await assert.rejects(restore(restoreFixture), {
+    code: 'P0001', message: 'TEMPMAIL_RESTORE_MAINTENANCE_DENIED: Pending application restore requires explicit recovery'
+  });
+  assert.deepEqual(await snapshot(), { ...before, guard: [{ ...before.guard[0], pending: true }] });
+  await pool.query(`UPDATE ${guard} SET pending=false WHERE id=1`);
+
+  // Force the mailbox update inside revoke to fail after the prior cleanup statements.
+  const failingFixture = `${restoreFixture}
+    ALTER TABLE public.mailboxes ADD CONSTRAINT fixture_revoke_failure CHECK (deleted_by_id <> '') NOT VALID;`;
+  await assert.rejects(restore(failingFixture), {
+    code: '23514', table: 'mailboxes', constraint: 'fixture_revoke_failure'
+  });
+  assert.deepEqual(await snapshot(), before, 'Revoke failure must roll back the guard, restore and cleanup');
+
+  await restore(restoreFixture);
+  const after = await snapshot();
+  assert.deepEqual(after.guard, [{ id: 1, pending: false, generation: '1' }]);
+  assert.deepEqual(after.marker.map(row => row.id), [2]);
+  const [{ restored_at: restoredAt }] = after.marker;
+  assert.ok(restoredAt instanceof Date);
+  for (const name of grants) assert.deepEqual(after[name], [], name);
+  assert.deepEqual(after.api_keys, [
+    { id: 1, revoked_at: restoredAt }, before.api_keys[1], { id: 3, revoked_at: restoredAt }
+  ]);
+  const cancelled = 'Restore: pending delivery cancelled';
+  assert.deepEqual(after.outbound_queue, [
+    ...[1, 2, 3].map(id => ({ id, status: 'failed', locked_at: null, last_error: cancelled })),
+    ...before.outbound_queue.slice(3)
+  ]);
+  assert.deepEqual(after.sent_messages, [
+    ...[1, 2].map(id => ({ id, status: 'failed', error: cancelled })), ...before.sent_messages.slice(2)
+  ]);
+  assert.deepEqual(after.mailboxes, [{ ...before.mailboxes[0], deleted_by_id: '' }, before.mailboxes[1]]);
+
+  // Keep a supported legacy table to verify cleanup still runs with optional objects absent.
+  const absent = [...grants.slice(1), 'api_keys', 'outbound_queue', 'sent_messages'];
+  await pool.query(`
+    DROP SCHEMA tempmail_runtime CASCADE;
+    DROP TABLE ${absent.map(name => `public.${name}`).join(', ')};
+    ALTER TABLE public.mailboxes DROP COLUMN deleted_by_type, DROP COLUMN deleted_by_id;
+    INSERT INTO public.sessions VALUES (3);
+  `);
+  await restore('UPDATE public.marker SET id=3;');
+  assert.deepEqual((await rows('public.marker')).map(row => row.id), [3]);
+  assert.deepEqual(await rows('public.sessions'), []);
+  assert.deepEqual(await rows('public.mailboxes'), [{ id: 1 }, { id: 2 }]);
+}
+
 async function verifyOutbound(pool) {
   const { reserveOutbound } = await import('../src/mail/enqueue.js');
   const migration = readFileSync(new URL('../../db/006_outbound_controls.sql', import.meta.url), 'utf8');
@@ -231,6 +378,7 @@ async function verifyGuestDefaults(pool) {
 
 let started = false;
 try {
+  const operationalRestoreSql = readOperationalRestoreSql();
   run('initdb', ['-D', data, '-U', 'bootstrap', '--no-locale', '--encoding=UTF8', '--auth-host=reject', '--auth-local=trust']);
   appendFileSync(join(data, 'postgresql.conf'), `\nlisten_addresses = ''\nunix_socket_directories = '${root}'\nunix_socket_permissions = 0700\nport = 5432\n`);
   run('pg_ctl', ['-D', data, '-l', join(root, 'postgres.log'), '-w', '-t', '25', 'start']);
@@ -246,6 +394,12 @@ try {
   try { await verify(pool); }
   finally { await pool.end(); }
   console.log('H-01 disposable PostgreSQL checks passed:', admin('SHOW server_version'));
+
+  admin('CREATE DATABASE operational_restore_fixture OWNER fixture');
+  const operationalRestore = fixturePool('operational_restore_fixture');
+  try { await verifyOperationalRestore(operationalRestore, operationalRestoreSql); }
+  finally { await operationalRestore.end(); }
+  console.log('R-06 operational restore disposable PostgreSQL checks passed');
 
   admin('CREATE DATABASE outbound_fixture OWNER fixture');
   const outbound = fixturePool('outbound_fixture');

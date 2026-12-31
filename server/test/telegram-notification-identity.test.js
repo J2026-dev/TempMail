@@ -5,7 +5,7 @@ import https from 'node:https';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { pool } from '../src/db.js';
-import { gates } from '../src/restore-guard.js';
+import { currentRestoreLease, gates, withLiveAccess } from '../src/restore-guard.js';
 import { encryptSecret } from '../src/security.js';
 import { TelegramService } from '../src/telegram.js';
 
@@ -31,7 +31,11 @@ function fixture(t) {
     if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(sql)) return { rows: [] };
     if (sql.includes('pg_try_advisory_')) return { rows: [{ locked: true }] };
     if (sql.includes('pg_advisory_unlock')) return { rows: [{ unlocked: true }] };
-    if (sql.includes('tempmail_runtime.restore_guard')) return { rows: [{ pending: false, generation: '1' }] };
+    if (sql.includes('tempmail_runtime.restore_guard')) return { rows: [{ pending: false, generation: '1', ...state.guard }] };
+    if (state.manualQuery) {
+      const result = state.manualQuery(sql, args);
+      if (result) return result;
+    }
     if (sql.includes('FROM telegram_links')) {
       assert.deepEqual(args, [item.mailboxId]);
       assert.match(sql, /FROM settings/);
@@ -96,14 +100,18 @@ function rotateBot(state, { bot, token = newToken } = {}) {
   if (bot) bot.token = token;
 }
 
+function enableAi(state) {
+  state.settings.ai_enabled = [true, revision];
+  state.aiSettings = Object.entries({ ai_enabled: true, ai_base_url: 'https://ai.example/v1',
+    ai_model: 'fixture-model', ai_api_key_enc: encryptSecret('fixture-key') }).map(([key, value]) => ({ key, value }));
+}
+
 test('Telegram drops a replaced binding during AI summary wait without dropping other original chats', { timeout: 2000 }, async t => {
   const { bot, state, calls } = fixture(t);
   state.links.push(['chat-2', 'link-2', revision]);
   state.settings.telegram_global_chat_id = ['chat-2', revision];
   state.settings.telegram_auto_summarize_long_mail = [true, revision];
-  state.settings.ai_enabled = [true, revision];
-  state.aiSettings = Object.entries({ ai_enabled: true, ai_base_url: 'https://ai.example/v1',
-    ai_model: 'fixture-model', ai_api_key_enc: encryptSecret('fixture-key') }).map(([key, value]) => ({ key, value }));
+  enableAi(state);
   state.mail.text_body = 'Synthetic mail text. '.repeat(300);
   const pending = heldResponse(t, 'request', 'ai.example', Buffer.from(JSON.stringify({
     choices: [{ message: { content: 'Fixture summary' } }]
@@ -116,6 +124,24 @@ test('Telegram drops a replaced binding during AI summary wait without dropping 
   assert.deepEqual(calls.map(({ payload }) => payload.chat_id), ['chat-2']);
   assert.match(calls[0].payload.text, /Fixture summary/);
   assert.deepEqual(bot.waitingImageForwards[0].targets.map(({ chatId }) => chatId), ['chat-2']);
+});
+
+test('Telegram falls back to a preview when auto-summary settings rotate during AI', { timeout: 2000 }, async t => {
+  const { bot, state, calls } = fixture(t);
+  state.settings.telegram_auto_summarize_long_mail = [true, revision];
+  enableAi(state);
+  state.mail.text_body = 'Synthetic mail text. '.repeat(300);
+  const pending = heldResponse(t, 'request', 'ai.example', Buffer.from(JSON.stringify({
+    choices: [{ message: { content: 'Fixture summary' } }]
+  })));
+  const notification = bot.notifyNewMessage(item);
+  const reply = await Promise.race([pending, notification.then(() => assert.fail('Notification finished before the AI wait'))]);
+  state.settings.ai_enabled = [false, changedRevision];
+  reply();
+  await notification;
+  assert.equal(calls.length, 1);
+  assert.doesNotMatch(calls[0].payload.text, /AI 摘要/);
+  assert.match(calls[0].payload.text, /邮件较长，此处仅显示开头/);
 });
 
 for (const refreshed of [false, true]) {
@@ -219,4 +245,124 @@ test('Telegram rechecks the existing link revision between outbound notification
   assert.equal(calls.length, 1);
   assert.equal(calls[0].payload.chat_id, 'chat-1');
   assert.equal(calls[0].token, oldToken);
+});
+
+function manualFixture(t) {
+  const result = fixture(t);
+  const { state } = result;
+  enableAi(state);
+  state.manualQuery = (sql, args) => {
+    const link = state.links.find(([id]) => id === 'chat-1');
+    const mailbox = { id: item.mailboxId, address: 'fixture@example.test', notify_enabled: false,
+      link_id: link?.[1], link_revision: link?.[2] };
+    if (sql.includes('FROM telegram_links l JOIN mailboxes')) return { rows: link ? [mailbox] : [] };
+    if (sql.includes('FROM messages WHERE mailbox_id')) return { rows: [state.mail] };
+    if (sql.includes('FROM messages msg') && sql.includes('FROM settings')) {
+      const [messageId, mailboxId, chatId, userId] = args;
+      assert.deepEqual([messageId, mailboxId, chatId, userId], [item.id, item.mailboxId, 'chat-1', 'chat-1']);
+      const global = state.settings.telegram_global_chat_id || [];
+      const globalGrant = global[0] === chatId ? global : null;
+      const authorized = Boolean(link || globalGrant);
+      return { rows: authorized ? [structuredClone({ ...state.mail, mailbox_id: item.mailboxId,
+        address: mailbox.address, link_grant: link ? [link[1], link[2]] : null, global_grant: globalGrant,
+        settings: state.settings })] : [] };
+    }
+  };
+  return result;
+}
+
+function holdSummary(t, content = 'Fixture summary & details') {
+  return heldResponse(t, 'request', 'ai.example', Buffer.from(JSON.stringify({
+    choices: [{ message: { content } }]
+  })));
+}
+
+for (const [name, change] of [
+  ['unchanged authorization and notifications off', null],
+  ['unbind', state => { state.links = []; }],
+  ['same-chat rebind', rebind],
+  ['in-place rebind', state => { state.links[0][2] = changedRevision; }],
+  ['grant type switch', state => { state.links = []; state.settings.telegram_global_chat_id = ['chat-1', changedRevision]; }],
+  ['Bot rotation with stale poller', state => rotateBot(state)],
+  ['Bot rotation with refreshed poller', (state, bot) => rotateBot(state, { bot })],
+  ['Bot switch away and back', state => rotateBot(state, { token: oldToken })],
+  ['AI disable', state => { state.settings.ai_enabled = [false, changedRevision]; }],
+  ['AI disable and re-enable', state => { state.settings.ai_enabled = [true, changedRevision]; }]
+]) {
+  test('Telegram manual summary waits for AI and respects ' + name, { timeout: 3000 }, async t => {
+    const { bot, state, calls } = manualFixture(t);
+    const pending = holdSummary(t);
+    const task = bot.handleAi('chat-1', 'chat-1', '#1 1');
+    const reply = await Promise.race([pending, task.then(() => assert.fail('Expected an AI request'))]);
+    change?.(state, bot);
+    reply();
+    await task;
+    if (change) return assert.equal(calls.length, 0);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].token, oldToken);
+    assert.equal(calls[0].payload.chat_id, 'chat-1');
+    assert.match(calls[0].payload.text, /AI 摘要仅供参考/);
+    assert.match(calls[0].payload.text, /Fixture summary &amp; details/);
+  });
+}
+
+test('Telegram manual summary stops between chunks when the link is revoked', { timeout: 3000 }, async t => {
+  const { bot, state, calls } = manualFixture(t);
+  const api = bot.api.bind(bot);
+  t.mock.method(bot, 'api', async (...args) => {
+    const result = await api(...args);
+    state.links = [];
+    return result;
+  });
+  const pending = holdSummary(t, '&'.repeat(3000));
+  const task = bot.handleAi('chat-1', 'chat-1', '1');
+  const reply = await Promise.race([pending, task.then(() => assert.fail('Expected an AI request'))]);
+  reply();
+  await task;
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].payload.text, /AI 邮件总结/);
+});
+
+const aiUpdate = { message: { text: '/ai', chat: { id: 'chat-1', type: 'private' }, from: { id: 'chat-1' } } };
+
+test('Telegram manual summary has a separate live lease after the poll ends', { timeout: 3000 }, async t => {
+  const { bot, calls } = manualFixture(t);
+  const pending = holdSummary(t);
+  const done = Promise.withResolvers();
+  const api = bot.api.bind(bot);
+  let pollingLease;
+  t.mock.method(bot, 'api', async (...args) => {
+    const response = await api(...args);
+    if (args[1].text.includes('AI 邮件总结')) done.resolve(currentRestoreLease());
+    return response;
+  });
+  await withLiveAccess(async () => {
+    pollingLease = currentRestoreLease();
+    await bot.handleUpdate(aiUpdate);
+  });
+  assert.throws(() => pollingLease.assertActive(), { code: 'restore_maintenance' });
+  const reply = await pending;
+  reply();
+  const lease = await done.promise;
+  assert.notEqual(lease, pollingLease);
+  assert.equal(lease.generation, '1');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(bot.activeManualSummaries, 0);
+  assert.throws(() => lease.assertActive(), { code: 'restore_maintenance' });
+  assert.equal(calls.length, 2);
+});
+
+test('Telegram manual summary rejects stale work and releases its slot', async t => {
+  const { bot, state, calls } = manualFixture(t);
+  await withLiveAccess(async () => {
+    await bot.handleUpdate(aiUpdate);
+    state.guard = { generation: '2' };
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(bot.activeManualSummaries, 0);
+  assert.equal(calls.length, 0);
+  bot.activeManualSummaries = 4;
+  await bot.handleUpdate(aiUpdate);
+  assert.equal(bot.activeManualSummaries, 4);
+  assert.match(calls.at(-1).payload.text, /繁忙/);
 });

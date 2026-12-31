@@ -13,6 +13,7 @@ import { extractStoredVerificationCode } from './mail/parser.js';
 import { collectRemoteImageUrls, htmlToText } from './mail/html.js';
 import { collectTelegramImageFiles, selectTelegramImages, telegramImageUpload, TELEGRAM_IMAGE_LIMIT, TELEGRAM_IMAGE_BYTES, TELEGRAM_REMOTE_CANDIDATE_LIMIT } from './telegram-images.js';
 import { telegramApi } from './telegram-api.js';
+import { createFixedWindowLimiter, createRollingWindowLimiter } from './rate-limit.js';
 
 const TELEGRAM_MESSAGE_LIMIT = 3_900;
 const AI_SUMMARY_NOTICE = 'AI 摘要仅供参考，请勿据此确认身份、付款或授权。';
@@ -295,6 +296,19 @@ function matchingNotificationTarget(snapshot, botRevision, target) {
   return link || global ? { ...target, link, global } : null;
 }
 
+function verifiedBotRevision(settings, token) {
+  const [enabled, enabledAt] = settings?.telegram_enabled || [];
+  const [encryptedToken, tokenUpdatedAt] = settings?.telegram_token_enc || [];
+  if (enabled !== true || !token || decryptSecret(encryptedToken) !== token) return null;
+  return sha256(JSON.stringify([encryptedToken, tokenUpdatedAt, enabledAt]));
+}
+
+const AI_REVISION_KEYS = ['ai_enabled', 'ai_base_url', 'ai_model', 'ai_api_key_enc', 'ai_system_prompt'];
+
+function aiSettingsRevision(settings) {
+  return sha256(JSON.stringify(AI_REVISION_KEYS.map(key => settings?.[key] || null)));
+}
+
 export class TelegramService {
   constructor() {
     this.timer = null;
@@ -303,8 +317,8 @@ export class TelegramService {
     this.token = '';
     this.botName = '';
     this.pollingState = 'waiting';
-    this.newMailboxAttempts = new Map();
-    this.commandAttempts = new Map();
+    this.newMailboxAttempts = createRollingWindowLimiter(5_000, 5, 60 * 60_000);
+    this.commandAttempts = createFixedWindowLimiter(10_000);
     this.commandsSynced = false;
     this.nextMenuSync = 0;
     this.activeAutoSummaries = 0;
@@ -347,7 +361,8 @@ export class TelegramService {
 
   async linkedMailboxes(telegramUserId) {
     const { rows } = await query(
-      `SELECT m.id,m.address,m.expires_at,m.owner_user_id,m.created_by_type,m.created_by_id,m.can_send,m.can_receive,l.notify_enabled,l.updated_at
+      `SELECT m.id,m.address,m.expires_at,m.owner_user_id,m.created_by_type,m.created_by_id,m.can_send,m.can_receive,l.notify_enabled,l.updated_at,
+              l.id AS link_id,l.updated_at::text AS link_revision
          FROM telegram_links l JOIN mailboxes m ON m.id=l.mailbox_id
          JOIN domains d ON d.id=m.domain_id
         WHERE l.telegram_user_id=$1 AND l.verified_binding AND m.deleted_at IS NULL AND m.disabled=false
@@ -424,10 +439,8 @@ export class TelegramService {
           AND (m.expires_at IS NULL OR m.expires_at>now())`, [mailboxId]
     );
     const settings = snapshot?.settings;
-    const [enabled, enabledAt] = settings?.telegram_enabled || [];
-    const [encryptedToken, tokenUpdatedAt] = settings?.telegram_token_enc || [];
-    if (enabled !== true || token !== this.token || decryptSecret(encryptedToken) !== token) return null;
-    const botRevision = sha256(JSON.stringify([encryptedToken, tokenUpdatedAt, enabledAt]));
+    const botRevision = verifiedBotRevision(settings, token);
+    if (!botRevision || token !== this.token) return null;
     const targets = new Map();
     for (const [chatId, linkId, updatedAt] of snapshot.links || []) {
       targets.set(chatId, { chatId, link: JSON.stringify([linkId, updatedAt]) });
@@ -437,8 +450,14 @@ export class TelegramService {
       const chatId = String(globalChat);
       targets.set(chatId, { ...targets.get(chatId), chatId, global: globalUpdatedAt });
     }
-    return { token, botRevision, targets, remote: settings.telegram_forward_remote_images?.[0] === true,
+    return { token, botRevision, aiRevision: aiSettingsRevision(settings), targets, remote: settings.telegram_forward_remote_images?.[0] === true,
       summarize: settings.telegram_auto_summarize_long_mail?.[0] === true && settings.ai_enabled?.[0] === true };
+  }
+
+  async autoSummaryAuthorized(mailboxId, initial) {
+    const current = await this.currentNotificationTargets(mailboxId);
+    if (!current || current.botRevision !== initial.botRevision || current.aiRevision !== initial.aiRevision) return false;
+    return [...initial.targets.values()].some(target => matchingNotificationTarget(current, initial.botRevision, target));
   }
 
   sendNotificationText(token, chatId, text) {
@@ -474,16 +493,28 @@ export class TelegramService {
       text_body: message.text_body || '',
       html_body: message.html_body || ''
     };
+    let usedAiSummary = false;
     const summarize = initial.summarize
       ? async (message) => {
           // Keep delivery responsive during a burst of long mail. Busy or failed AI falls back to a preview.
           if (this.activeAutoSummaries >= TELEGRAM_MAX_ACTIVE_AUTO_SUMMARIES) return '';
           this.activeAutoSummaries++;
-          try { return await summarizeEmail(message); }
+          try {
+            const summary = await summarizeEmail(message, {
+              authorize: () => this.autoSummaryAuthorized(item.mailboxId, initial)
+            });
+            usedAiSummary = Boolean(String(summary || '').trim());
+            return summary;
+          }
           finally { this.activeAutoSummaries--; }
         }
       : undefined;
-    const text = await prepareTelegramMailNotification(mail, { summarize });
+    let text = await prepareTelegramMailNotification(mail, { summarize });
+    const currentAfterPrepare = await this.currentNotificationTargets(item.mailboxId);
+    if (!currentAfterPrepare || currentAfterPrepare.botRevision !== initial.botRevision) return;
+    if (usedAiSummary && currentAfterPrepare.aiRevision !== initial.aiRevision) {
+      text = formatTelegramMailNotification(mail, cleanTelegramForwardText(mailBodyForTelegram(mail))).text;
+    }
     const sent = [];
     for (const target of initial.targets.values()) {
       try {
@@ -561,21 +592,7 @@ export class TelegramService {
   }
 
   allowCommand(key, limit, windowMs, now = Date.now()) {
-    if (this.commandAttempts.size > 10_000) {
-      for (const [bucketKey, bucket] of this.commandAttempts) {
-        if (now >= bucket.reset) this.commandAttempts.delete(bucketKey);
-      }
-      while (this.commandAttempts.size >= 10_000) {
-        this.commandAttempts.delete(this.commandAttempts.keys().next().value);
-      }
-    }
-    let bucket = this.commandAttempts.get(key);
-    if (!bucket || now >= bucket.reset) {
-      bucket = { count: 0, reset: now + windowMs };
-      this.commandAttempts.set(key, bucket);
-    }
-    bucket.count += 1;
-    return bucket.count <= limit;
+    return this.commandAttempts.allow(key, limit, windowMs, now);
   }
 
   async handleUpdate(update) {
@@ -632,11 +649,13 @@ export class TelegramService {
     if (command === 'code') return this.handleCode(chatId, userId, args);
     if (command === 'ai') {
       if (this.activeManualSummaries >= 4) return this.send(chatId, 'AI 服务繁忙，请稍后再试。');
+      const token = this.token;
+      const expectedGeneration = currentRestoreGeneration();
       this.activeManualSummaries++;
-      void this.send(chatId, '正在处理摘要请求，请稍候。')
-        .then(() => this.handleAi(chatId, userId, args, replyText))
-        .catch(() => this.send(chatId, 'AI 总结失败，请稍后重试。'))
-        .catch(() => {})
+      // The polling lease ends as soon as this update returns. Give detached
+      // work its own lease and reject it if a restore ran before admission.
+      void withLiveAccess(() => this.handleAi(chatId, userId, args, replyText, { token, announce: true }), { expectedGeneration })
+        .catch(() => console.warn('[telegram] 手动摘要任务未完成'))
         .finally(() => { this.activeManualSummaries--; });
       return;
     }
@@ -768,19 +787,7 @@ export class TelegramService {
         return { error: '当前仅可创建临时邮箱，请指定有效期，例如 /new 12h。' };
       }
 
-      const now = Date.now();
-      if (this.newMailboxAttempts.size > 5000) {
-        for (const [key, stamps] of this.newMailboxAttempts) {
-          if (!stamps.some((stamp) => now - stamp < 60 * 60_000)) this.newMailboxAttempts.delete(key);
-        }
-        while (this.newMailboxAttempts.size > 5000) {
-          this.newMailboxAttempts.delete(this.newMailboxAttempts.keys().next().value);
-        }
-      }
-      const recent = (this.newMailboxAttempts.get(userId) || []).filter((stamp) => now - stamp < 60 * 60_000);
-      if (recent.length >= 5) return { error: '新建邮箱过于频繁，请稍后再试。' };
-      recent.push(now);
-      this.newMailboxAttempts.set(userId, recent);
+      if (!this.newMailboxAttempts.allow(userId)) return { error: '新建邮箱过于频繁，请稍后再试。' };
 
       const requestedLocal = options.prefix.toLowerCase();
       if (requestedLocal && !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(requestedLocal)) {
@@ -855,6 +862,51 @@ export class TelegramService {
     return match ? match[1].toLowerCase() : '';
   }
 
+  async manualAiSnapshot(chatId, userId, mailboxId, messageId, token, expectedGrant = null) {
+    const { rows: [snapshot] } = await query(
+      `SELECT msg.id,msg.mailbox_id,msg.from_address,msg.subject,msg.text_body,msg.html_body,msg.received_at,m.address,
+              (SELECT jsonb_build_array(l.id,l.updated_at::text) FROM telegram_links l
+                WHERE l.telegram_user_id=$4 AND l.mailbox_id=m.id AND l.verified_binding LIMIT 1) AS link_grant,
+              (SELECT jsonb_build_array(value,updated_at::text) FROM settings WHERE key='telegram_global_chat_id') AS global_grant,
+              (SELECT jsonb_object_agg(key,jsonb_build_array(value,updated_at::text)) FROM settings
+                WHERE key IN ('telegram_enabled','telegram_token_enc','ai_enabled','ai_base_url','ai_model','ai_api_key_enc','ai_system_prompt')) AS settings
+         FROM messages msg JOIN mailboxes m ON m.id=msg.mailbox_id JOIN domains d ON d.id=m.domain_id
+        WHERE msg.id=$1 AND msg.mailbox_id=$2 AND msg.folder='inbox'
+          AND m.deleted_at IS NULL AND NOT m.disabled AND d.status='active'
+          AND (m.expires_at IS NULL OR m.expires_at>now())
+          AND (EXISTS (SELECT 1 FROM telegram_links l WHERE l.telegram_user_id=$4 AND l.mailbox_id=m.id AND l.verified_binding)
+               OR ($3::text=$4::text AND EXISTS (SELECT 1 FROM settings s WHERE s.key='telegram_global_chat_id' AND s.value=to_jsonb($3::text))))
+        LIMIT 1`,
+      [messageId, mailboxId, String(chatId), String(userId)]
+    );
+    if (!snapshot) return null;
+    const link = snapshot.link_grant ? JSON.stringify(snapshot.link_grant) : '';
+    const global = snapshot.global_grant?.[0] === String(chatId) ? JSON.stringify(snapshot.global_grant) : '';
+    const grant = { link, global };
+    if (expectedGrant && !((expectedGrant.link && expectedGrant.link === link) || (expectedGrant.global && expectedGrant.global === global))) return null;
+    const botRevision = verifiedBotRevision(snapshot.settings, token);
+    if (!botRevision) return null;
+    const ai = snapshot.settings?.ai_enabled || [];
+    const aiRevision = aiSettingsRevision(snapshot.settings);
+    if (ai[0] !== true) return null;
+    return { chatId: String(chatId), userId: String(userId), mailboxId, messageId, token, botRevision,
+      aiRevision, grant, message: snapshot };
+  }
+
+  async manualAiSnapshotCurrent(initial) {
+    const current = await this.manualAiSnapshot(initial.chatId, initial.userId, initial.mailboxId,
+      initial.messageId, initial.token, initial.grant);
+    return Boolean(current && current.botRevision === initial.botRevision && current.aiRevision === initial.aiRevision);
+  }
+
+  async sendManualAiText(initial, text) {
+    for (const chunk of splitTelegramHtml(text)) {
+      if (!await this.manualAiSnapshotCurrent(initial)) return false;
+      await this.sendNotificationText(initial.token, initial.chatId, chunk);
+    }
+    return true;
+  }
+
   async findAiReplyMail(chatId, userId, reference) {
     const { rows } = await query(
         `SELECT msg.id,msg.mailbox_id,msg.from_address,msg.subject,msg.text_body,msg.html_body,msg.received_at,m.address
@@ -887,17 +939,17 @@ export class TelegramService {
     return { mailbox: { id: message.mailbox_id, address: message.address }, message };
   }
 
-  async handleAi(chatId, userId, args, replyText = '') {
+  async handleAi(chatId, userId, args, replyText = '', { token = this.token, announce = false } = {}) {
     const tokens = String(args || '').trim().split(/\s+/).filter(Boolean);
     const directReference = tokens[0]?.match(/^(?:mail|id):([a-f0-9]{8,36})$/i)?.[1]?.toLowerCase() || '';
     const reference = directReference || this.replyMailReference(replyText);
     let mailbox;
-    let message;
+    let messageId;
     if (reference) {
       const result = await this.findAiReplyMail(chatId, userId, reference);
       if (result.error) return this.send(chatId, result.error);
       mailbox = result.mailbox;
-      message = result.message;
+      messageId = result.message.id;
     } else {
       let mailboxSelector = '';
       let requestedMail = 1;
@@ -912,23 +964,32 @@ export class TelegramService {
       if (!mailbox) return;
       const mailIndex = Number.isFinite(requestedMail) ? Math.max(1, Math.min(20, requestedMail)) : 1;
       const { rows } = await query(
-        `SELECT id,from_address,subject,text_body,html_body,received_at
-           FROM messages WHERE mailbox_id=$1 AND folder='inbox'
+        `SELECT id FROM messages WHERE mailbox_id=$1 AND folder='inbox'
           ORDER BY received_at DESC LIMIT 1 OFFSET $2`,
         [mailbox.id, mailIndex - 1]
       );
-      message = rows[0];
-      if (!message) return this.send(chatId, mailIndex > 1 ? `没有找到第 ${mailIndex} 封最近邮件。` : '收件箱为空，暂时没有可以总结的邮件。');
+      messageId = rows[0]?.id;
+      if (!messageId) return this.send(chatId, mailIndex > 1 ? `没有找到第 ${mailIndex} 封最近邮件。` : '收件箱为空，暂时没有可以总结的邮件。');
     }
 
+    const initial = await this.manualAiSnapshot(chatId, userId, mailbox.id, messageId, token);
+    if (!initial) return;
+    const message = initial.message;
+    if (announce && !await this.sendManualAiText(initial, '正在处理摘要请求，请稍候。')) return;
+
     try {
-      const summary = telegramAiPlainText(await summarizeEmail(message)).slice(0, 3200);
-      return this.send(
-        chatId,
-        `<b>AI 邮件总结</b> · <code>${escapeHtml(mailbox.address)}</code>\n${AI_SUMMARY_NOTICE}\n<b>${escapeHtml(message.subject || '(无主题)')}</b>\n来自 ${escapeHtml(message.from_address || '未知')}\n\n${escapeHtml(summary || 'AI 没有返回可显示的内容。')}`
+      const summary = telegramAiPlainText(await summarizeEmail(message, {
+        authorize: () => this.manualAiSnapshotCurrent(initial)
+      })).slice(0, 3200);
+      return this.sendManualAiText(
+        initial,
+        `<b>AI 邮件总结</b> · <code>${escapeHtml(message.address)}</code>\n${AI_SUMMARY_NOTICE}\n<b>${escapeHtml(message.subject || '(无主题)')}</b>\n来自 ${escapeHtml(message.from_address || '未知')}\n\n${escapeHtml(summary || 'AI 没有返回可显示的内容。')}`
       );
-    } catch {
-      return this.send(chatId, 'AI 总结失败，请稍后重试。');
+    } catch (error) {
+      if (error?.code === 'ai_access_revoked') return;
+      if (await this.manualAiSnapshotCurrent(initial)) {
+        return this.sendManualAiText(initial, 'AI 总结失败，请稍后重试。');
+      }
     }
   }
 

@@ -48,8 +48,11 @@ async function rejectLogin(req, type) {
   throw new ApiError(401, '账户或密码错误', 'invalid_credentials');
 }
 
-router.post('/login', rateLimit({ action: 'auth.login.identity', windowMs: 15 * 60_000, limit: 30,
-  key: req => String(req.body?.email || '').trim().toLowerCase().slice(0, 320) }), rateLimit({ action: 'auth.login', windowMs: 15 * 60_000, limit: 20 }), asyncRoute(async (req, res) => {
+router.post('/login', rateLimit({ action: 'auth.login', windowMs: 15 * 60_000, limit: 20 }),
+  rateLimit({ action: 'auth.login.identity', windowMs: 15 * 60_000, limit: 30, key: req => {
+    const email = req.body?.email;
+    return typeof email === 'string' ? email.trim().toLowerCase().slice(0, 320) : '';
+  } }), asyncRoute(async (req, res) => {
   const input = z.object({ type: z.enum(['user', 'mailbox']).default('user'), email: z.string().trim().min(3).max(320), password: z.string().min(1).max(256) }).parse(req.body || {});
   let session;
   if (input.type === 'user') {

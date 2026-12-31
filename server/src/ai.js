@@ -107,10 +107,14 @@ function upstreamError(status, detail, apiKey) {
             : `AI 服务请求失败（HTTP ${status}）`;
   return new AiServiceError(safe ? `${prefix}：${safe}` : prefix, { status, code: 'ai_upstream_error' });
 }
-function requestJson(rawUrl, { method = 'POST', apiKey, body, timeoutMs = 30000 } = {}) {
-  if (!apiKey) return Promise.reject(new AiServiceError('请先填写 AI API Key', { code: 'ai_key_required' }));
+async function requestJson(rawUrl, { method = 'POST', apiKey, body, timeoutMs = 30000, authorize } = {}) {
+  if (!apiKey) throw new AiServiceError('请先填写 AI API Key', { code: 'ai_key_required' });
   const signal = AbortSignal.timeout(timeoutMs);
-  return resolveAiTarget(rawUrl, signal).then(({ url, address, family }) => new Promise((resolve, reject) => {
+  const { url, address, family } = await resolveAiTarget(rawUrl, signal);
+  // A DNS wait or a compatibility retry can outlive the grant for this email.
+  if (authorize && !await authorize()) throw new AiServiceError('邮件授权已失效', { code: 'ai_access_revoked' });
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
     const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
     const hostname = normalizeHostname(url.hostname);
     const headers = {
@@ -179,7 +183,7 @@ function requestJson(rawUrl, { method = 'POST', apiKey, body, timeoutMs = 30000 
     });
     if (payload) request.write(payload);
     request.end();
-  }));
+  });
 }
 
 function responseText(data) {
@@ -219,7 +223,8 @@ export async function requestChatCompletion({
   messages,
   temperature,
   maxTokens,
-  timeoutMs = 35000
+  timeoutMs = 35000,
+  authorize
 } = {}) {
   const normalizedModel = String(model || '').trim();
   if (!normalizedModel) throw new AiServiceError('请先填写或选择 AI 模型', { code: 'ai_model_required' });
@@ -241,6 +246,7 @@ export async function requestChatCompletion({
   try {
     data = await requestJson(endpoint, {
       apiKey,
+      authorize,
       body: { ...basicBody, ...optionalBody },
       timeoutMs
     });
@@ -249,7 +255,7 @@ export async function requestChatCompletion({
       && (error.status === 400 || error.status === 422)
       && Object.keys(optionalBody).length > 0;
     if (!incompatible) throw error;
-    data = await requestJson(endpoint, { apiKey, body: basicBody, timeoutMs });
+    data = await requestJson(endpoint, { apiKey, body: basicBody, timeoutMs, authorize });
   }
 
   return {
@@ -383,7 +389,7 @@ export function emailContent(message = {}) {
   ].join('\n');
 }
 
-export async function summarizeEmail(message) {
+export async function summarizeEmail(message, { authorize } = {}) {
   const ai = await getAiConfig();
   if (!ai.enabled) throw new AiServiceError('AI 邮件助手尚未启用', { code: 'ai_disabled' });
   if (!ai.baseUrl) throw new AiServiceError('AI Base URL 尚未配置', { code: 'ai_base_url_required' });
@@ -392,6 +398,7 @@ export async function summarizeEmail(message) {
 
   const result = await requestChatCompletion({
     baseUrl: ai.baseUrl,
+    authorize,
     apiKey: ai.apiKey,
     model: ai.model,
     messages: [

@@ -1,5 +1,6 @@
 import { randomToken, sha256, safeEqualText } from './security.js';
 import { config } from './config.js';
+import { createFixedWindowLimiter } from './rate-limit.js';
 
 export class ApiError extends Error {
   constructor(status, message, code = 'request_error', details) {
@@ -23,39 +24,29 @@ export function clientIp(req) {
   return String(req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
 }
 
-const buckets = new Map();
-const MAX_RATE_LIMIT_BUCKETS = 10_000;
-const RATE_LIMIT_SWEEP_MS = 60_000;
-let lastRateLimitSweep = 0;
-
-function sweepRateLimitBuckets(now, force = false) {
-  if (!force && now - lastRateLimitSweep < RATE_LIMIT_SWEEP_MS && buckets.size < MAX_RATE_LIMIT_BUCKETS) return;
-  lastRateLimitSweep = now;
-  for (const [id, bucket] of buckets) {
-    if (now >= bucket.reset) buckets.delete(id);
-  }
-}
+const buckets = createFixedWindowLimiter(10_000, {
+  reserve: 250,
+  groups: [
+    'default',
+    'auth.login', 'auth.login.identity', 'auth.register', 'auth.temp',
+    'mailboxes.claim.ip', 'mailboxes.claim.user', 'mailbox.invite',
+    'mail.draft', 'mail-image', 'site.unlock', 'site.lock'
+  ]
+});
 
 export function rateLimit({ action = 'default', windowMs = 60000, limit = 30, key = (req) => clientIp(req) } = {}) {
   return (req, res, next) => {
     const now = Date.now();
-    sweepRateLimitBuckets(now);
     const id = sha256(`${req.method}:${action}:${key(req)}`);
-    let bucket = buckets.get(id);
-    if (!bucket || now >= bucket.reset) bucket = { count: 0, reset: now + windowMs };
-    if (!buckets.has(id) && buckets.size >= MAX_RATE_LIMIT_BUCKETS) {
-      buckets.delete(buckets.keys().next().value);
+    if (!buckets.allow(id, limit, windowMs, now, action)) {
+      return next(new ApiError(429, '请求过于频繁，请稍后再试', 'rate_limited'));
     }
-    bucket.count += 1;
-    buckets.set(id, bucket);
-    if (bucket.count > limit) return next(new ApiError(429, '请求过于频繁，请稍后再试', 'rate_limited'));
     next();
   };
 }
 
 export function clearRateLimitBuckets() {
   buckets.clear();
-  lastRateLimitSweep = 0;
 }
 
 export function rateLimitBucketCount() {
