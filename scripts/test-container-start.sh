@@ -20,7 +20,7 @@ cleanup() {
   nets=$(d network ls -q --no-trunc --filter "label=$label") || rc=1
   for id in $nets; do d network rm "$id" || rc=1; done
   if (( rc )); then echo "Container smoke test failed: $stage" >&3
-  else echo 'Container smoke test passed (005 -> 006).' >&3; fi
+  else echo 'Container smoke test passed (005 -> 007).' >&3; fi
   exit "$rc"
 }
 trap cleanup EXIT
@@ -48,7 +48,7 @@ d exec -i -e TEMPMAIL_DB_PASSWORD=ci-only-app "$db" sh -s < docker/postgres-init
 sql() { d exec -i "$db" psql -XqAt -v ON_ERROR_STOP=1 -U tempmail -d tempmail "$@"; }
 
 stage=fixture-005
-# Match db.js checksums so startup skips 001-005 and must apply 006 itself.
+# Match db.js checksums so startup skips 001-005 and applies subsequent migrations.
 for file in db/00[1-5]_*.sql; do
   version=${file##*/}
   hash=$(sed 's/\r$//' "$file" | sha256sum)
@@ -95,18 +95,31 @@ stage=migration-006
   AND EXISTS (SELECT FROM settings WHERE key='outbound_site_daily_limit' AND value='0'::jsonb)
   AND EXISTS (SELECT FROM settings WHERE key='outbound_queue_paused' AND value='false'::jsonb)") == t ]]
 
+stage=migration-007
+[[ $(sql -c "SELECT EXISTS (SELECT FROM schema_migrations WHERE version='007_guest_mailbox_policy'
+    AND checksum ~ '^[0-9a-f]{64}$')
+  AND (SELECT count(*) FROM settings WHERE key IN ('anonymous_permanent_mailbox_enabled','anonymous_mailbox_can_send')
+    AND value='true'::jsonb)=2") == t ]]
+
 stage=nonroot-static
 d exec "$app" node --input-type=module -e '
   import { accessSync, constants, readFileSync, statSync } from "node:fs";
   import assert from "node:assert/strict";
   assert.equal(process.getuid(), 10001);
-  for (const file of ["/app/server/src/index.js", "/app/db/006_outbound_controls.sql", "/app/web/dist/index.html"]) {
+  for (const file of ["/app/server/src/index.js", "/app/db/007_guest_mailbox_policy.sql", "/app/web/dist/index.html"]) {
     accessSync(file, constants.R_OK);
     const stat = statSync(file);
     assert.equal(stat.uid, 0);
     assert.equal(stat.mode & 0o022, 0);
   }
   assert.match(readFileSync("/proc/1/status", "utf8"), /^Uid:\s+[1-9]\d*\s+[1-9]\d*/m);
+  const meta = await fetch("http://127.0.0.1:3000/api/meta", {redirect:"error", signal:AbortSignal.timeout(3000)});
+  assert.equal(meta.status, 200);
+  assert.equal(meta.headers.get("cache-control"), "no-store");
+  const data = (await meta.json()).data;
+  assert.equal(data.anonymousEnabled, true);
+  assert.equal(data.anonymousPermanentEnabled, true);
+  assert.equal(data.tempMailboxTtlHours, 24);
   const r = await fetch("http://127.0.0.1:3000/", {redirect:"error", signal:AbortSignal.timeout(3000)});
   assert.equal(r.status, 200);
   assert.match(r.headers.get("content-type"), /^text\/html/);

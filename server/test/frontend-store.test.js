@@ -1,5 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mailboxEdits, toLocalInput } from '../../web/src/lib/mailbox-edit.js';
+
+test('admin and user mailbox edits preserve exact expiry unless the displayed value changes', () => {
+  const box = { label: 'old', disabled: false, expires_at: '2027-03-01T14:20:37.456Z' };
+  const form = { label: 'old', disabled: false, permanent: false, expiresAt: toLocalInput(box.expires_at) };
+  assert.deepEqual(mailboxEdits(box, form), {});
+  assert.deepEqual(mailboxEdits(box, { ...form, label: ' new ' }), { label: 'new' });
+  assert.deepEqual(mailboxEdits(box, { ...form, label: '' }), { label: '' });
+  assert.deepEqual(mailboxEdits(box, { ...form, disabled: true }), { disabled: true });
+  assert.deepEqual(mailboxEdits(box, { ...form, permanent: true }), { permanent: true });
+  const next = '2027-04-01T12:30';
+  assert.deepEqual(mailboxEdits(box, { ...form, expiresAt: next }), { expiresAt: new Date(next).toISOString() });
+  assert.deepEqual(mailboxEdits({ ...box, expires_at: null }, { ...form, permanent: true, expiresAt: '' }), {});
+});
 
 let fixtureId = 0;
 async function fixture(t) {
@@ -117,6 +131,93 @@ test('a failed bootstrap is not reused as a successful mailbox initialization', 
   privateResponses(requests.splice(0), 'current');
   await retry;
   assert.equal(store.appState.session.userId, 'current');
+});
+
+test('a failed refresh cannot retain mailbox data, privileges or a previous CSRF token', async t => {
+  const { store, requests, storage, publicResponses, privateResponses } = await fixture(t);
+  const initial = store.loadAppState();
+  await publicResponses();
+  privateResponses(requests.splice(0), 'current');
+  await initial;
+  assert.equal(store.appState.mailboxes.length, 1);
+  Object.assign(store.appState.meta, { registrationEnabled: true, anonymousEnabled: true, anonymousPermanentEnabled: true });
+  const refresh = store.loadAppState(true);
+  const [meta, site] = requests.splice(0);
+  site.resolve({ ok: true, json: async () => ({ ok: true, data: {} }) });
+  meta.reject(new Error('offline'));
+  await assert.rejects(refresh, /offline/);
+  assert.deepEqual(store.appState.mailboxes, []);
+  assert.equal(store.appState.session, null);
+  assert.equal(store.appState.meta.anonymousEnabled, null);
+  assert.equal(store.appState.meta.anonymousPermanentEnabled, false);
+  assert.equal(store.appState.meta.registrationEnabled, false);
+  assert.equal(storage.has('tm_csrf'), false);
+  assert.equal(store.appState.loadFailed, true);
+  const reconnect = store.loadAppState();
+  await publicResponses();
+  privateResponses(requests.splice(0), 'current');
+  await reconnect;
+  assert.equal(store.appState.loadFailed, false);
+  assert.equal(store.appState.session.userId, 'current');
+  assert.equal(storage.get('tm_csrf'), 'current-csrf');
+});
+
+test('interrupted HTTP reads offer a retry and never turn a failed site check into public access', async t => {
+  const { store, requests, publicResponses } = await fixture(t);
+  const unavailable = { ok: false, status: 503, json: async () => ({ ok: false }) };
+  const initial = store.loadAppState();
+  const [meta, site] = requests.splice(0);
+  meta.resolve({ ok: true, json: async () => ({ ok: true, data: { anonymousEnabled: true } }) });
+  site.resolve(unavailable);
+  await assert.rejects(initial, /站点状态/);
+  assert.equal(requests.length, 0);
+  assert.equal(store.appState.meta.anonymousEnabled, null);
+  const retry = store.loadAppState();
+  await publicResponses();
+  const [me, boxes] = requests.splice(0);
+  me.resolve(unavailable);
+  boxes.resolve(unavailable);
+  await assert.rejects(retry, /登录状态/);
+  assert.equal(store.appState.loadFailed, true);
+  const anonymous = store.loadAppState();
+  await publicResponses();
+  const [visitor, unauthorized] = requests.splice(0);
+  visitor.resolve({ ok: true, json: async () => ({ ok: true, data: { authenticated: false } }) });
+  unauthorized.resolve({ ok: false, status: 401, json: async () => ({ ok: false }) });
+  await anonymous;
+  assert.equal(store.appState.loadFailed, false);
+  assert.equal(store.appState.session, null);
+});
+
+test('a private-site lock during refresh drops the earlier account and mailbox data', async t => {
+  const { store, requests, storage, publicResponses, privateResponses } = await fixture(t);
+  const initial = store.loadAppState();
+  await publicResponses();
+  privateResponses(requests.splice(0), 'old');
+  await initial;
+  const refresh = store.loadAppState(true);
+  await publicResponses();
+  const [me, boxes] = requests.splice(0);
+  me.resolve({ ok: true, json: async () => ({ ok: true, data: { authenticated: true, session: { userId: 'old' } } }) });
+  boxes.resolve({ ok: false, status: 423, json: async () => ({ ok: false }) });
+  await refresh;
+  assert.deepEqual(store.appState.site, { enabled: true, locked: true });
+  assert.equal(store.appState.loadFailed, false);
+  assert.equal(store.appState.session, null);
+  assert.deepEqual(store.appState.mailboxes, []);
+  assert.equal(storage.has('tm_csrf'), false);
+});
+
+test('anonymous bootstrap discards an inconsistent mailbox response', async t => {
+  const { store, requests, publicResponses } = await fixture(t);
+  const initial = store.loadAppState();
+  await publicResponses();
+  const [me, boxes] = requests.splice(0);
+  me.resolve({ ok: true, json: async () => ({ ok: true, data: { authenticated: false } }) });
+  boxes.resolve({ ok: true, json: async () => ({ ok: true, data: [{ id: 'stale' }] }) });
+  await initial;
+  assert.equal(store.appState.session, null);
+  assert.deepEqual(store.appState.mailboxes, []);
 });
 
 test('refresh drops cached plugin state on missing, invalid or unavailable metadata', async t => {

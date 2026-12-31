@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import {
   ArrowRight, Check, ChevronDown, Clipboard, Inbox, KeyRound, LoaderCircle, Paperclip, RefreshCw, Sparkles, Clock3,
@@ -9,6 +9,7 @@ import DomainSelect from '../components/DomainSelect.vue';
 import EnvelopeArt from '../components/EnvelopeArt.vue';
 import { api } from '../lib/api.js';
 import { appState, loadAppState } from '../lib/store.js';
+import { defaultMailboxHours, quickCreationState, temporaryPeriods } from '../lib/mailbox-creation.js';
 import { toast, toastError } from '../lib/toast.js';
 
 const router = useRouter();
@@ -21,9 +22,13 @@ const created = ref(null);
 const copied = ref(false);
 const domainLoading = ref(true);
 const domainError = ref('');
-const periods = [
-  [1, '1 小时'], [24, '24 小时'], [72, '3 天'], [168, '7 天'], [720, '30 天'], ['permanent', '永久']
-];
+const creation = computed(() => quickCreationState(appState));
+const canCreate = computed(() => ['account', 'guest', 'temporary'].includes(creation.value));
+const periods = computed(() => {
+  const options = temporaryPeriods(appState.meta);
+  if (creation.value === 'account' || creation.value === 'guest') options.push(['permanent', '永久']);
+  return options;
+});
 const features = [
   { icon: Inbox, tone: 'primary', title: '新邮件，不错过', text: '收件箱自动刷新，图文邮件、附件和验证码都能清晰查看。' },
   { icon: Send, tone: 'blue', title: '有来信，也有回应', text: '写信、回复、转发一站完成。还没写完的想法，留在草稿里。' },
@@ -44,10 +49,21 @@ async function loadDomains() {
     domainError.value = error.message || '域名加载失败';
   } finally { domainLoading.value = false; }
 }
-onMounted(loadDomains);
+watch(canCreate, allowed => {
+  if (allowed && !created.value) {
+    ttl.value = defaultMailboxHours(appState.meta);
+    loadDomains();
+  }
+}, { immediate: true });
+watch(periods, options => {
+  if (!options.some(([value]) => value === ttl.value)) ttl.value = defaultMailboxHours(appState.meta);
+});
+async function reloadSettings() {
+  try { await loadAppState(true); } catch (error) { toastError(error); }
+}
 
 async function createMailbox() {
-  if (loading.value) return;
+  if (loading.value || !canCreate.value) return;
   if (!domain.value) return toast('管理员尚未完成邮箱域名安装', 'error');
   loading.value = true;
   try {
@@ -58,8 +74,11 @@ async function createMailbox() {
     if (result.csrf) localStorage.setItem('tm_csrf', result.csrf);
     created.value = result;
     await loadAppState(true);
-    toast(`${result.mailbox?.permanent ? '永久' : '临时'}邮箱已创建，可以开始收信`);
-  } catch (error) { toastError(error); }
+    toast(`${result.mailbox?.permanent ? '永久' : '临时'}邮箱已创建，${result.mailbox?.canReceive === false ? '管理员暂未开放收信' : '可以开始收信'}`);
+  } catch (error) {
+    toastError(error);
+    if (['guest_permanent_disabled', 'temp_disabled', 'mailbox_session_create_forbidden'].includes(error.code)) await reloadSettings();
+  }
   finally { loading.value = false; }
 }
 async function enterMailbox() {
@@ -87,10 +106,11 @@ async function copyCredentials() {
     <section id="quick-create" class="landing-hero" aria-labelledby="create-title">
       <div class="intro">
         <div class="hero-eyebrow"><span><Sparkles :size="14" />给每一次连接，一个新地址</span><span class="hero-status"><i></i>随时收信</span></div>
-        <h1 id="create-title" v-if="!created">一个新邮箱，<br><span>即刻开始。</span></h1>
-        <h1 id="create-title" v-else>新邮箱，已就绪。</h1>
-        <p v-if="!created">无需注册，轻松创建临时或永久邮箱。<br class="desktop-break">收信、回复、保存重要信息，都从这里开始。</p>
-        <p v-else>密码仅显示一次，请先保存地址和密码再进入收件箱。</p>
+        <h1 id="create-title" v-if="created">新邮箱，已就绪。</h1>
+        <h1 id="create-title" v-else-if="canCreate">一个新邮箱，<br><span>即刻开始。</span></h1>
+        <h1 id="create-title" v-else>欢迎使用<br><span>{{ appState.meta.appName }}</span></h1>
+        <p v-if="created">密码仅显示一次，请先保存地址和密码再进入收件箱。</p>
+        <p v-else-if="canCreate">{{ creation === 'account' ? '在当前账户下创建临时或永久邮箱。' : creation === 'guest' ? '无需注册，轻松创建临时或永久邮箱。' : '无需注册，选择有效期即可创建临时邮箱。' }}<br class="desktop-break">收信、整理和保存重要信息，都从这里开始。</p>
       </div>
       <div class="hero-visual" aria-hidden="true">
         <div class="visual-orbit"><i></i><i></i><i></i></div>
@@ -101,7 +121,7 @@ async function copyCredentials() {
         <div class="mail-preview"><span class="preview-icon"><Inbox :size="21" /></span><div><strong>一封新邮件，已送达</strong><span>重要的消息，在这里相遇。</span></div><span class="preview-check"><Check :size="16" /></span></div>
         <div class="visual-caption"><ShieldCheck :size="15" /><span>独立地址 · 自主选择有效期</span></div>
       </div>
-      <form v-if="!created" class="quick-form" @submit.prevent="createMailbox">
+      <form v-if="!created && canCreate" class="quick-form" @submit.prevent="createMailbox">
         <div class="form-heading"><span class="form-icon"><Inbox :size="18" /></span><div><h2>创建你的邮箱</h2><p>选个地址，开启一次新的收发。</p></div><span class="form-step">01 / 开始</span></div>
         <div class="field">
           <label for="quick-prefix">邮箱地址</label>
@@ -118,7 +138,7 @@ async function copyCredentials() {
         </div>
         <fieldset class="duration">
           <legend>有效期 <span>用多久，由你决定</span></legend>
-          <div class="periods">
+          <div class="periods" :style="{ '--period-count': periods.length }">
             <label v-for="[value, label] in periods" :key="value">
               <input v-model="ttl" type="radio" name="period" :value="value">
               <span>{{ label }}</span>
@@ -131,7 +151,7 @@ async function copyCredentials() {
         </button>
         <p class="form-note"><ShieldCheck :size="14" />创建后请保存地址和密码，方便下次登录。</p>
       </form>
-      <div v-else class="quick-form" role="status">
+      <div v-else-if="created" class="quick-form" role="status">
         <dl class="credentials">
           <div><dt>邮箱地址</dt><dd>{{ created.mailbox.address }}</dd></div>
           <div><dt>访问密码</dt><dd class="mono">{{ created.password }}</dd></div>
@@ -143,6 +163,21 @@ async function copyCredentials() {
           </button>
           <button class="btn primary" type="button" @click="enterMailbox">进入收件箱 <ArrowRight :size="17" /></button>
         </div>
+      </div>
+      <div v-else class="quick-form">
+        <p v-if="creation === 'loading'" role="status">正在读取邮局设置…</p>
+        <template v-else-if="creation === 'unavailable'">
+          <p role="alert">暂时无法读取邮箱创建设置。</p>
+          <button type="button" class="btn" :disabled="appState.loading" @click="reloadSettings">重新加载</button>
+        </template>
+        <template v-else-if="creation === 'mailbox'">
+          <p>当前仅登录了一个邮箱。要管理多个邮箱，请使用账户登录。</p>
+          <RouterLink to="/mail" class="btn primary quick-submit">进入收件箱 <ArrowRight :size="19" /></RouterLink>
+        </template>
+        <template v-else>
+          <p>本站暂未开放匿名建箱。已有邮箱可以直接登录。</p>
+          <RouterLink to="/login" class="btn primary quick-submit">去登录 <ArrowRight :size="19" /></RouterLink>
+        </template>
       </div>
     </section>
 
@@ -157,7 +192,7 @@ async function copyCredentials() {
     </section>
 
     <section id="workflow">
-      <div class="workflow-intro">
+      <div v-if="canCreate || created" class="workflow-intro">
         <span class="eyebrow">从创建到收信，只需几步</span>
         <h2>准备好，<br>接收新消息。</h2>
         <ol class="workflow-steps"><li><span>01</span><div><strong>选择地址</strong><p>自定义前缀，或交给我们随机生成。</p></div></li><li><span>02</span><div><strong>保存凭据</strong><p>记下邮箱和密码，下次轻松回来。</p></div></li><li><span>03</span><div><strong>开始收发</strong><p>打开收件箱，等待第一封来信。</p></div></li></ol>
@@ -169,11 +204,12 @@ async function copyCredentials() {
           </RouterLink>
         </div>
       </div>
+      <div v-else class="workflow-intro"><h2>已有邮箱？</h2><p>使用邮箱地址和访问密码登录，即可查看收件箱。</p></div>
       <div class="guide">
         <div class="guide-heading"><span class="guide-icon"><Clock3 :size="19" /></span><div><h3>开始之前，你可能想知道</h3><p>几件小事，让使用更顺手。</p></div></div>
         <details>
-          <summary>如何创建和再次登录邮箱？<ChevronDown :size="19" /></summary>
-          <p>选择域名和有效期，输入邮箱前缀或留空随机生成。创建后请保存地址与密码。下次选择「邮箱登录」即可继续使用。已有账户的用户也可以在收件箱侧栏绑定邮箱。</p>
+          <summary>如何再次登录邮箱？<ChevronDown :size="19" /></summary>
+          <p>选择「邮箱登录」，输入创建时保存的地址和密码。已有账户的用户也可以在收件箱侧栏绑定邮箱。</p>
         </details>
         <details>
           <summary>能在其他设备上接收新邮件通知吗？<ChevronDown :size="19" /></summary>
@@ -234,7 +270,7 @@ async function copyCredentials() {
 .address-input { display: flex; flex-wrap: wrap; border-radius: 11px; border: 1px solid var(--line); overflow: hidden; background: var(--bg); transition: border-color .18s ease, box-shadow .18s ease; }.address-input:focus-within { border-color: var(--primary); box-shadow: var(--focus-ring); }
 .address-input .input { flex: 1 1 0; min-width: 0; min-height: 48px; padding-left: var(--space-4); border: 0; border-radius: 0; box-shadow: none; background: transparent; }.address-input .domain-select { flex: 0 0 40%; min-width: min(100%, 138px); max-width: 45%; min-height: 48px; padding: 0; border: 0; border-left: 1px solid var(--line-soft); border-radius: 0; }.address-input .domain-select :deep(.themed-select) { min-height: inherit; border: 0; border-radius: 0; box-shadow: none; background: transparent; }.address-input .domain-select :deep(.themed-select-trigger) { min-height: inherit; padding-inline: var(--space-4); }.address-input .domain-select :deep(.themed-select-trigger > span) { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .quick-form output { font-size: var(--font-control); color: var(--primary); font-weight: 400; }.domain-error { display: flex; align-items: center; gap: 12px; color: var(--coral); font-size: var(--font-control); }.domain-error .btn { flex: none; }
-.duration, .duration legend { margin: 0; padding: 0; border: 0; min-width: 0; }.periods { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 7px; margin-top: 10px; }.periods label { position: relative; display: grid; cursor: pointer; }.periods input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; }.periods span { display: grid; place-items: center; color: var(--ink-soft); height: 48px; font-size: 14px; border: 1px solid var(--line); border-radius: 9px; transition: background .18s ease, border-color .18s ease; }.periods label:hover span { border-color: var(--primary); background: var(--surface-2); }.periods input:checked + span { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); font-weight: 650; }.periods input:focus-visible + span { outline: 2px solid var(--primary); outline-offset: 2px; }
+.duration, .duration legend { margin: 0; padding: 0; border: 0; min-width: 0; }.periods { display: grid; grid-template-columns: repeat(var(--period-count), minmax(0, 1fr)); gap: 7px; margin-top: 10px; }.periods label { position: relative; display: grid; cursor: pointer; }.periods input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; }.periods span { display: grid; place-items: center; color: var(--ink-soft); height: 48px; font-size: 14px; border: 1px solid var(--line); border-radius: 9px; transition: background .18s ease, border-color .18s ease; }.periods label:hover span { border-color: var(--primary); background: var(--surface-2); }.periods input:checked + span { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); font-weight: 650; }.periods input:focus-visible + span { outline: 2px solid var(--primary); outline-offset: 2px; }
 .quick-form .quick-submit { gap: 12px; min-height: 50px; margin-top: 1px; font-size: 15px; border-radius: 11px; box-shadow: 0 5px 15px color-mix(in srgb, var(--primary) 17%, transparent); transition: box-shadow .18s ease, transform .18s ease; }.quick-submit:not(:disabled):hover { transform: translateY(-1px); box-shadow: 0 7px 18px color-mix(in srgb, var(--primary) 24%, transparent); }.form-note { display: flex; align-items: center; justify-content: center; gap: 6px; color: var(--muted); font-size: 12px; margin-top: -9px; }.form-note svg { flex: none; }
 .credentials { display: grid; margin: 0; padding: 0; }.credentials div { display: grid; grid-template-columns: 68px minmax(0, 1fr); gap: 12px; padding-block: 14px; }.credentials div + div { border-top: 1px solid var(--line-soft); }.credentials dt { color: var(--muted); }.credentials dd { margin: 0; font-weight: 600; user-select: all; }.result-actions { display: flex; gap: 12px; flex-wrap: wrap; }.result-actions .btn { min-height: 48px; flex: 1 0 auto; border-radius: 11px; }
 #features { padding-block: 22px 56px; }.section-heading { display: flex; justify-content: space-between; align-items: end; gap: 24px; margin-bottom: 23px; }.eyebrow { display: block; font-size: 12px; letter-spacing: 1px; font-weight: 650; color: var(--primary); margin-bottom: 10px; }.section-heading h2 { font-size: clamp(23px, 2.4vw, 29px); letter-spacing: -.7px; }.section-heading > p { font-size: 13px; color: var(--muted); margin-bottom: 3px; }
@@ -248,7 +284,7 @@ footer { display: flex; align-items: center; justify-content: space-between; gap
 @keyframes card-float { 0%, 100% { transform: translateY(0) rotate(0); } 50% { transform: translateY(-7px) rotate(.4deg); } }
 @keyframes orbit-breathe { 0%, 100% { opacity: .65; transform: scale(.98) rotate(-3deg); } 50% { opacity: 1; transform: scale(1.02) rotate(3deg); } }
 @media (max-width: 1100px) { .landing-hero { gap: 24px; grid-template-columns: repeat(2, minmax(0, 1fr)); }.hero-visual { padding: 18px; min-height: clamp(460px, 54vw, 560px); }.hero-art { width: min(100%, 460px); }.feature-float { padding: 10px; }.feature-code { left: 2%; }.feature-attachments { right: 2%; }.periods { grid-template-columns: repeat(3, 1fr); }.quick-form { padding: 22px; }.mail-preview { margin-inline: 0; padding: 13px; }.feature-grid article { padding: 22px; }.section-heading > p { max-width: 190px; } }
-@media (max-width: 780px) { .landing-hero { grid-template-columns: 1fr; grid-template-areas: "intro" "form" "art"; gap: 24px; padding-block: 34px; }.intro h1 { font-size: clamp(38px, 7.5vw, 54px); }.intro h1 br { display: none; }.intro p { margin-top: 15px; font-size: 15px; }.hero-eyebrow { margin-bottom: 15px; }.hero-visual { display: none; }.quick-form { padding: 22px; }.form-step { font-size: 12px; }.periods { grid-template-columns: repeat(6, 1fr); }.feature-grid { grid-template-columns: 1fr; gap: 12px; }.feature-grid article { display: flex; gap: 16px; padding: 22px; }.feature-grid article > svg { flex: none; margin: 0; }.feature-grid h2 { margin-bottom: 5px; }#features { padding-block: 5px 40px; }.section-heading { display: block; margin-bottom: 19px; }.section-heading > p { margin-top: 10px; max-width: none; }.section-heading h2 { font-size: 24px; }#workflow { grid-template-columns: 1fr; gap: 28px; padding-block: 5px 40px; }#workflow h2 { font-size: 29px; }#workflow h2 br { display: none; }.workflow-steps { grid-template-columns: 1fr; gap: 17px; margin-top: 22px; }.workflow-steps li { display: flex; }.workflow-steps li > span { margin-bottom: 0; }.workflow-steps p { font-size: 13px; line-height: 1.7; }.guide { padding: 22px 20px 6px; }.desktop-break { display: none; } }
+@media (max-width: 780px) { .landing-hero { grid-template-columns: 1fr; grid-template-areas: "intro" "form" "art"; gap: 24px; padding-block: 34px; }.intro h1 { font-size: clamp(38px, 7.5vw, 54px); }.intro h1 br { display: none; }.intro p { margin-top: 15px; font-size: 15px; }.hero-eyebrow { margin-bottom: 15px; }.hero-visual { display: none; }.quick-form { padding: 22px; }.form-step { font-size: 12px; }.periods { grid-template-columns: repeat(var(--period-count), 1fr); }.feature-grid { grid-template-columns: 1fr; gap: 12px; }.feature-grid article { display: flex; gap: 16px; padding: 22px; }.feature-grid article > svg { flex: none; margin: 0; }.feature-grid h2 { margin-bottom: 5px; }#features { padding-block: 5px 40px; }.section-heading { display: block; margin-bottom: 19px; }.section-heading > p { margin-top: 10px; max-width: none; }.section-heading h2 { font-size: 24px; }#workflow { grid-template-columns: 1fr; gap: 28px; padding-block: 5px 40px; }#workflow h2 { font-size: 29px; }#workflow h2 br { display: none; }.workflow-steps { grid-template-columns: 1fr; gap: 17px; margin-top: 22px; }.workflow-steps li { display: flex; }.workflow-steps li > span { margin-bottom: 0; }.workflow-steps p { font-size: 13px; line-height: 1.7; }.guide { padding: 22px 20px 6px; }.desktop-break { display: none; } }
 @media (max-width: 520px) { .hero-eyebrow { font-size: 12px; gap: 8px; }.hero-status { font-size: 12px; }.intro h1 { font-size: clamp(34px, 9vw, 43px); }.intro h1 br { display: block; }.quick-form { padding: 20px 17px; gap: 18px; }.form-heading { gap: 9px; padding-bottom: 17px; }.form-heading p { font-size: 12px; }.form-heading h2 { font-size: 16px; }.form-step { display: none; }.address-input { flex-direction: column; flex-wrap: nowrap; }.address-input .input, .address-input .domain-select { flex: none; width: 100%; min-height: 48px; }.address-input .domain-select { border-left: 0; border-top: 1px solid var(--line-soft); }.periods { grid-template-columns: repeat(3, minmax(0,1fr)); }.credentials div { grid-template-columns: 1fr; gap: 4px; }.result-actions .btn { flex-basis: 100%; }.feature-grid article { padding: 20px 18px; }.feature-grid p { font-size: 14px; }.workflow-steps { gap: 10px; }.workflow-steps strong { font-size: 14px; }.guide-heading { gap: 10px; }.guide h3 { font-size: 14px; }.guide summary { font-size: 14px; }footer { font-size: 12px; } }
 @media (prefers-reduced-motion: reduce) { .intro, .hero-visual, .quick-form, .hero-art, .feature-float, .mail-preview, .visual-orbit { animation: none; } *, *::before, *::after { transition: none !important; }.feature-grid article:hover, .quick-submit:not(:disabled):hover { transform: none; } }
 </style>

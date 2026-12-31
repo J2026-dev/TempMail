@@ -2,11 +2,12 @@ import { reactive } from 'vue';
 import { displayPlugins } from './plugins.js';
 
 export const appState = reactive({
-  meta: { plugins: {}, appName: 'Temp Mail', setupCompleted: false, registrationEnabled: false, anonymousEnabled: true, maxUploadMb: 30, version: '1.0.0' },
+  meta: { plugins: {}, appName: 'Temp Mail', setupCompleted: false, registrationEnabled: false, anonymousEnabled: null, anonymousPermanentEnabled: false, maxUploadMb: 30, version: '1.0.0' },
   site: { enabled: false, locked: false },
   session: null,
   mailboxes: [],
   loading: false,
+  loadFailed: false,
   loaded: false
 });
 
@@ -33,11 +34,17 @@ export async function loadAppState(force = false) {
       const meta = await metaResponse.json().catch(() => ({}));
       const site = await siteResponse.json().catch(() => ({}));
       if (!isCurrent()) return appState;
-      const data = meta?.ok === true && metaResponse.ok ? meta.data : null;
-      appState.meta = { ...appState.meta, ...data, plugins: displayPlugins(data?.plugins) };
-      appState.site = site.ok
-        ? { enabled: Boolean(site.data?.enabled), locked: Boolean(site.data?.locked) }
-        : { enabled: false, locked: false };
+      if (!metaResponse.ok || !meta?.ok || !meta.data || !siteResponse.ok || !site?.ok || !site.data) {
+        throw new Error('无法读取站点状态，请重试');
+      }
+      const data = meta.data;
+      appState.meta = {
+        ...appState.meta, ...data, plugins: displayPlugins(data?.plugins),
+        registrationEnabled: data?.registrationEnabled === true,
+        anonymousEnabled: typeof data?.anonymousEnabled === 'boolean' ? data.anonymousEnabled : null,
+        anonymousPermanentEnabled: data?.anonymousPermanentEnabled === true
+      };
+      appState.site = { enabled: Boolean(site.data.enabled), locked: Boolean(site.data.locked) };
       if (appState.site.locked) {
         appState.session = null;
         appState.mailboxes = [];
@@ -53,8 +60,21 @@ export async function loadAppState(force = false) {
       const me = await meResponse.json().catch(() => ({}));
       const boxes = await mailboxResponse.json().catch(() => ({}));
       if (!isCurrent()) return appState;
-      appState.session = me.ok && me.data?.authenticated ? me.data.session : null;
-      appState.mailboxes = boxes.ok ? boxes.data : [];
+      // Private access can expire between the public status and session reads.
+      if (meResponse.status === 423 || mailboxResponse.status === 423) {
+        appState.site = { enabled: true, locked: true };
+        appState.session = null;
+        appState.mailboxes = [];
+        localStorage.removeItem('tm_csrf');
+        completed = true;
+        return appState;
+      }
+      if (!meResponse.ok || !me?.ok || typeof me.data?.authenticated !== 'boolean'
+          || (me.data.authenticated && (!me.data.session || !mailboxResponse.ok || !boxes?.ok || !Array.isArray(boxes.data)))) {
+        throw new Error('无法确认登录状态，请重试');
+      }
+      appState.session = me.data.authenticated ? me.data.session : null;
+      appState.mailboxes = appState.session ? boxes.data : [];
       if (appState.session?.csrf_token) localStorage.setItem('tm_csrf', appState.session.csrf_token);
       else localStorage.removeItem('tm_csrf');
       completed = true;
@@ -64,11 +84,18 @@ export async function loadAppState(force = false) {
       // implementation or an already buffered response cannot be cancelled.
       if (!isCurrent()) return appState;
       appState.meta.plugins = {};
+      appState.meta.anonymousEnabled = null;
+      appState.meta.anonymousPermanentEnabled = false;
+      appState.meta.registrationEnabled = false;
+      appState.session = null;
+      appState.mailboxes = [];
+      localStorage.removeItem('tm_csrf');
       throw error;
     } finally {
       if (isCurrent()) {
         appState.loading = false;
         appState.loaded = true;
+        appState.loadFailed = !completed;
         mailboxBootstrapAvailable = completed;
         bootPromise = null;
         bootController = null;
@@ -98,6 +125,7 @@ export function clearAppState() {
   bootPromise = null;
   mailboxBootstrapAvailable = false;
   appState.loading = false;
+  appState.loadFailed = false;
   appState.session = null;
   appState.mailboxes = [];
   appState.site = { enabled: false, locked: false };

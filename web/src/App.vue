@@ -59,25 +59,36 @@ function onSiteLocked(event) {
   const next = event?.detail?.next || route.fullPath || '/mail';
   router.replace(`/unlock?next=${encodeURIComponent(next)}`);
 }
-onMounted(async () => {
-  applyTheme(theme.value);
-  applyMiuixScope(isHome.value);
-  await loadAppState();
+function checkAccess() {
+  if (!appState.loaded || appState.loading || appState.loadFailed) return;
   if (siteGate.value && route.path !== '/unlock') {
     router.replace(`/unlock?next=${encodeURIComponent(route.fullPath)}`);
   } else if (needsLogin.value) {
     router.replace(`/login?next=${encodeURIComponent(route.fullPath)}`);
   }
+}
+async function connect() {
+  try { await loadAppState(); }
+  catch { /* The current view offers a retry without discarding the session cookie. */ }
+}
+function reconnect() {
+  if (appState.loadFailed && !appState.loading) connect();
+}
+onMounted(() => {
+  applyTheme(theme.value);
+  applyMiuixScope(isHome.value);
   window.addEventListener('tm:site-locked', onSiteLocked);
+  window.addEventListener('online', reconnect);
+  connect();
 });
-onBeforeUnmount(() => { window.removeEventListener('tm:site-locked', onSiteLocked); stopNavigationRefresh(); });
+onBeforeUnmount(() => {
+  window.removeEventListener('tm:site-locked', onSiteLocked);
+  window.removeEventListener('online', reconnect);
+  stopNavigationRefresh();
+});
 watch(theme, applyTheme);
 watch(isHome, applyMiuixScope, { immediate: true });
-watch(() => route.fullPath, () => {
-  if (!appState.loaded) return;
-  if (siteGate.value && route.path !== '/unlock') router.replace(`/unlock?next=${encodeURIComponent(route.fullPath)}`);
-  else if (!appState.session && !standalone.value) router.replace(`/login?next=${encodeURIComponent(route.fullPath)}`);
-});
+watch([() => route.fullPath, () => appState.loaded, () => appState.loading, siteGate], checkAccess);
 </script>
 
 <template>
@@ -88,7 +99,11 @@ watch(() => route.fullPath, () => {
     </PostHeader>
 
     <main :class="standalone ? 'standalone-main' : 'workspace-main'">
-      <div v-if="!standalone && !appState.loaded" class="app-loading">
+      <div v-if="!standalone && appState.loadFailed" class="app-loading" role="alert">
+        <p>无法确认登录状态，请检查连接后重试。</p>
+        <button class="btn primary" type="button" :disabled="appState.loading" @click="reconnect">重新连接</button>
+      </div>
+      <div v-else-if="!standalone && (!appState.loaded || !session || siteGate)" class="app-loading">
         <span class="loading-orbit"></span>
         <p>正在连接邮局…</p>
       </div>

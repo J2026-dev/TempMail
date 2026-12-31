@@ -8,8 +8,10 @@ import { config, validateConfig } from './config.js';
 import { query, migrate, closeDb } from './db.js';
 import { loadSession } from './auth.js';
 import { asyncRoute, clientIp, originGuard, csrfGuard } from './http.js';
+import { httpErrorHandler } from './http-errors.js';
 import { pluginKeys, publicPlugins } from './plugins.js';
 import { getSettings } from './settings.js';
+import { creationKeys, mailboxCreationPolicy } from './mailbox-creation.js';
 import { bootstrap } from './bootstrap.js';
 import { registerRemoteImageRoute } from './mail/remote-images.js';
 import { createSmtpServer } from './mail/smtp.js';
@@ -61,7 +63,7 @@ function securityHeaders(req, res, next) {
     "frame-ancestors 'none'"
   ].join('; '));
   if (config.isProduction) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-  if (req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
+  if (/^\/api(?:\/|$)/i.test(req.path)) res.setHeader('Cache-Control', 'no-store');
   next();
 }
 
@@ -93,15 +95,18 @@ app.get('/health', asyncRoute(async (req, res) => {
 }));
 
 app.get('/api/meta', asyncRoute(async (req, res) => {
-  const settings = await getSettings(['app_name', 'setup_completed', 'registration_enabled', 'anonymous_mailbox_enabled', ...pluginKeys, 'mail_auto_load_remote_images']);
+  const settings = await getSettings(['app_name', 'setup_completed', 'registration_enabled', ...creationKeys, ...pluginKeys, 'mail_auto_load_remote_images']);
+  const guest = mailboxCreationPolicy(settings);
   res.json({
     ok: true,
     data: {
       plugins: publicPlugins(settings),
       appName: settings.app_name ?? config.appName,
       setupCompleted: Boolean(settings.setup_completed),
-      registrationEnabled: Boolean(settings.registration_enabled),
-      anonymousEnabled: settings.anonymous_mailbox_enabled === undefined ? true : Boolean(settings.anonymous_mailbox_enabled),
+      registrationEnabled: settings.registration_enabled === true,
+      anonymousEnabled: guest.enabled,
+      anonymousPermanentEnabled: guest.permanent,
+      tempMailboxTtlHours: guest.ttlHours,
       autoLoadRemoteImages: settings.mail_auto_load_remote_images === true,
       maxUploadMb: config.maxUploadMb,
       version: config.version,
@@ -132,37 +137,7 @@ app.use('/api', (req, res) => res.status(404).json({ ok: false, error: { code: '
 const webRoot = path.resolve(config.webRoot);
 registerWebAssets(app, webRoot, { isProduction: config.isProduction });
 
-app.use((error, req, res, next) => {
-  if (res.headersSent) return next(error);
-  let status = Number(error.status || error.statusCode) || 500;
-  let code = error.code || 'internal_error';
-  let message = error.message || '服务器内部错误';
-  if (error.name === 'ZodError') {
-    status = 400;
-    code = 'validation_failed';
-    message = error.issues?.[0]?.message || '请求参数无效';
-  } else if (error.code === 'LIMIT_FILE_SIZE') {
-    status = 413;
-    code = 'file_too_large';
-    message = '上传文件超过大小限制';
-  } else if (error.code === 'LIMIT_FILE_COUNT' || error.code === 'LIMIT_UNEXPECTED_FILE' ||
-      error.code === 'LIMIT_FIELD_COUNT' || error.code === 'LIMIT_PART_COUNT') {
-    status = 400;
-    code = 'invalid_upload';
-    message = '上传文件数量、字段或分段过多';
-  } else if (error.code === 'LIMIT_FIELD_VALUE') {
-    status = 413;
-    code = 'field_too_large';
-    message = '上传表单字段超过大小限制';
-  } else if (error.code === '22P02') {
-    status = 400;
-    code = 'invalid_id';
-    message = '编号格式无效';
-  }
-  if (status >= 500) console.error(`[http] ${req.method} ${req.originalUrl}`, error);
-  if (config.isProduction && status >= 500) message = '服务器内部错误';
-  res.status(status).json({ ok: false, error: { code, message } });
-});
+app.use(httpErrorHandler);
 
 let httpServer;
 let smtpServer;

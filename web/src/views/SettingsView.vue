@@ -16,6 +16,7 @@ import EmptyState from '../components/EmptyState.vue';
 import MailboxClaimForm from '../components/MailboxClaimForm.vue';
 import { api } from '../lib/api.js';
 import { appState, loadAppState } from '../lib/store.js';
+import { mailboxEdits, toLocalInput } from '../lib/mailbox-edit.js';
 import { formatDate } from '../lib/format.js';
 import { toast, toastError } from '../lib/toast.js';
 
@@ -35,6 +36,8 @@ const mailboxes = computed(() => appState.mailboxes || []);
 const activeMailboxId = ref('');
 const activeMailbox = computed(() => mailboxes.value.find((box) => box.id === activeMailboxId.value) || mailboxes.value[0] || null);
 const isUserAccount = computed(() => Boolean(appState.session?.userId));
+const expiryRestricted = computed(() => !isUserAccount.value && !!activeMailbox.value?.expires_at
+  && appState.meta.anonymousPermanentEnabled !== true);
 const saving = ref('');
 const loading = ref(false);
 const aliases = ref([]);
@@ -52,6 +55,8 @@ const keyToRevoke = ref(null);
 const aliasForm = reactive({ localPart: '', domain: '' });
 const memberForm = reactive({ email: '', permission: 'read' });
 const keyForm = reactive({ name: '', mailboxId: '', scopes: ['read'], expiresInDays: 365 });
+const keyMailboxes = computed(() => mailboxes.value.filter(box => box.can_bind_api_key === true));
+const invalidKeyTarget = computed(() => !!keyForm.mailboxId && !keyMailboxes.value.some(box => box.id === keyForm.mailboxId));
 const keyScopes = [
   { id: 'read', label: '读取', description: '查看邮件、验证码和附件。' },
   { id: 'send', label: '发信', description: '通过有发信权限的邮箱发送邮件。' },
@@ -59,7 +64,8 @@ const keyScopes = [
 ];
 function keyStatus(key) {
   if (key.revoked_at) return '已撤销';
-  return key.expires_at && Date.parse(key.expires_at) <= Date.now() ? '已过期' : '有效';
+  if (key.expires_at && Date.parse(key.expires_at) <= Date.now()) return '已过期';
+  return key.mailbox_available === false ? '邮箱不可用' : '有效';
 }
 const mailboxForm = reactive({ label: '', password: '', expiresAt: '', permanent: false, disabled: false });
 const user = computed(() => ({
@@ -81,20 +87,13 @@ function permissionLabel(value) {
   return permissionOptions.find((option) => option.value === value)?.label || '阅读邮件';
 }
 
-function toLocalInput(value) {
-  if (!value) return '';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return '';
-  const pad = (number) => String(number).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
 function syncMailboxForm() {
   const box = activeMailbox.value;
   if (!box) return;
   mailboxForm.label = box.label || '';
   mailboxForm.password = '';
   mailboxForm.expiresAt = toLocalInput(box.expires_at);
-  mailboxForm.permanent = Boolean(box.permanent || box.expires_at === null);
+  mailboxForm.permanent = box.expires_at === null;
   mailboxForm.disabled = Boolean(box.disabled);
   aliasForm.localPart = '';
 }
@@ -139,7 +138,8 @@ async function loadKeys() {
   try { apiKeys.value = await api('/api/keys'); } catch (error) { toastError(error); }
 }
 async function refreshAll() {
-  await loadAppState(true);
+  try { await loadAppState(true); }
+  catch { return; } // The workspace reconnect control will remount this view.
   if (!activeMailboxId.value && mailboxes.value.length) activeMailboxId.value = mailboxes.value[0].id;
   syncMailboxForm();
   if (activeTab.value === 'mailbox' || activeTab.value === 'telegram') await loadMailboxData();
@@ -153,16 +153,14 @@ async function saveMailbox() {
   }
   saving.value = 'mailbox';
   try {
-    const body = {
-      label: mailboxForm.label.trim(),
-      disabled: mailboxForm.disabled
-    };
-    if (mailboxForm.permanent) body.permanent = true;
-    else body.expiresAt = new Date(mailboxForm.expiresAt).toISOString();
+    const target = activeMailbox.value;
+    const body = mailboxEdits(target, mailboxForm);
     if (mailboxForm.password) body.password = mailboxForm.password;
-    const mailboxId = activeMailbox.value.id;
+    if (!Object.keys(body).length) return toast('邮箱设置没有变化');
+    const mailboxId = target.id;
     const updated = await api(`/api/mailboxes/${mailboxId}`, { method: 'PATCH', body });
-    Object.assign(activeMailbox.value, updated);
+    Object.assign(target, updated);
+    if (target !== activeMailbox.value) return;
     syncMailboxForm();
     if (body.password) { bindCode.value = null; bindings.value = []; }
     toast(body.password ? '密码已更新；专用会话、邮箱 API Key 和 Telegram 授权均已撤销' : updated.sessionsRevoked ? '邮箱设置已保存；该邮箱的专用登录会话已失效' : '邮箱设置已保存');
@@ -278,6 +276,7 @@ async function revokeClients() {
 }
 async function createKey() {
   if (!keyForm.name.trim()) return;
+  if (invalidKeyTarget.value) return toast('所选邮箱已不可用，请重新选择', 'error');
   saving.value = 'key';
   try {
     newKey.value = await api('/api/keys', { method: 'POST', body: { name: keyForm.name, mailboxId: keyForm.mailboxId || null, scopes: keyForm.scopes, expiresInDays: Number(keyForm.expiresInDays) } });
@@ -374,13 +373,14 @@ onMounted(refreshAll);
                 </div>
                 <fieldset class="expiry-control">
                   <legend>邮箱有效期</legend>
-                  <div class="expiry-options">
+                  <small v-if="expiryRestricted">邮箱登录只能缩短有效期。需延长时请使用账户登录或联系管理员。</small>
+                  <div v-else class="expiry-options">
                     <label><input v-model="mailboxForm.permanent" name="mailbox-expiry" type="radio" :value="true">永久有效</label>
                     <label><input v-model="mailboxForm.permanent" name="mailbox-expiry" type="radio" :value="false">指定到期时间</label>
                   </div>
                   <div v-if="!mailboxForm.permanent" class="expiry-date">
-                    <label class="field"><span>到期时间（本地时间）</span><input v-model="mailboxForm.expiresAt" class="input" type="datetime-local" required></label>
-                    <div class="expiry-presets" role="group" aria-label="快捷设置邮箱有效期">
+                    <label class="field"><span>到期时间（本地时间）</span><input v-model="mailboxForm.expiresAt" class="input" type="datetime-local" :max="expiryRestricted ? toLocalInput(activeMailbox.expires_at) : undefined" required></label>
+                    <div v-if="!expiryRestricted" class="expiry-presets" role="group" aria-label="快捷设置邮箱有效期">
                       <button v-for="days in [1, 7, 30, 90]" :key="days" class="btn sm" type="button" @click="setMailboxExpiry(days)">{{ days }} 天</button>
                     </div>
                   </div>
@@ -462,10 +462,15 @@ onMounted(refreshAll);
                 <div class="api-key-fields">
                   <label class="field"><span>密钥名称</span><input v-model.trim="keyForm.name" class="input" maxlength="80" placeholder="例如：监控脚本" required></label>
                   <label class="field"><span>限定邮箱</span>
-              <WrappingSelect :text="mailboxes.find(box => box.id === keyForm.mailboxId)?.address || '不限定邮箱'">
-                <ThemedSelect aria-label="限定邮箱" v-model="keyForm.mailboxId" class="select"><option value="">不限定邮箱</option><option v-for="box in mailboxes" :key="box.id" :value="box.id">{{ box.address }}</option></ThemedSelect>
-              </WrappingSelect>
-            </label>
+                    <WrappingSelect>
+                      <ThemedSelect aria-label="限定邮箱" v-model="keyForm.mailboxId" class="select">
+                        <option value="">不限定邮箱</option>
+                        <option v-if="invalidKeyTarget" :value="keyForm.mailboxId" disabled>邮箱不可用，请重新选择</option>
+                        <option v-for="box in keyMailboxes" :key="box.id" :value="box.id">{{ box.address }}</option>
+                      </ThemedSelect>
+                    </WrappingSelect>
+                    <small>只能绑定本人可用的邮箱。不限定时，密钥也可按权限访问共享邮箱。</small>
+                  </label>
                   <label class="field"><span>有效期（天）</span><input v-model.number="keyForm.expiresInDays" class="input" type="number" min="1" max="3650" required></label>
                 </div>
                 <fieldset class="api-scopes">
@@ -479,7 +484,7 @@ onMounted(refreshAll);
                 </fieldset>
                 <div class="api-form-footer">
                   <p><ShieldCheck :size="16" />完整密钥仅在创建时显示一次，请妥善保存。</p>
-                  <button class="btn primary" type="submit" :disabled="!!saving || !keyForm.scopes.length"><Plus :size="15" />{{ saving === 'key' ? '正在创建…' : '创建密钥' }}</button>
+                  <button class="btn primary" type="submit" :disabled="!!saving || !keyForm.scopes.length || invalidKeyTarget"><Plus :size="15" />{{ saving === 'key' ? '正在创建…' : '创建密钥' }}</button>
                 </div>
               </form>
             </div>
@@ -490,7 +495,7 @@ onMounted(refreshAll);
                   <div class="api-key-summary"><strong>{{ key.name }}</strong><code>{{ key.prefix }}…</code></div>
                   <dl class="api-key-meta">
                     <div><dt>权限</dt><dd class="api-key-pills"><span v-for="scope in key.scopes" :key="scope" class="pill">{{ scope }}</span></dd></div>
-                    <div><dt>邮箱</dt><dd>{{ key.mailbox_address || '不限定' }}</dd></div>
+                    <div><dt>邮箱</dt><dd>{{ key.mailbox_address || (key.mailbox_bound ? '原邮箱不可用' : '不限定') }}</dd></div>
                     <div><dt>最后使用</dt><dd>{{ formatDate(key.last_used_at) || '从未' }}</dd></div>
                     <div><dt>到期</dt><dd>{{ formatDate(key.expires_at, { time: false }) || '无期限' }}</dd></div>
                   </dl>

@@ -50,12 +50,11 @@ async function accessibleMailboxes(apiKey, scope = 'read', { address = '', first
       `SELECT m.id,m.address,m.label,m.expires_at,m.created_at,d.name AS domain
          FROM mailboxes m
          JOIN domains d ON d.id=m.domain_id
-         LEFT JOIN mailbox_members mm ON mm.mailbox_id=m.id AND mm.user_id=$2
         WHERE m.id=$1 AND m.deleted_at IS NULL AND m.disabled=false AND (m.expires_at IS NULL OR m.expires_at>now()) AND d.status='active'
-          AND (m.owner_user_id=$2 OR mm.permission=ANY($3::text[]))
-          ${address ? 'AND lower(m.address)=$4' : ''}
+          AND m.owner_user_id=$2
+          ${address ? 'AND lower(m.address)=$3' : ''}
         LIMIT 1`,
-      [apiKey.mailboxId, apiKey.userId, memberPermissions, ...(address ? [address] : [])]
+      [apiKey.mailboxId, apiKey.userId, ...(address ? [address] : [])]
     );
     return rows;
   }

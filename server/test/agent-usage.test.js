@@ -7,7 +7,7 @@ import { agentAuth } from '../src/middleware/agent-auth.js';
 test('Agent usage timestamps use a database conditional update without skipping authentication', async t => {
   let reads=0,updates=0;
   t.mock.method(pool,'query',async(sql,args)=>{
-    if(sql.startsWith('SELECT k.*')){reads++;assert.match(sql,/k.revoked_at IS NULL/);return {rows:[{id:'key',user_id:'owner',user_status:'active',scopes:['read']}]};}
+    if(sql.includes('FROM api_keys k')){reads++;assert.match(sql,/k.revoked_at IS NULL/);return {rows:[{id:'key',user_id:'owner',user_status:'active',scopes:['read']}]};}
     assert.match(sql,/UPDATE api_keys SET last_used_at=now\(\) WHERE id=\$1/);
     assert.match(sql,/last_used_at IS NULL OR last_used_at < now\(\) - interval '1 minute'/);
     assert.deepEqual(args,['key']);updates++;return {rows:[],rowCount:updates===1?1:0};

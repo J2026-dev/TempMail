@@ -2,7 +2,7 @@ import express from 'express';
 import { z } from 'zod';
 import { query, transaction } from '../db.js';
 import { asyncRoute, sendData, ApiError } from '../http.js';
-import { requireUser } from '../auth.js';
+import { mailboxIsAvailable, requireUser } from '../auth.js';
 import { sha256, randomToken } from '../security.js';
 import { audit } from '../audit.js';
 
@@ -11,8 +11,12 @@ router.use(requireUser);
 
 router.get('/', asyncRoute(async (req, res) => {
   const { rows } = await query(
-    `SELECT k.id,k.name,k.prefix,k.scopes,k.last_used_at,k.expires_at,k.revoked_at,k.created_at,m.address AS mailbox_address
-     FROM api_keys k LEFT JOIN mailboxes m ON m.id=k.mailbox_id
+    `SELECT k.id,k.name,k.prefix,k.scopes,k.last_used_at,k.expires_at,k.revoked_at,k.created_at,
+       k.mailbox_id IS NOT NULL AS mailbox_bound, m.address AS mailbox_address,
+       k.mailbox_id IS NULL OR COALESCE(NOT m.disabled AND d.status='active'
+         AND (m.expires_at IS NULL OR m.expires_at>now()),false) AS mailbox_available
+     FROM api_keys k LEFT JOIN mailboxes m ON m.id=k.mailbox_id AND m.owner_user_id=k.user_id AND m.deleted_at IS NULL
+     LEFT JOIN domains d ON d.id=m.domain_id
      WHERE k.user_id=$1 ORDER BY k.created_at DESC`,
     [req.session.userId]
   );
@@ -33,8 +37,15 @@ router.post('/', asyncRoute(async (req, res) => {
     const account = await client.query("SELECT id FROM users WHERE id=$1 AND status='active' FOR UPDATE", [req.session.userId]);
     if (!account.rows.length) throw new ApiError(401, '请重新登录', 'unauthorized');
     if (input.mailboxId) {
-      const owned = await client.query('SELECT 1 FROM mailboxes WHERE id=$1 AND owner_user_id=$2 AND deleted_at IS NULL FOR UPDATE', [input.mailboxId, req.session.userId]);
-      if (!owned.rows.length) throw new ApiError(403, '只能为本人邮箱创建 API Key', 'mailbox_forbidden');
+      const { rows: [mailbox] } = await client.query(
+        `SELECT m.disabled,m.expires_at,d.status AS domain_status
+           FROM mailboxes m JOIN domains d ON d.id=m.domain_id
+          WHERE m.id=$1 AND m.owner_user_id=$2 AND m.deleted_at IS NULL
+          FOR UPDATE OF m FOR SHARE OF d`,
+        [input.mailboxId, req.session.userId]
+      );
+      if (!mailbox) throw new ApiError(403, '只能为本人邮箱创建 API Key', 'mailbox_forbidden');
+      if (!mailboxIsAvailable(mailbox)) throw new ApiError(403, 'API Key 绑定的邮箱不可用', 'mailbox_unavailable');
     }
     const session = await client.query('SELECT id FROM sessions WHERE id=$1 AND user_id=$2 AND expires_at>now()', [req.session.id, req.session.userId]);
     if (!session.rows.length) throw new ApiError(401, '请重新登录', 'unauthorized');

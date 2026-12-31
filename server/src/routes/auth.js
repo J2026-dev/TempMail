@@ -10,7 +10,8 @@ import {
 } from '../http.js';
 import { hashAddressPassword, verifyAddressPassword, randomToken, hashUserPassword } from '../security.js';
 import { getSetting } from '../settings.js';
-import { assertOwnerQuota, getDefaultMailboxPermissions } from '../mailbox-permissions.js';
+import { assertOwnerQuota } from '../mailbox-permissions.js';
+import { assertMayCreateMailbox, creationSettings, mailboxCreationPolicy } from '../mailbox-creation.js';
 import { audit } from '../audit.js';
 import { normalizeDomain, normalizeMailboxLocalPart } from '../domains.js';
 
@@ -79,11 +80,20 @@ router.post('/login', rateLimit({ action: 'auth.login.identity', windowMs: 15 * 
 
 router.post('/register', rateLimit({ action: 'auth.register', windowMs: 60 * 60_000, limit: 5 }), asyncRoute(async (req, res) => {
   const enabled = await getSetting('registration_enabled', false);
-  if (!enabled) throw new ApiError(403, '当前未开放账户注册', 'registration_disabled');
+  if (enabled !== true) throw new ApiError(403, '当前未开放账户注册', 'registration_disabled');
   const input = z.object({ email: z.string().email().max(320), password: z.string().min(10).max(256), displayName: z.string().max(80).optional() }).parse(req.body || {});
+  const passwordHash = await hashUserPassword(input.password);
   let rows;
   try {
-    ({ rows } = await query('INSERT INTO users (email,password_hash,display_name) VALUES ($1,$2,$3) ON CONFLICT (lower(email)) DO NOTHING RETURNING id,email,role', [input.email.toLowerCase(), await hashUserPassword(input.password), input.displayName || '']));
+    ({ rows } = await transaction(async client => {
+      // Registration may have closed while the password was being hashed.
+      const { rows: [setting] } = await client.query('SELECT value FROM settings WHERE key=$1 FOR SHARE', ['registration_enabled']);
+      if (setting?.value !== true) throw new ApiError(403, '当前未开放账户注册', 'registration_disabled');
+      return client.query(
+        'INSERT INTO users (email,password_hash,display_name) VALUES ($1,$2,$3) ON CONFLICT (lower(email)) DO NOTHING RETURNING id,email,role',
+        [input.email.toLowerCase(), passwordHash, input.displayName || '']
+      );
+    }));
   } catch (error) {
     if (error.code === '23505') throw new ApiError(409, '该邮箱账户已存在', 'email_exists');
     throw error;
@@ -97,9 +107,10 @@ router.post('/temp', rateLimit({ action: 'auth.temp', windowMs: 60 * 60_000, lim
   if (!canCreateMailboxFromSession(req.session)) {
     throw new ApiError(403, '邮箱专用会话不能创建新邮箱，请退出后以匿名访客身份创建，或使用账户登录', 'mailbox_session_create_forbidden');
   }
-  if (!req.session?.userId && !(await getSetting('anonymous_mailbox_enabled', true))) {
-    throw new ApiError(403, '匿名创建暂未开放，请使用邮箱或密码登录', 'temp_disabled');
-  }
+  const userId = req.session?.userId || null;
+  const settings = await creationSettings(null, ['default_domain']);
+  const policy = mailboxCreationPolicy(settings, { guest: !userId });
+  assertMayCreateMailbox(policy, req.body?.permanent === true);
   const input = z.object({
     prefix: z.string().trim().max(64).optional().default(''),
     domain: z.string().trim().max(253).optional().default(''),
@@ -107,7 +118,7 @@ router.post('/temp', rateLimit({ action: 'auth.temp', windowMs: 60 * 60_000, lim
     permanent: z.boolean().optional(),
     password: z.string().min(4).max(128).optional()
   }).parse(req.body || {});
-  const defaultDomain = String(await getSetting('default_domain', process.env.DEFAULT_DOMAIN || '')).toLowerCase();
+  const defaultDomain = String(settings.default_domain ?? process.env.DEFAULT_DOMAIN ?? '').toLowerCase();
   let domainName;
   try { domainName = normalizeDomain(input.domain || defaultDomain); }
   catch { throw new ApiError(400, '邮箱域名格式无效', 'invalid_domain'); }
@@ -125,16 +136,15 @@ router.post('/temp', rateLimit({ action: 'auth.temp', windowMs: 60 * 60_000, lim
   const address = `${prefix}@${domainName}`;
   const exists = await query('SELECT 1 FROM mailboxes WHERE lower(address)=$1 AND deleted_at IS NULL', [address]);
   if (exists.rows[0]) throw new ApiError(409, '该邮箱已存在', 'mailbox_exists');
-  const ttlHours = input.ttlHours || Number(await getSetting('temp_mailbox_ttl_hours', 24));
   const plainPassword = input.password || randomToken(9);
-  const expiresAt = input.permanent ? null : new Date(Date.now() + Number(ttlHours) * 3600 * 1000);
-  const permissions = await getDefaultMailboxPermissions();
   const hash = await hashAddressPassword(plainPassword);
-  const userId = req.session?.userId || null;
-  const max = userId ? Number(await getSetting('max_mailbox_per_user', 10)) : null;
   const { rows } = await transaction(async (client) => {
-    if (userId) await assertOwnerQuota(client, userId, max);
-    const { rowCount } = await client.query("SELECT id FROM domains WHERE id=$1 AND status='active' AND name=$2 FOR SHARE", [domain.id, domainName]);
+    const current = await creationSettings(client);
+    if (userId) await assertOwnerQuota(client, userId, Number(current.max_mailbox_per_user ?? 10));
+    const permissions = mailboxCreationPolicy(current, { guest: !userId });
+    assertMayCreateMailbox(permissions, input.permanent);
+    const expiresAt = input.permanent ? null : new Date(Date.now() + (input.ttlHours ?? permissions.ttlHours) * 3600_000);
+    const { rowCount } = await client.query("SELECT id FROM domains WHERE id=$1 AND status='active' AND lower(name)=$2 FOR SHARE", [domain.id, domainName]);
     if (!rowCount) throw new ApiError(400, '邮箱域名不可用', 'domain_unavailable');
     return client.query(`INSERT INTO mailboxes (address, local_part, domain_id, owner_user_id, password_hash, label, expires_at, can_send, can_receive)
        VALUES ($1,$2,$3,$4,$5,$6,$7::timestamptz,$8,$9) RETURNING id,expires_at,can_send,can_receive`,
@@ -151,7 +161,9 @@ router.get('/me', asyncRoute(async (req, res) => {
   const mailboxes = req.session.userId
     ? (await query(`SELECT id,address,label,expires_at,disabled,can_send,can_receive,created_at FROM mailboxes WHERE owner_user_id=$1 AND deleted_at IS NULL ORDER BY created_at DESC`, [req.session.userId])).rows
     : (await query(`SELECT id,address,label,expires_at,disabled,can_send,can_receive,created_at FROM mailboxes WHERE id=$1 AND deleted_at IS NULL`, [req.session.mailboxId])).rows;
-  sendData(res, { authenticated: true, session: req.session, mailboxes });
+  // Keep the database session ID and any future internal fields server-side.
+  const { userId, mailboxId, role, userEmail, displayName, mailboxAddress, csrf_token } = req.session;
+  sendData(res, { authenticated: true, session: { userId, mailboxId, role, userEmail, displayName, mailboxAddress, csrf_token }, mailboxes });
 }));
 
 router.post('/logout', asyncRoute(async (req, res) => {

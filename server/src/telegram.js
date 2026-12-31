@@ -2,7 +2,7 @@ import { withLiveAccess, currentRestoreGeneration } from './restore-guard.js';
 import { query, transaction } from './db.js';
 import { decryptSecret, escapeHtml, randomToken, hashAddressPassword, sha256 } from './security.js';
 import { getSetting, setSetting } from './settings.js';
-import { getDefaultMailboxPermissions } from './mailbox-permissions.js';
+import { creationSettings, mailboxCreationPolicy } from './mailbox-creation.js';
 import { eventBus } from './events.js';
 import { parseAddressList } from './mail/mailer.js';
 import { reserveOutbound } from './mail/enqueue.js';
@@ -601,13 +601,13 @@ export class TelegramService {
     if (command === 'ai' && !this.allowCommand(`ai:${userId}`, 6, 60_000)) {
       return this.send(chatId, 'AI 总结请求过于频繁，请稍后再试。');
     }
-    if (command === 'start') {
-      if (args) return this.handleBind(chatId, userId, username, args);
+    if (command === 'start' || command === 'help') {
+      if (command === 'start' && args) return this.handleBind(chatId, userId, username, args);
       return this.send(chatId, [
         '<b>Temp Mail</b>',
         '输入 <code>/</code> 可随时打开 Telegram 命令菜单。一个 Telegram 账户可以绑定多个邮箱。',
         '',
-        '/new [前缀] [12h|7d|30m|permanent] — 按后台默认策略创建，或指定临时有效期/永久邮箱',
+        '/new [前缀] [12h|7d|30m|permanent] — 按后台默认策略创建，也可指定有效期。永久邮箱仅在允许匿名永久创建时向普通用户开放，Telegram 特权用户例外。',
         '/address — 查看全部绑定邮箱及当前邮箱',
         '/bind 绑定码 — 追加绑定网页中的邮箱',
         '/use 邮箱|序号 — 切换当前操作的邮箱',
@@ -749,87 +749,77 @@ export class TelegramService {
   }
 
   async handleNew(chatId, userId, username, args) {
-    const [anonymousEnabled, privilegedUserIds, defaultMode, configuredTtl, globalTtl] = await Promise.all([
-      getSetting('anonymous_mailbox_enabled', true),
-      getSetting('telegram_privileged_user_ids', []),
-      getSetting('telegram_default_mailbox_mode', 'temporary'),
-      getSetting('telegram_default_ttl_hours', null),
-      getSetting('temp_mailbox_ttl_hours', 24)
-    ]);
-    const privileged = isTelegramPrivileged({ userId, privilegedUserIds });
-    if (!anonymousEnabled && !privileged) {
-      return this.send(chatId, '管理员已关闭匿名邮箱创建。请先在网页注册账户并创建邮箱，再使用 /bind 绑定；如需开放 Bot 创建权限，请联系站点管理员。');
-    }
-    const options = parseTelegramNewMailboxArgs(args, {
-      defaultMode,
-      defaultTtlHours: configuredTtl ?? globalTtl
+    const result = await transaction(async client => {
+      const settings = await creationSettings(client, [
+        'telegram_privileged_user_ids', 'telegram_default_mailbox_mode', 'telegram_default_ttl_hours', 'default_domain'
+      ]);
+      const policy = mailboxCreationPolicy(settings, {
+        guest: !isTelegramPrivileged({ userId, privilegedUserIds: settings.telegram_privileged_user_ids })
+      });
+      if (!policy.enabled) {
+        return { error: '管理员已关闭匿名邮箱创建。可通过 /bind 绑定已有邮箱。' };
+      }
+      const options = parseTelegramNewMailboxArgs(args, {
+        defaultMode: policy.permanent ? settings.telegram_default_mailbox_mode : 'temporary',
+        defaultTtlHours: settings.telegram_default_ttl_hours ?? policy.ttlHours
+      });
+      if (options.error) return { error: escapeHtml(options.error) };
+      if (options.permanent && !policy.permanent) {
+        return { error: '当前仅可创建临时邮箱，请指定有效期，例如 /new 12h。' };
+      }
+
+      const now = Date.now();
+      if (this.newMailboxAttempts.size > 5000) {
+        for (const [key, stamps] of this.newMailboxAttempts) {
+          if (!stamps.some((stamp) => now - stamp < 60 * 60_000)) this.newMailboxAttempts.delete(key);
+        }
+        while (this.newMailboxAttempts.size > 5000) {
+          this.newMailboxAttempts.delete(this.newMailboxAttempts.keys().next().value);
+        }
+      }
+      const recent = (this.newMailboxAttempts.get(userId) || []).filter((stamp) => now - stamp < 60 * 60_000);
+      if (recent.length >= 5) return { error: '新建邮箱过于频繁，请稍后再试。' };
+      recent.push(now);
+      this.newMailboxAttempts.set(userId, recent);
+
+      const requestedLocal = options.prefix.toLowerCase();
+      if (requestedLocal && !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(requestedLocal)) {
+        return { error: '前缀需以字母或数字开头，只能包含小写字母、数字、点、下划线或连字符，最长 64 位。' };
+      }
+
+      const domain = String(settings.default_domain ?? process.env.DEFAULT_DOMAIN ?? '').toLowerCase();
+      if (!domain) return { error: '管理员尚未配置默认邮箱域名。' };
+      const { rows: [activeDomain] } = await client.query(
+        "SELECT id FROM domains WHERE lower(name)=$1 AND status='active' FOR SHARE", [domain]
+      );
+      if (!activeDomain) return { error: '创建失败：默认邮箱域名当前不可用。' };
+      const password = randomToken(9);
+      const passwordHash = await hashAddressPassword(password);
+      const expiresAt = options.permanent ? null : new Date(Date.now() + options.ttlHours * 3600_000);
+      const attempts = requestedLocal ? 1 : 12;
+      for (let attempt = 0; attempt < attempts; attempt += 1) {
+        const local = requestedLocal || generateTelegramMailboxPrefix();
+        const address = `${local}@${domain}`;
+        const { rows: [created] } = await client.query(
+          `INSERT INTO mailboxes(address,local_part,domain_id,password_hash,label,expires_at,can_send,can_receive,created_by_type,created_by_id)
+           SELECT $1,$2,$3,$4,'Telegram',$5::timestamptz,$6,$7,'telegram',$8
+           WHERE NOT EXISTS (SELECT 1 FROM aliases WHERE lower(address)=$1)
+           ON CONFLICT DO NOTHING RETURNING id,address,expires_at,can_send,can_receive`,
+          [address, local, activeDomain.id, passwordHash, expiresAt, policy.canSend, policy.canReceive, String(userId)]
+        );
+        if (!created) continue;
+        await this.linkMailbox(userId, username, created.id, client);
+        return { created, password, permanentAllowed: policy.permanent };
+      }
+      return { error: requestedLocal ? '该地址已存在，请换一个前缀。' : '随机地址连续冲突，请稍后重试或指定一个前缀。' };
     });
-    if (options.error) return this.send(chatId, escapeHtml(options.error));
 
-    const now = Date.now();
-    if (this.newMailboxAttempts.size > 5000) {
-      for (const [key, stamps] of this.newMailboxAttempts) {
-        if (!stamps.some((stamp) => now - stamp < 60 * 60_000)) this.newMailboxAttempts.delete(key);
-      }
-      while (this.newMailboxAttempts.size > 5000) {
-        this.newMailboxAttempts.delete(this.newMailboxAttempts.keys().next().value);
-      }
-    }
-    const recent = (this.newMailboxAttempts.get(userId) || []).filter((stamp) => now - stamp < 60 * 60_000);
-    if (recent.length >= 5) return this.send(chatId, '新建邮箱过于频繁，请稍后再试。');
-    recent.push(now);
-    this.newMailboxAttempts.set(userId, recent);
-
-    const prefixInput = options.prefix;
-    const requestedLocal = prefixInput ? prefixInput.toLowerCase() : '';
-    if (prefixInput && !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(requestedLocal)) {
-      return this.send(chatId, '前缀需以字母或数字开头，只能包含小写字母、数字、点、下划线或连字符，最长 64 位。');
-    }
-
-    const domain = await getSetting('default_domain', process.env.DEFAULT_DOMAIN || '');
-    if (!domain) return this.send(chatId, '管理员尚未配置默认邮箱域名。');
-    const domainResult = await query('SELECT id FROM domains WHERE lower(name)=lower($1) AND status=$2 LIMIT 1', [domain, 'active']);
-    if (!domainResult.rows[0]) return this.send(chatId, '创建失败：默认邮箱域名当前不可用。');
-
-    const password = randomToken(9);
-    const passwordHash = await hashAddressPassword(password);
-    const permissions = await getDefaultMailboxPermissions();
-    const expiresAt = options.permanent ? null : new Date(Date.now() + options.ttlHours * 3600_000);
-    const attempts = requestedLocal ? 1 : 12;
-    let created = null;
-
-    for (let attempt = 0; attempt < attempts; attempt += 1) {
-      const local = requestedLocal || generateTelegramMailboxPrefix();
-      const address = `${local}@${domain}`;
-      const exists = await query(
-        `SELECT 1 FROM mailboxes WHERE lower(address)=$1 AND deleted_at IS NULL
-         UNION ALL
-         SELECT 1 FROM aliases WHERE lower(address)=$1
-         LIMIT 1`,
-        [address]
-      );
-      if (exists.rows[0]) {
-        if (requestedLocal) return this.send(chatId, '该地址已存在，请换一个前缀。');
-        continue;
-      }
-      const inserted = await query(
-        `INSERT INTO mailboxes(address,local_part,domain_id,password_hash,label,expires_at,can_send,can_receive,created_by_type,created_by_id)
-         VALUES($1,$2,$3,$4,'Telegram',$5::timestamptz,$6,$7,'telegram',$8)
-         ON CONFLICT DO NOTHING
-         RETURNING id,address,expires_at,can_send,can_receive`,
-        [address, local, domainResult.rows[0].id, passwordHash, expiresAt, permissions.canSend, permissions.canReceive, String(userId)]
-      );
-      if (inserted.rows[0]) {
-        created = inserted.rows[0];
-        break;
-      }
-    }
-    if (!created) return this.send(chatId, '随机地址连续冲突，请稍后重试或指定一个前缀。');
-
-    await this.linkMailbox(userId, username, created.id);
+    if (result.error) return this.send(chatId, result.error);
+    const { created, password, permanentAllowed } = result;
+    const title = created.expires_at ? '临时邮箱' : '永久邮箱';
     return this.send(
       chatId,
-      `${options.permanent ? '永久邮箱' : '临时邮箱'}已创建：\n<code>${escapeHtml(created.address)}</code>\n密码：<code>${escapeHtml(password)}</code>\n到期：${created.expires_at ? escapeHtml(new Date(created.expires_at).toLocaleString('zh-CN')) : '永久有效'}\n之后可直接使用 /new [前缀] [12h|7d|permanent] 指定有效期。`
+      `${title}已创建：\n<code>${escapeHtml(created.address)}</code>\n密码：<code>${escapeHtml(password)}</code>\n到期：${created.expires_at ? escapeHtml(new Date(created.expires_at).toLocaleString('zh-CN')) : '永久有效'}\n之后可使用 /new [前缀] [${permanentAllowed ? '12h|7d|permanent' : '12h|7d'}] 指定有效期。`
     );
   }
 

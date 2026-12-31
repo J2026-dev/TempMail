@@ -6,12 +6,13 @@ export async function loadSession(req, res, next) {
     const token = req.cookies?.tm_session;
     if (!token) return next();
     const { rows } = await query(
-      `SELECT s.id, s.token_hash, s.csrf_token, s.user_id, s.mailbox_id, s.expires_at,
+      `SELECT s.id, s.token_hash, s.csrf_token, s.user_id, s.mailbox_id,
               u.email AS user_email, u.role AS user_role, u.status AS user_status, u.display_name,
-              m.address AS mailbox_address, m.disabled AS mailbox_disabled, m.expires_at AS mailbox_expires_at
+              m.address AS mailbox_address, m.disabled, m.deleted_at, m.expires_at, d.status AS domain_status
          FROM sessions s
          LEFT JOIN users u ON u.id = s.user_id
          LEFT JOIN mailboxes m ON m.id = s.mailbox_id
+         LEFT JOIN domains d ON d.id = m.domain_id
         WHERE s.token_hash = $1 AND s.expires_at > now()`,
       [hashSessionToken(token)]
     );
@@ -20,9 +21,9 @@ export async function loadSession(req, res, next) {
       return next();
     }
     const row = rows[0];
-    if ((row.user_id && row.user_status !== 'active') || (row.mailbox_id && (row.mailbox_disabled || (row.mailbox_expires_at && new Date(row.mailbox_expires_at) < new Date())))) {
-      await query('DELETE FROM sessions WHERE token_hash = $1', [row.token_hash]);
+    if ((row.user_id && row.user_status !== 'active') || (row.mailbox_id && !mailboxIsAvailable(row))) {
       res.clearCookie('tm_session');
+      await query('DELETE FROM sessions WHERE token_hash = $1', [row.token_hash]);
       return next();
     }
     req.session = {
@@ -75,11 +76,14 @@ export function mailboxPermissionAllows(memberPermission, requiredPermission = '
   return memberPermission === 'manage';
 }
 
-export function mailboxAccessRowAllows(row, session, requiredPermission = 'read') {
-  if (!row || !session) return false;
-  if (row.disabled) return false;
-  if (row.domain_status !== 'active') return false;
+export function mailboxIsAvailable(row) {
+  if (!row || row.deleted_at || row.disabled || row.domain_status !== 'active') return false;
   if (row.expires_at && new Date(row.expires_at).getTime() <= Date.now()) return false;
+  return true;
+}
+
+export function mailboxAccessRowAllows(row, session, requiredPermission = 'read') {
+  if (!session || !mailboxIsAvailable(row)) return false;
   if (session.mailboxId === row.id) return true;
   if (!session.userId) return false;
   if (session.role === 'admin') return true;

@@ -19,6 +19,7 @@ import EmptyState from '../components/EmptyState.vue';
 import MailHtmlBody from '../components/MailHtmlBody.vue';
 import { api, downloadBlob, saveDownload } from '../lib/api.js';
 import { appState } from '../lib/store.js';
+import { mailboxEdits, toLocalInput } from '../lib/mailbox-edit.js';
 import { bytes, formatDate, formatRecipients } from '../lib/format.js';
 import { toast, toastError } from '../lib/toast.js';
 
@@ -222,8 +223,10 @@ async function copy(value, label = '内容') {
 function systemValues(values) {
   return {
     app_name: values.app_name || appState.meta.appName,
-    registration_enabled: Boolean(values.registration_enabled),
-    anonymous_mailbox_enabled: Boolean(values.anonymous_mailbox_enabled),
+    registration_enabled: values.registration_enabled === true,
+    anonymous_mailbox_enabled: values.anonymous_mailbox_enabled === true,
+    anonymous_permanent_mailbox_enabled: values.anonymous_permanent_mailbox_enabled === true,
+    anonymous_mailbox_can_send: values.anonymous_mailbox_can_send === true,
     temp_mailbox_ttl_hours: Number(values.temp_mailbox_ttl_hours || 24),
     max_mailbox_per_user: Number(values.max_mailbox_per_user || 10),
     max_message_size_mb: Number(values.max_message_size_mb || 15),
@@ -696,6 +699,10 @@ async function saveSystem() {
       if (system[key] === draft[key]) system[key] = saved[key];
     }
     appState.meta.autoLoadRemoteImages = saved.mail_auto_load_remote_images;
+    appState.meta.registrationEnabled = saved.registration_enabled;
+    appState.meta.anonymousEnabled = saved.anonymous_mailbox_enabled;
+    appState.meta.anonymousPermanentEnabled = saved.anonymous_permanent_mailbox_enabled;
+    appState.meta.tempMailboxTtlHours = saved.temp_mailbox_ttl_hours;
     toast('系统设置已保存');
   } catch (error) { if (request.isCurrent()) toastError(error); }
   finally { busy.value = ''; }
@@ -712,7 +719,7 @@ async function saveTelegram() {
       telegram_default_mailbox_mode: telegram.defaultMailboxMode
     };
     const defaultTtlHours = Number(telegram.defaultTtlHours);
-    if (telegram.defaultMailboxMode === 'temporary' && Number.isFinite(defaultTtlHours) && defaultTtlHours >= 1 && defaultTtlHours <= 720) {
+    if (Number.isFinite(defaultTtlHours) && defaultTtlHours >= 1 && defaultTtlHours <= 720) {
       body.telegram_default_ttl_hours = Math.floor(defaultTtlHours);
     }
     if (telegram.token.trim()) body.telegram_bot_token = telegram.token.trim();
@@ -821,13 +828,6 @@ async function testAi() {
   } catch (error) { toastError(error); }
   finally { busy.value = ''; }
 }
-function toDateTimeLocal(value) {
-  if (!value) return '';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return '';
-  const pad = (number) => String(number).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
 function recipientsLabel(value) {
   return formatRecipients(value) || '—';
 }
@@ -873,7 +873,7 @@ async function openMailboxManage(mailbox) {
       canSend: detail.can_send !== false,
       canReceive: detail.can_receive !== false,
       permanent: Boolean(detail.permanent),
-      expiresAt: toDateTimeLocal(detail.expires_at),
+      expiresAt: toLocalInput(detail.expires_at),
       password: ''
     });
     mailboxFolder.value = 'inbox';
@@ -937,22 +937,21 @@ function closeMailboxManage() {
   adminMailboxBusy.value = '';
 }
 async function saveMailboxSettings() {
-  if (!selectedMailbox.value) return;
+  const detail = mailboxDetail.value;
+  if (!detail || selectedMailbox.value?.id !== detail.id) return;
   if (!mailboxDraft.permanent && !mailboxDraft.expiresAt) {
     return toast('请设置到期时间，或勾选“永久邮箱”', 'error');
   }
   adminMailboxBusy.value = 'save';
   try {
-    const body = {
-      label: mailboxDraft.label.trim(),
-      disabled: mailboxDraft.disabled,
-      canSend: mailboxDraft.canSend,
-      canReceive: mailboxDraft.canReceive
-    };
-    if (mailboxDraft.permanent) body.permanent = true;
-    else body.expiresAt = new Date(mailboxDraft.expiresAt).toISOString();
-    if (mailboxDraft.password.trim()) body.password = mailboxDraft.password.trim();
-    await api(`/api/admin/mailboxes/${selectedMailbox.value.id}`, { method: 'PATCH', body });
+    const body = mailboxEdits(detail, mailboxDraft);
+    const password = mailboxDraft.password.trim();
+    if (mailboxDraft.canSend !== (detail.can_send !== false)) body.canSend = mailboxDraft.canSend;
+    if (mailboxDraft.canReceive !== (detail.can_receive !== false)) body.canReceive = mailboxDraft.canReceive;
+    if (password) body.password = password;
+    if (!Object.keys(body).length) return toast('邮箱设置没有变化');
+    await api(`/api/admin/mailboxes/${detail.id}`, { method: 'PATCH', body });
+    if (mailboxDetail.value !== detail) return;
     mailboxDraft.password = '';
     toast('邮箱设置已保存');
     await Promise.all([loadMailboxes(), openMailboxManage(selectedMailbox.value)]);
@@ -1565,7 +1564,9 @@ onMounted(loadCurrent);
             <div class="form-stack">
               <label class="field"><span>站点名称</span><input v-model.trim="system.app_name" class="input" maxlength="80" required></label>
               <label class="toggle-row"><span><strong>开放用户注册</strong><small>允许访客创建账户并使用工作台。</small></span><input v-model="system.registration_enabled" type="checkbox" class="switch"></label>
-              <label class="toggle-row"><span><strong>允许匿名临时邮箱</strong><small>访客无需账户即可创建短时邮箱。</small></span><input v-model="system.anonymous_mailbox_enabled" type="checkbox" class="switch"></label>
+              <label class="toggle-row"><span><strong>允许匿名创建邮箱</strong><small>适用于网页访客和普通 Telegram 用户。Bot 特权用户仍可按账户规则创建。</small></span><input v-model="system.anonymous_mailbox_enabled" type="checkbox" class="switch"></label>
+              <label class="toggle-row"><span><strong>允许匿名永久邮箱</strong><small>关闭后访客只能建临时邮箱。仅凭邮箱密码登录时也不能延长临时邮箱有效期。已有永久邮箱不受影响。</small></span><input v-model="system.anonymous_permanent_mailbox_enabled" type="checkbox" class="switch"></label>
+              <label class="toggle-row"><span><strong>新建匿名邮箱允许发信</strong><small>还需开启「默认允许发信」。关闭后只限制之后创建的匿名邮箱，已有邮箱的权限保持不变。</small></span><input v-model="system.anonymous_mailbox_can_send" type="checkbox" class="switch"></label>
             </div>
           </section>
           <section class="card settings-card">
@@ -1604,7 +1605,7 @@ onMounted(loadCurrent);
             <div class="panel-head"><div><h2>邮箱与邮件限制</h2></div><Mail :size="19" /></div>
             <div class="form-stack">
               <div class="form-grid quota-fields">
-                <label class="field"><span>临时邮箱有效期（小时）</span><input v-model.number="system.temp_mailbox_ttl_hours" class="input" type="number" min="1" max="720" required></label>
+                <label class="field"><span>临时邮箱默认有效期（小时）</span><input v-model.number="system.temp_mailbox_ttl_hours" class="input" type="number" min="1" max="720" required><small>网页创建时默认选中此时长，可另选最长 30 天。</small></label>
                 <label class="field"><span>单用户邮箱上限</span><input v-model.number="system.max_mailbox_per_user" class="input" type="number" min="1" max="100" required></label>
                 <label class="field"><span>完整 MIME 邮件大小上限（MiB）</span><input v-model.number="system.max_message_size_mb" class="input" type="number" min="1" max="100" required><small>收发均包含邮件头、编码后的附件及正文；与 SMTP 环境硬上限取较小值。已排队邮件按实际投递时的上限检查。</small></label>
               </div>
@@ -1658,8 +1659,8 @@ onMounted(loadCurrent);
               <label class="field"><span>全局通知 Chat ID</span><input v-model.trim="telegram.chatId" class="input mono" placeholder="例如 123456789 或 -100..."></label>
               <label class="field"><span>允许创建邮箱的 Telegram User ID</span><textarea v-model="telegram.privilegedUserIds" class="input textarea mono" rows="4" maxlength="2000" placeholder="每行一个数字 User ID"></textarea><small>支持换行、逗号或分号分隔。关闭匿名邮箱创建后，仅此名单内的用户还能通过 /new 创建。</small></label>
               <div class="form-grid paired-fields">
-                <label class="field"><span>Bot 默认创建类型</span><ThemedSelect v-model="telegram.defaultMailboxMode" class="select"><option value="temporary">临时邮箱</option><option value="permanent">永久邮箱</option></ThemedSelect><small>/new 未指定类型时采用此策略。</small></label>
-                <label class="field"><span>Bot 临时邮箱默认有效期（小时）</span><input v-model.number="telegram.defaultTtlHours" class="input" type="number" min="1" max="720" :disabled="telegram.defaultMailboxMode === 'permanent'" required><small>临时邮箱创建时使用；用户可在命令中写 30m、12h 或 7d 覆盖。</small></label>
+                <label class="field"><span>Bot 默认创建类型</span><ThemedSelect v-model="telegram.defaultMailboxMode" class="select"><option value="temporary">临时邮箱</option><option value="permanent">永久邮箱</option></ThemedSelect><small>关闭匿名永久邮箱后，普通用户默认创建临时邮箱，只有特权用户可创建永久邮箱。</small></label>
+                <label class="field"><span>Bot 临时邮箱默认有效期（小时）</span><input v-model.number="telegram.defaultTtlHours" class="input" type="number" min="1" max="720" required><small>创建临时邮箱时使用，包括普通用户无法创建永久邮箱的情况。用户可在命令中指定 30m、12h 或 7d。</small></label>
               </div>
               <div class="alert">当前 Bot：{{ telegram.botUsername ? '@' + telegram.botUsername : '尚未验证' }}。用户先登录网页邮箱，在“Telegram 绑定”中获取 10 分钟有效的绑定码，再向 Bot 发送 <code>/bind 绑定码</code>。</div>
               <div class="actions"><button class="btn primary" type="submit" :disabled="Boolean(busy)"><LoaderCircle v-if="busy === 'telegram'" class="spin" :size="15" /><KeyRound v-else :size="15" />保存设置</button><button class="btn" type="button" :disabled="Boolean(busy)" @click="testTelegram"><LoaderCircle v-if="busy === 'telegram-test'" class="spin" :size="15" /><Play v-else :size="15" />测试连接与命令</button></div>

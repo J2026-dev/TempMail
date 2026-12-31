@@ -20,6 +20,7 @@ import MailHtmlBody from '../components/MailHtmlBody.vue';
 import MailSecurityBanner from '../components/MailSecurityBanner.vue';
 import { api, downloadBlob } from '../lib/api.js';
 import { appState, loadAppState, loadMailWorkspaceState, leaveMailWorkspace } from '../lib/store.js';
+import { defaultMailboxHours, temporaryPeriods } from '../lib/mailbox-creation.js';
 import { toast, toastError } from '../lib/toast.js';
 import { bytes, formatDate, formatRecipients, initials } from '../lib/format.js';
 
@@ -88,7 +89,8 @@ let disposed = false;
 const todayTimeFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
 const olderDateFormat = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit' });
 
-const form = reactive({ prefix: '', domain: '', ttlHours: 24, permanent: false, password: '', label: '' });
+const periods = computed(() => temporaryPeriods(appState.meta));
+const form = reactive({ prefix: '', domain: '', ttlHours: defaultMailboxHours(appState.meta), permanent: false, password: '', label: '' });
 const session = computed(() => appState.session);
 const mailboxes = computed(() => appState.mailboxes || []);
 const activeMailbox = computed(() => mailboxes.value.find((box) => box.id === route.params.mailboxId) || mailboxes.value[0] || null);
@@ -102,7 +104,7 @@ const canModify = computed(() => Boolean(
 const canReceive = computed(() => canModify.value && activeMailbox.value?.can_receive !== false);
 const canSend = computed(() => canModify.value && activeMailbox.value?.can_send !== false);
 const canClaimMailbox = computed(() => Boolean(session.value?.userId));
-const canCreateMailbox = computed(() => Boolean(session.value?.userId || !session.value?.mailboxId));
+const canCreateMailbox = computed(() => Boolean(session.value?.userId));
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)));
 const allChecked = computed(() => messages.value.length > 0 && selectedIds.value.length === messages.value.length);
 const currentFolder = computed(() => folders.find((item) => item.id === activeFolder.value));
@@ -389,6 +391,7 @@ async function deleteDraft() {
 }
 async function openCreate() {
   if (!canCreateMailbox.value) return;
+  if (!periods.value.some(([value]) => value === form.ttlHours)) form.ttlHours = defaultMailboxHours(appState.meta);
   sidebarOpen.value = false;
   showCreate.value = true;
   if (loadingDomains.value) return;
@@ -427,7 +430,7 @@ async function createMailbox() {
     if (data.csrf) localStorage.setItem('tm_csrf', data.csrf);
     credentials.value = { ...data.mailbox, password: data.password };
     showCreate.value = false;
-    Object.assign(form, { prefix: '', domain: domains.value[0] || '', ttlHours: 24, permanent: false, password: '', label: '' });
+    Object.assign(form, { prefix: '', domain: domains.value[0] || '', ttlHours: defaultMailboxHours(appState.meta), permanent: false, password: '', label: '' });
     await loadMailboxes();
     await switchFolder('inbox');
   } catch (error) { toastError(error); }
@@ -504,7 +507,8 @@ onMounted(async () => {
   mobileLayout.addEventListener('change', closeSidebar);
   // App has already loaded these before mounting workspace routes. Mutations
   // still refresh explicitly, but opening the inbox needs no second bootstrap.
-  await loadMailWorkspaceState();
+  try { await loadMailWorkspaceState(); }
+  catch { return; } // App offers a retry instead of treating a network error as logout.
   if (disposed) return;
   if (!route.params.mailboxId && activeMailbox.value) {
     // The route watcher loads the normalized mailbox exactly once.
@@ -819,7 +823,7 @@ onBeforeUnmount(() => {
             <DomainSelect v-model="form.domain" :domains="domains" :placeholder="loadingDomains ? '正在加载…' : '暂无可用域名'" />
             <small v-if="!loadingDomains && !domains.length" role="status">当前没有可用域名，暂时无法创建。</small>
           </div>
-          <label class="field"><span>有效时长</span><ThemedSelect v-model="form.ttlHours" class="select" :disabled="form.permanent"><option :value="1">1 小时</option><option :value="24">24 小时</option><option :value="72">3 天</option><option :value="168">7 天</option><option :value="720">30 天</option></ThemedSelect></label>
+          <label class="field"><span>有效时长</span><ThemedSelect v-model="form.ttlHours" class="select" :disabled="form.permanent"><option v-for="[value,label] in periods" :key="value" :value="value">{{ label }}</option></ThemedSelect></label>
         </div>
         <label class="check-line"><input v-model="form.permanent" type="checkbox"><span>创建永久邮箱，不自动到期</span></label>
         <label class="field"><span>访问密码（可选）</span><input v-model="form.password" class="input" type="password" minlength="4" maxlength="128" placeholder="留空自动生成强密码"><small>用于以后以邮箱身份登录，请与地址一起保存。</small></label>

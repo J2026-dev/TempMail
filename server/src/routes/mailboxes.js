@@ -6,7 +6,8 @@ import { asyncRoute, sendData, ApiError, rateLimit } from '../http.js';
 import { requireUser, canAccessMailbox } from '../auth.js';
 import { hashAddressPassword, randomToken, verifyAddressPassword } from '../security.js';
 import { getSetting } from '../settings.js';
-import { assertOwnerQuota, getDefaultMailboxPermissions } from '../mailbox-permissions.js';
+import { assertOwnerQuota } from '../mailbox-permissions.js';
+import { creationSettings, mailboxCreationPolicy } from '../mailbox-creation.js';
 import { audit } from '../audit.js';
 import { normalizeDomain, normalizeMailboxLocalPart } from '../domains.js';
 
@@ -22,6 +23,8 @@ router.get('/', asyncRoute(async (req, res) => {
   const { rows } = await query(
     `SELECT m.id,m.address,m.label,m.expires_at,m.disabled,m.can_send,m.can_receive,m.created_at,d.name AS domain,
        CASE WHEN m.owner_user_id=$2 THEN 'manage' WHEN m.id=$1 THEN 'manage' ELSE mm.permission END AS permission,
+       COALESCE(m.owner_user_id=$2 AND NOT m.disabled AND d.status='active'
+         AND (m.expires_at IS NULL OR m.expires_at>now()),false) AS can_bind_api_key,
        (SELECT count(*)::int FROM messages x WHERE x.mailbox_id=m.id AND x.folder='inbox' AND x.is_unread=true) AS unread
        FROM mailboxes m JOIN domains d ON d.id=m.domain_id
        LEFT JOIN mailbox_members mm ON mm.mailbox_id=m.id AND mm.user_id=$2
@@ -45,18 +48,17 @@ router.post('/', requireUser, asyncRoute(async (req, res) => {
   }
   const { rows: domainRows } = await query("SELECT * FROM domains WHERE lower(name)=$1 AND status='active'", [domainName]);
   if (!domainRows[0]) throw new ApiError(400, '域名不可用', 'domain_unavailable');
-  const address = `${prefix}@${domainRows[0].name}`;
+  const address = `${prefix}@${domainName}`;
   const exists = await query('SELECT 1 FROM mailboxes WHERE lower(address)=lower($1) AND deleted_at IS NULL', [address]);
   if (exists.rows[0]) throw new ApiError(409, '邮箱已存在', 'mailbox_exists');
   const plainPassword = input.password || randomToken(9);
-  const ttl = input.ttlHours || Number(await getSetting('temp_mailbox_ttl_hours', 24));
-  const expiresAt = input.permanent ? null : new Date(Date.now() + Number(ttl) * 3600 * 1000);
-  const permissions = await getDefaultMailboxPermissions();
   const hash = await hashAddressPassword(plainPassword);
-  const max = Number(await getSetting('max_mailbox_per_user', 10));
   const { rows } = await transaction(async (client) => {
-    await assertOwnerQuota(client, req.session.userId, max);
-    const { rowCount } = await client.query("SELECT id FROM domains WHERE id=$1 AND status='active' AND name=$2 FOR SHARE", [domainRows[0].id, domainName]);
+    const current = await creationSettings(client);
+    await assertOwnerQuota(client, req.session.userId, Number(current.max_mailbox_per_user ?? 10));
+    const permissions = mailboxCreationPolicy(current, { guest: false });
+    const expiresAt = input.permanent ? null : new Date(Date.now() + (input.ttlHours ?? permissions.ttlHours) * 3600_000);
+    const { rowCount } = await client.query("SELECT id FROM domains WHERE id=$1 AND status='active' AND lower(name)=$2 FOR SHARE", [domainRows[0].id, domainName]);
     if (!rowCount) throw new ApiError(400, '域名不可用', 'domain_unavailable');
     return client.query(
       `INSERT INTO mailboxes (address,local_part,domain_id,owner_user_id,password_hash,label,expires_at,can_send,can_receive)
@@ -104,13 +106,24 @@ router.patch('/:id', asyncRoute(async (req, res) => {
   let i = 1;
   if (input.label !== undefined) { fields.push(`label=$${i++}`); values.push(input.label); }
   if (input.password !== undefined) { fields.push(`password_hash=$${i++}`); values.push(await hashAddressPassword(input.password)); }
-  if (input.permanent === true) { fields.push(`expires_at=$${i++}`); values.push(null); }
-  else if (input.expiresAt !== undefined) { fields.push(`expires_at=$${i++}`); values.push(input.expiresAt); }
+  const expiry = input.permanent === true ? null : input.expiresAt;
+  if (expiry !== undefined) { fields.push(`expires_at=$${i++}`); values.push(expiry); }
   if (input.disabled !== undefined) { fields.push(`disabled=$${i++}`); values.push(input.disabled); }
   if (!fields.length) return sendData(res, { updated: false });
   values.push(req.params.id);
-  const revokeMailboxSessions = input.password !== undefined || input.disabled === true || input.expiresAt !== undefined || input.permanent === true;
+  const revokeMailboxSessions = input.password !== undefined || input.disabled === true || expiry !== undefined;
   const updated = await transaction(async (client) => {
+    // A mailbox password alone must not turn a time-limited grant into an
+    // indefinite one. Existing permanent mailboxes keep their lifetime.
+    if (expiry !== undefined && !req.session.userId && !mailboxCreationPolicy(await creationSettings(client)).permanent) {
+      const { rows: [current] } = await client.query(
+        'SELECT expires_at FROM mailboxes WHERE id=$1 AND deleted_at IS NULL FOR UPDATE', [req.params.id]
+      );
+      if (!current) throw new ApiError(404, '邮箱不存在', 'not_found');
+      if (current.expires_at && (expiry === null || Date.parse(expiry) > new Date(current.expires_at).getTime())) {
+        throw new ApiError(403, '邮箱登录不能延长临时邮箱有效期，请使用账户登录或联系管理员', 'guest_expiry_restricted');
+      }
+    }
     const { rows } = await client.query(`UPDATE mailboxes SET ${fields.join(',')},updated_at=now() WHERE id=$${i} AND deleted_at IS NULL RETURNING id,address,label,expires_at,disabled,can_send,can_receive`, values);
     if (!rows[0]) throw new ApiError(404, '邮箱不存在', 'not_found');
     if (input.password !== undefined) await revokeMailboxClients(client, req.params.id);

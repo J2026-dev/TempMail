@@ -193,6 +193,42 @@ async function verifyOutbound(pool) {
   }
 }
 
+async function verifyGuestDefaults(pool) {
+  const migration = readFileSync(new URL('../../db/007_guest_mailbox_policy.sql', import.meta.url), 'utf8');
+  await pool.query(`
+    CREATE TABLE users (id int);
+    CREATE TABLE mailboxes (id int, expires_at timestamptz, can_send boolean, can_receive boolean);
+    INSERT INTO settings VALUES ('anonymous_mailbox_enabled', 'true'), ('default_mailbox_can_send', 'true');
+  `);
+  const keys = ['anonymous_mailbox_can_send', 'anonymous_permanent_mailbox_enabled'];
+  async function check(expected, { replay = false } = {}) {
+    if (!replay) await pool.query('DELETE FROM settings WHERE key=ANY($1::text[])', [keys]);
+    await pool.query(migration);
+    const { rows } = await pool.query('SELECT value FROM settings WHERE key=ANY($1::text[]) ORDER BY key', [keys]);
+    assert.deepEqual(rows.map(row => row.value), expected);
+  }
+  await check([false, false]); // first startup, before bootstrapping the administrator
+  await pool.query('INSERT INTO users VALUES (1)');
+  await check([false, false], { replay: true });
+  await check([true, true]); // existing anonymous service
+  await pool.query("DELETE FROM settings WHERE key='default_mailbox_can_send'");
+  await check([true, true]); // legacy fallback before the default permission was stored
+  await pool.query("INSERT INTO settings VALUES ('default_mailbox_can_send', 'true')");
+  await pool.query("UPDATE settings SET value='false' WHERE key='default_mailbox_can_send'");
+  await check([false, true]);
+  await pool.query("UPDATE settings SET value='false' WHERE key='anonymous_mailbox_enabled'");
+  await check([false, false]);
+  await pool.query("INSERT INTO mailboxes VALUES (1, now() + interval '1 day', false, true), (2, NULL, true, false)");
+  const snapshot = async () => (await pool.query('SELECT * FROM mailboxes ORDER BY id')).rows;
+  const before = await snapshot();
+  await check([false, true]); // keep existing mailbox renewals without opening anonymous creation
+  assert.deepEqual((await pool.query("SELECT value FROM settings WHERE key='anonymous_mailbox_enabled'")).rows, [{ value: false }]);
+  assert.deepEqual(await snapshot(), before);
+  await pool.query("UPDATE settings SET value='false' WHERE key='anonymous_permanent_mailbox_enabled'");
+  await check([false, false], { replay: true });
+  assert.deepEqual(await snapshot(), before);
+}
+
 let started = false;
 try {
   run('initdb', ['-D', data, '-U', 'bootstrap', '--no-locale', '--encoding=UTF8', '--auth-host=reject', '--auth-local=trust']);
@@ -213,9 +249,12 @@ try {
 
   admin('CREATE DATABASE outbound_fixture OWNER fixture');
   const outbound = fixturePool('outbound_fixture');
-  try { await verifyOutbound(outbound); }
+  try {
+    await verifyOutbound(outbound);
+    await verifyGuestDefaults(outbound);
+  }
   finally { await outbound.end(); }
-  console.log('Outbound disposable PostgreSQL checks passed');
+  console.log('Outbound and guest policy disposable PostgreSQL checks passed');
 } finally {
   if (started || existsSync(join(data, 'postmaster.pid'))) run('pg_ctl', ['-D', data, '-m', 'fast', '-w', '-t', '25', 'stop']);
   rmSync(root, { recursive: true, force: true });

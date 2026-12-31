@@ -15,7 +15,11 @@ const errorText = ref('');
 const nextPath = safeInternalPath(route.query.next, '/');
 
 onMounted(async () => {
-  await loadAppState(true);
+  try { await loadAppState(); }
+  catch (error) {
+    errorText.value = error.message;
+    return;
+  }
   if (!appState.site.enabled || !appState.site.locked) router.replace(nextPath);
 });
 

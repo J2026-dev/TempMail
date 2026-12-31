@@ -39,22 +39,30 @@ async function domainDetails(domainName) {
 }
 
 router.get('/status', asyncRoute(async (req, res) => {
-  const [completed, storedDomain, appName] = await Promise.all([
+  const authenticated = Boolean(req.session?.userId);
+  const isAdmin = authenticated && req.session.role === 'admin';
+  const [completed, appName] = await Promise.all([
     getSetting('setup_completed', false),
-    getSetting('default_domain', config.defaultDomain || ''),
     getSetting('app_name', config.appName)
+  ]);
+  const status = { authenticated, isAdmin, completed: Boolean(completed), appName };
+  if (!isAdmin) return sendData(res, status);
+
+  const [storedDomain, registrationEnabled, anonymousEnabled] = await Promise.all([
+    getSetting('default_domain', config.defaultDomain || ''),
+    getSetting('registration_enabled', false),
+    getSetting('anonymous_mailbox_enabled', false)
   ]);
   const domain = storedDomain ? await domainDetails(storedDomain) : null;
   sendData(res, {
-    completed: Boolean(completed),
-    appName,
+    ...status,
     webDomain: config.webDomain || String(await getSetting('web_domain', '')),
     defaultDomain: storedDomain || '',
     smtpHostname: config.smtpHostname || (storedDomain ? `mail.${storedDomain}` : ''),
     publicIp: config.publicIp,
     httpsManaged: Boolean(config.webDomain && config.publicUrl.startsWith('https://')),
-    authenticated: Boolean(req.session?.userId),
-    isAdmin: req.session?.role === 'admin',
+    registrationEnabled: registrationEnabled === true,
+    anonymousEnabled: anonymousEnabled === true,
     domain
   });
 }));
@@ -65,8 +73,8 @@ router.post('/', requireAdmin, asyncRoute(async (req, res) => {
     webDomain: z.string().trim().max(253).optional().default(''),
     mailDomain: z.string().trim().min(3).max(253),
     publicIp: z.string().trim().max(64).optional().default(''),
-    registrationEnabled: z.boolean().optional().default(false),
-    anonymousEnabled: z.boolean().optional().default(true)
+    registrationEnabled: z.boolean().optional(),
+    anonymousEnabled: z.boolean().optional()
   }).parse(req.body || {});
 
   const mailDomain = normalizeDomain(input.mailDomain);
@@ -85,18 +93,19 @@ router.post('/', requireAdmin, asyncRoute(async (req, res) => {
       [mailDomain, encryptedDkim(keys), keys.publicKey]
     )).rows[0];
   } else if (domain.status !== 'active') {
-    domain = (await query("UPDATE domains SET status='active',updated_at=now() WHERE id=$1 RETURNING *", [domain.id])).rows[0];
+    throw new ApiError(409, '该邮箱域名尚未启用。请先在后台域名管理中手动启用，或选择其他域名。', 'domain_inactive');
   }
 
-  await setSettings({
+  const settings = {
     app_name: input.appName,
     setup_completed: true,
     default_domain: mailDomain,
     web_domain: webDomain,
-    public_ip: input.publicIp || config.publicIp || '',
-    registration_enabled: input.registrationEnabled,
-    anonymous_mailbox_enabled: input.anonymousEnabled
-  });
+    public_ip: input.publicIp || config.publicIp || ''
+  };
+  if (input.registrationEnabled !== undefined) settings.registration_enabled = input.registrationEnabled;
+  if (input.anonymousEnabled !== undefined) settings.anonymous_mailbox_enabled = input.anonymousEnabled;
+  await setSettings(settings);
   await audit(req, 'setup.complete', { targetType: 'domain', targetId: domain.id, metadata: { mailDomain, webDomain } });
   const details = await domainDetails(mailDomain);
   sendData(res, {

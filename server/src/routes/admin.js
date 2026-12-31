@@ -927,7 +927,8 @@ router.delete('/audit/older', asyncRoute(async (req, res) => {
 }));
 
 const settingKeys = [
-  'app_name', 'registration_enabled', 'anonymous_mailbox_enabled', 'temp_mailbox_ttl_hours',
+  'app_name', 'registration_enabled', 'anonymous_mailbox_enabled',
+  'anonymous_permanent_mailbox_enabled', 'anonymous_mailbox_can_send', 'temp_mailbox_ttl_hours',
   'max_mailbox_per_user', 'max_message_size_mb', 'outbound_enabled', 'outbound_daily_limit', 'outbound_site_daily_limit',
   'default_mailbox_can_send', 'default_mailbox_can_receive', 'mail_auto_load_remote_images',
   'telegram_enabled', 'telegram_global_chat_id', 'telegram_privileged_user_ids', 'telegram_auto_summarize_long_mail', 'telegram_forward_remote_images',
@@ -1003,6 +1004,8 @@ router.patch('/settings', asyncRoute(async (req, res) => {
     app_name: z.string().trim().min(1).max(80).optional(),
     registration_enabled: z.boolean().optional(),
     anonymous_mailbox_enabled: z.boolean().optional(),
+    anonymous_permanent_mailbox_enabled: z.boolean().optional(),
+    anonymous_mailbox_can_send: z.boolean().optional(),
     temp_mailbox_ttl_hours: z.coerce.number().int().min(1).max(720).optional(),
     max_mailbox_per_user: z.coerce.number().int().min(1).max(100).optional(),
     max_message_size_mb: z.coerce.number().int().min(1).max(100).optional(),

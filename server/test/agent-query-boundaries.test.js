@@ -11,11 +11,19 @@ test('Agent selects one authorized mailbox in SQL, validates queries and orders 
   const calls = [];
   t.mock.method(pool, 'query', async (sql, params = []) => {
     calls.push({ sql, params });
-    if (sql.includes('FROM api_keys k')) return { rows: [{ id:'key', user_id:owner, mailbox_id:bound, user_status:'active', scopes:['read'] }] };
+    if (sql.includes('FROM api_keys k')) return { rows: [{
+      id:'key', user_id:owner, mailbox_id:bound, user_status:'active', scopes:['read'],
+      owner_user_id:bound ? owner : null, domain_status:bound ? 'active' : null
+    }] };
     if (sql.startsWith('UPDATE api_keys')) return { rows:[] };
     if (sql.includes('FROM mailboxes m')) {
-      assert.match(sql, /mm\.user_id=\$\d/);
-      assert.match(sql, /mm.permission=ANY/);
+      if (bound) {
+        assert.match(sql, /AND m\.owner_user_id=\$2/);
+        assert.doesNotMatch(sql, /mailbox_members/);
+      } else {
+        assert.match(sql, /mm\.user_id=\$\d/);
+        assert.match(sql, /mm.permission=ANY/);
+      }
       assert.match(sql, /m.deleted_at IS NULL AND m.disabled=false/);
       assert.match(sql, /d.status='active'/);
       assert.doesNotMatch(sql, /DISTINCT/);
@@ -56,6 +64,6 @@ test('Agent selects one authorized mailbox in SQL, validates queries and orders 
   assert.equal((await request('/latest?address=box%40example.net')).status,200);
   selection=calls.find(call=>call.sql.includes('FROM mailboxes m'));
   assert.match(selection.sql,/m\.id=\$1/);
-  assert.match(selection.sql,/lower\(m\.address\)=\$4/);
-  assert.deepEqual(selection.params,[box,owner,['read','write','manage'],'box@example.net']);
+  assert.match(selection.sql,/lower\(m\.address\)=\$3/);
+  assert.deepEqual(selection.params,[box,owner,'box@example.net']);
 });

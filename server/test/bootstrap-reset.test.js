@@ -20,7 +20,10 @@ test('bootstrap revokes sessions only for users whose passwords it changes', asy
     defaultDomain: '', webDomain: '', publicIp: '', smtpHostname: ''
   });
   const users = [{ id: 'a', role: 'admin' }, { id: 'b', role: 'admin' }, { id: 'c', role: 'user' }];
-  const sessions = new Map([...users.map(({ id }) => [id, { user_id: id, user_status: 'active' }]), ['m', { mailbox_id: 'm' }]]);
+  const sessions = new Map([
+    ...users.map(({ id }) => [id, { user_id: id, user_status: 'active' }]),
+    ['m', { mailbox_id: 'm', domain_status: 'active' }]
+  ]);
   let writes = 0;
   const fakeQuery = async (sql, args) => {
     if (sql.startsWith('SELECT id FROM users WHERE role')) return { rows: users.filter((u) => u.role === args[0]).slice(0, 1) };

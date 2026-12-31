@@ -21,22 +21,26 @@ const saveError = ref('');
 const saving = ref(false);
 const checking = ref(false);
 const checkResult = ref(null);
-const form = reactive({ appName: 'Temp Mail', webDomain: '', mailDomain: '', publicIp: '', registrationEnabled: false, anonymousEnabled: true });
+const form = reactive({ appName: 'Temp Mail', webDomain: '', mailDomain: '', publicIp: '', registrationEnabled: false, anonymousEnabled: false });
 const records = computed(() => {
   const raw = status.value?.domain?.records || {};
   return ['mx', 'mailHost', 'spf', 'heloSpf', 'dkim', 'dmarc'].map((key) => raw[key] ? { key, ...raw[key] } : null).filter(Boolean);
 });
-const isAdmin = computed(() => status.value?.isAdmin);
+const isAdmin = computed(() => status.value?.authenticated && status.value.isAdmin);
 
 async function loadStatus() {
   loading.value = true;
   loadError.value = '';
+  status.value = null;
   try {
     status.value = await api('/api/setup/status');
+    if (!isAdmin.value) return;
     form.appName = status.value.appName || appState.meta.appName;
     form.webDomain = status.value.webDomain || '';
     form.mailDomain = status.value.defaultDomain || '';
     form.publicIp = status.value.publicIp || '';
+    form.registrationEnabled = status.value.registrationEnabled;
+    form.anonymousEnabled = status.value.anonymousEnabled;
   } catch (error) {
     loadError.value = error.message || '无法读取安装状态';
     toastError(error);
@@ -47,7 +51,10 @@ async function saveSetup() {
   saving.value = true;
   saveError.value = '';
   try {
-    const data = await api('/api/setup', { method: 'POST', body: form });
+    const { registrationEnabled, anonymousEnabled, ...body } = form;
+    if (registrationEnabled !== status.value.registrationEnabled) body.registrationEnabled = registrationEnabled;
+    if (anonymousEnabled !== status.value.anonymousEnabled) body.anonymousEnabled = anonymousEnabled;
+    const data = await api('/api/setup', { method: 'POST', body });
     toast(data.completed ? '安装信息已保存' : '配置已更新');
     await Promise.all([loadStatus(), loadAppState(true)]);
   } catch (error) {
@@ -76,7 +83,7 @@ onMounted(loadStatus);
   <div class="setup-page">
     <PostHeader simple :theme="theme" @theme="$emit('theme')">
       <div class="setup-nav-actions">
-        <span v-if="status?.httpsManaged" class="pill green"><LockKeyhole :size="11" />HTTPS 已托管</span>
+        <span v-if="isAdmin && status.httpsManaged" class="pill green"><LockKeyhole :size="11" />HTTPS 已托管</span>
         <RouterLink :to="status?.authenticated ? '/mail' : '/login'" class="btn ghost">{{ status?.authenticated ? '返回工作台' : '管理员登录' }}</RouterLink>
       </div>
     </PostHeader>
@@ -88,7 +95,7 @@ onMounted(loadStatus);
       <button class="btn" type="button" @click="loadStatus">重新加载</button>
     </section>
     <template v-else-if="status">
-      <section class="setup-hero">
+      <section v-if="isAdmin" class="setup-hero">
         <div>
           <h1>安装向导</h1>
           <p>先确认网页和邮箱域名，再检查 HTTPS 证书与 DNS 记录。网页证书由 Caddy 自动申请和续期。</p>
@@ -96,9 +103,9 @@ onMounted(loadStatus);
         <div class="setup-progress-card">
           <span>安装进度</span>
           <strong>{{ status.completed ? '基础配置已完成' : '等待管理员确认' }}</strong>
-          <div class="progress-line"><i :style="{ width: status.completed ? '100%' : status.authenticated ? '55%' : '20%' }"></i></div>
+          <div class="progress-line"><i :style="{ width: status.completed ? '100%' : '55%' }"></i></div>
           <ul>
-            <li :class="{ done: status.authenticated }"><Check v-if="status.authenticated" :size="12" /><span v-else>1</span>管理员已登录</li>
+            <li class="done"><Check :size="12" />管理员已登录</li>
             <li :class="{ done: status.httpsManaged }"><Check v-if="status.httpsManaged" :size="12" /><span v-else>2</span>网页 HTTPS 已托管</li>
             <li :class="{ done: Boolean(status.defaultDomain) }"><Check v-if="status.defaultDomain" :size="12" /><span v-else>3</span>邮箱域名已配置</li>
             <li :class="{ done: Boolean(status.domain?.dnsVerifiedAt) }"><Check v-if="status.domain?.dnsVerifiedAt" :size="12" /><span v-else>4</span>DNS 检查已通过</li>
@@ -109,7 +116,7 @@ onMounted(loadStatus);
       <div class="setup-content">
         <div v-if="!status.authenticated" class="setup-gate card">
           <ShieldCheck :size="28" />
-          <div><h2>需要管理员身份</h2><p>安装向导会创建邮箱域名、生成 DKIM 密钥并修改公开设置，因此仅管理员可操作。</p></div>
+          <div><h2>需要管理员身份</h2><p>请使用管理员账户登录以打开安装向导。</p></div>
           <RouterLink class="btn primary" :to="`/login?next=${encodeURIComponent('/setup')}`">管理员登录 <ArrowRight :size="15" /></RouterLink>
         </div>
         <div v-else-if="!isAdmin" class="setup-gate card">
@@ -134,8 +141,9 @@ onMounted(loadStatus);
                 <label class="field"><span>邮局名称</span><input v-model="form.appName" class="input" maxlength="80"></label>
                 <label class="field"><span>网页域名（浏览器访问）</span><input v-model.trim="form.webDomain" class="input" placeholder="mail.example.com"></label>
                 <label class="field"><span>邮箱域名（邮箱地址 @ 后面）</span><input v-model.trim="form.mailDomain" class="input" placeholder="example.com"></label>
+                <p v-if="status.domain && status.domain.status !== 'active' && form.mailDomain.toLowerCase() === status.domain.name.toLowerCase()" class="alert warn">当前邮箱域名尚未启用。请先在后台域名管理中手动启用，或选择其他域名。</p>
                 <label class="field"><span>VPS 公网 IP</span><input v-model.trim="form.publicIp" class="input" placeholder="203.0.113.10"></label>
-                <label class="check-row"><input v-model="form.anonymousEnabled" type="checkbox">允许访客直接创建临时邮箱</label>
+                <label class="check-row"><input v-model="form.anonymousEnabled" type="checkbox">允许匿名建箱（永久与发信权限在系统设置中管理）</label>
                 <label class="check-row"><input v-model="form.registrationEnabled" type="checkbox">开放用户账户注册</label>
               </div>
               <p v-if="saveError" class="form-error" role="alert">{{ saveError }}</p>
@@ -240,6 +248,7 @@ onMounted(loadStatus);
 .setup-progress-card li span, .setup-progress-card li svg { flex: none; width: 19px; height: 19px; display: grid; place-items: center; border: 1px solid currentColor; border-radius: 50%; font-size: 12px; }
 .setup-progress-card li.done svg { background: var(--primary); color: var(--on-primary); padding: 2px; }
 .setup-content { padding-bottom: 80px; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-5); }
+.setup-content > .setup-gate { margin-top: 24px; }
 .setup-gate { padding: 28px; display: flex; align-items: center; gap: 20px; border-left: 3px solid var(--primary); }
 .setup-gate > svg { color: var(--primary); flex-shrink: 0; }
 .setup-gate h2 { margin: 0; font-size: 24px; font-weight: 700; }
