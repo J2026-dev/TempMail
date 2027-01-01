@@ -119,6 +119,10 @@ for (const mode of ['forward', 'reply']) {
     const direct = await request('/' + mode + '/' + message, 'POST', { to: 'reader@example.net', [noteField]: 'Direct <reply>', html: '<p>untrusted override</p>' });
     assert.equal(direct.status, 201, await direct.text());
     assert.equal(saved.forward_draft, null);
+    const previousStatus = saved.status;
+    saved.status = 'uncertain';
+    assert.equal((await request('/sent/' + sent + '/resend', 'POST', {})).status, 409);
+    saved.status = previousStatus;
     saved.from_address = 'revoked@example.net';
     for (const path of ['/drafts/' + sent + '/send', '/sent/' + sent + '/resend']) {
       const rejected = await request(path, 'POST', {});

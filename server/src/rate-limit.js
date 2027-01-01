@@ -61,7 +61,6 @@ class ExpiringBuckets {
     const reserved = this.#reserves.get(group);
     const pool = reserved && canAdmit(reserved, now) ? reserved : this.#shared;
     if (!canAdmit(pool, now)) return;
-
     const { heap } = pool;
     const bucket = { key, value, expiresAt, heap, index: heap.length };
     if (heap[0]?.expiresAt <= now) {
@@ -91,6 +90,42 @@ export function createFixedWindowLimiter(capacity, options) {
       if (!bucket) return false;
       bucket.value += 1;
       return bucket.value <= limit;
+    }
+  };
+}
+
+// Keep ordinary login identities exact and separate from HTTP action slots.
+// At capacity, two rows indexed by a salted digest share a fixed overflow
+// window. One collision alone cannot throttle a new identity. Never evict a
+// live exact bucket or drop accumulated overflow attempts on promotion.
+export function createIdentityLimiter(capacity = 8192) {
+  const exact = new ExpiringBuckets(capacity);
+  const overflow = new Uint16Array(2 * 65536);
+  let overflowUntil = 0;
+  return {
+    clear() { exact.clear(); overflow.fill(0); overflowUntil = 0; },
+    allow(digest, limit, windowMs, now = Date.now()) {
+      const bucket = exact.get(digest);
+      if (bucket) {
+        if (now >= bucket.expiresAt) {
+          bucket.value = 0;
+          updateExpiry(bucket, now + windowMs);
+        }
+        return ++bucket.value <= limit;
+      }
+      if (overflowUntil && now >= overflowUntil) {
+        overflow.fill(0);
+        overflowUntil = 0;
+      }
+      const a = parseInt(digest.slice(0, 4), 16);
+      const b = 65536 + parseInt(digest.slice(4, 8), 16);
+      const count = Math.min(overflow[a], overflow[b]);
+      if (count >= limit) return false;
+      if (exact.admit(digest, count + 1, now, count ? overflowUntil : now + windowMs)) return true;
+      if (!overflowUntil) overflowUntil = now + windowMs;
+      if (overflow[a] === count) overflow[a]++;
+      if (overflow[b] === count) overflow[b]++;
+      return true;
     }
   };
 }

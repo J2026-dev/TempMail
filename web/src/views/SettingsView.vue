@@ -55,6 +55,7 @@ const keyToRevoke = ref(null);
 const aliasForm = reactive({ localPart: '', domain: '' });
 const memberForm = reactive({ email: '', permission: 'read' });
 const keyForm = reactive({ name: '', mailboxId: '', scopes: ['read'], expiresInDays: 365 });
+let mailboxDataRequest = 0;
 const keyMailboxes = computed(() => mailboxes.value.filter(box => box.can_bind_api_key === true));
 const invalidKeyTarget = computed(() => !!keyForm.mailboxId && !keyMailboxes.value.some(box => box.id === keyForm.mailboxId));
 const keyScopes = [
@@ -105,33 +106,46 @@ async function copy(value, label = '内容') {
   try { await navigator.clipboard.writeText(String(value)); toast(`${label}已复制`); }
   catch { toast('无法自动复制，请手动选择文本', 'error'); }
 }
+function mailboxContext() {
+  const mailboxId = activeMailbox.value?.id;
+  const revision = mailboxDataRequest;
+  return { mailboxId, current: () => mailboxId === activeMailbox.value?.id && revision === mailboxDataRequest };
+}
 async function loadMailboxData() {
-  if (!activeMailbox.value) {
-    aliases.value = [];
-    bindings.value = [];
-    members.value = [];
-    memberOwner.value = null;
-    return;
-  }
-  loading.value = true;
+  const mailbox = activeMailbox.value;
+  const mailboxId = mailbox?.id || '';
+  const requestId = ++mailboxDataRequest;
+  const tab = activeTab.value;
+  const current = () => requestId === mailboxDataRequest && activeMailbox.value?.id === mailboxId && activeTab.value === tab;
+  memberToRemove.value = null;
+  aliases.value = [];
+  bindings.value = [];
   members.value = [];
   memberOwner.value = null;
+  loading.value = Boolean(mailbox);
+  if (!mailbox) return;
   try {
     const requests = [
-      api(`/api/mailboxes/${activeMailbox.value.id}/aliases`),
+      api(`/api/mailboxes/${mailboxId}/aliases`),
       api('/api/mailboxes/domains/public'),
-      api(`/api/telegram/${activeMailbox.value.id}/status`)
+      api(`/api/telegram/${mailboxId}/status`)
     ];
-    if (canManageMembers.value) requests.push(api(`/api/mailboxes/${activeMailbox.value.id}/members`));
+    if (canManageMembers.value) requests.push(api(`/api/mailboxes/${mailboxId}/members`));
     const [aliasRows, domainRows, bindingRows, memberData] = await Promise.all(requests);
+    // A mailbox/tab switch can leave an older Promise.all in flight. Never let
+    // that response repopulate the newly selected mailbox's settings.
+    if (!current()) return;
     aliases.value = aliasRows || [];
     domains.value = domainRows || [];
     bindings.value = bindingRows || [];
     members.value = memberData?.members || [];
     memberOwner.value = memberData?.owner || null;
     if (!aliasForm.domain && domains.value.length) aliasForm.domain = domains.value[0];
-  } catch (error) { toastError(error); }
-  finally { loading.value = false; }
+  } catch (error) {
+    if (current()) toastError(error);
+  } finally {
+    if (requestId === mailboxDataRequest) loading.value = false;
+  }
 }
 async function loadKeys() {
   if (!isUserAccount.value) return;
@@ -171,23 +185,26 @@ async function saveMailbox() {
   finally { saving.value = ''; }
 }
 async function removeMailbox() {
+  const mailboxId = activeMailbox.value?.id;
+  if (!mailboxId || !confirmDelete.value) return;
   saving.value = 'delete';
   try {
-    await api(`/api/mailboxes/${activeMailbox.value.id}`, { method: 'DELETE' });
-    confirmDelete.value = false;
+    await api(`/api/mailboxes/${mailboxId}`, { method: 'DELETE' });
+    if (activeMailbox.value?.id === mailboxId) confirmDelete.value = false;
     toast('邮箱已删除');
     await loadAppState(true);
-    activeMailboxId.value = mailboxes.value[0]?.id || '';
-    syncMailboxForm();
-    await loadMailboxData();
+    // Refresh the list even after a switch, but leave the new selection alone.
+    if (activeMailboxId.value === mailboxId) activeMailboxId.value = mailboxes.value[0]?.id || '';
   } catch (error) { toastError(error); }
   finally { saving.value = ''; }
 }
 async function addAlias() {
-  if (!aliasForm.localPart || !aliasForm.domain) return;
+  const { mailboxId, current } = mailboxContext();
+  if (!mailboxId || !aliasForm.localPart || !aliasForm.domain) return;
   saving.value = 'alias';
   try {
-    const row = await api(`/api/mailboxes/${activeMailbox.value.id}/aliases`, { method: 'POST', body: { localPart: aliasForm.localPart, domain: aliasForm.domain } });
+    const row = await api(`/api/mailboxes/${mailboxId}/aliases`, { method: 'POST', body: { localPart: aliasForm.localPart, domain: aliasForm.domain } });
+    if (!current()) return;
     aliases.value.push(row);
     aliasForm.localPart = '';
     toast('别名已添加，可直接用于收信和发信');
@@ -195,20 +212,25 @@ async function addAlias() {
   finally { saving.value = ''; }
 }
 async function removeAlias(alias) {
+  const { mailboxId, current } = mailboxContext();
+  if (!mailboxId || !aliases.value.includes(alias)) return;
   try {
-    await api(`/api/mailboxes/${activeMailbox.value.id}/aliases/${alias.id}`, { method: 'DELETE' });
+    await api(`/api/mailboxes/${mailboxId}/aliases/${alias.id}`, { method: 'DELETE' });
+    if (!current()) return;
     aliases.value = aliases.value.filter((item) => item.id !== alias.id);
     toast('别名已删除');
   } catch (error) { toastError(error); }
 }
 async function addMember() {
-  if (!memberForm.email.trim()) return;
+  const { mailboxId, current } = mailboxContext();
+  if (!mailboxId || !memberForm.email.trim()) return;
   saving.value = 'member-add';
   try {
-    const row = await api(`/api/mailboxes/${activeMailbox.value.id}/members`, {
+    const row = await api(`/api/mailboxes/${mailboxId}/members`, {
       method: 'POST',
       body: { email: memberForm.email.trim(), permission: memberForm.permission }
     });
+    if (!current()) return;
     members.value = [
       ...members.value.filter((member) => member.user_id !== row.userId),
       {
@@ -223,48 +245,60 @@ async function addMember() {
   finally { saving.value = ''; }
 }
 async function updateMemberPermission(member, permission) {
-  if (permission === member.permission) return;
+  const { mailboxId, current } = mailboxContext();
+  if (!mailboxId || !members.value.includes(member) || permission === member.permission) return;
   saving.value = `member-${member.user_id}`;
   try {
-    await api(`/api/mailboxes/${activeMailbox.value.id}/members/${member.user_id}`, {
+    await api(`/api/mailboxes/${mailboxId}/members/${member.user_id}`, {
       method: 'PATCH', body: { permission }
     });
+    if (!current()) return;
     member.permission = permission;
     toast('成员权限已更新');
   } catch (error) { toastError(error); }
   finally { saving.value = ''; }
 }
 async function removeMember() {
-  if (!memberToRemove.value) return;
+  const { mailboxId, current } = mailboxContext();
+  const member = memberToRemove.value;
+  if (!mailboxId || !member || !members.value.includes(member)) return;
   saving.value = 'member-remove';
   try {
-    await api(`/api/mailboxes/${activeMailbox.value.id}/members/${memberToRemove.value.user_id}`, { method: 'DELETE' });
-    members.value = members.value.filter((member) => member.user_id !== memberToRemove.value.user_id);
+    await api(`/api/mailboxes/${mailboxId}/members/${member.user_id}`, { method: 'DELETE' });
+    if (!current()) return;
+    members.value = members.value.filter((item) => item.user_id !== member.user_id);
     memberToRemove.value = null;
     toast('邮箱成员已移除');
   } catch (error) { toastError(error); }
   finally { saving.value = ''; }
 }
 async function createBindCode() {
+  const { mailboxId, current } = mailboxContext();
+  if (!mailboxId) return;
   saving.value = 'bind';
   try {
-    bindCode.value = await api(`/api/telegram/${activeMailbox.value.id}/bind-code`, { method: 'POST', body: {} });
+    const code = await api(`/api/telegram/${mailboxId}/bind-code`, { method: 'POST', body: {} });
+    if (current()) bindCode.value = code;
   } catch (error) { toastError(error); }
   finally { saving.value = ''; }
 }
 async function unlinkTelegram(link) {
+  const { mailboxId, current } = mailboxContext();
+  if (!mailboxId || !bindings.value.includes(link)) return;
   try {
-    await api(`/api/telegram/${activeMailbox.value.id}/links/${link.id}`, { method: 'DELETE' });
+    await api(`/api/telegram/${mailboxId}/links/${link.id}`, { method: 'DELETE' });
+    if (!current()) return;
     bindings.value = bindings.value.filter((item) => item.id !== link.id);
     toast('Telegram 绑定已解除');
   } catch (error) { toastError(error); }
 }
 async function revokeClients() {
-  const mailboxId = activeMailbox.value?.id;
-  if (!mailboxId) return;
+  const { mailboxId, current } = mailboxContext();
+  if (!mailboxId || !confirmRevokeClients.value) return;
   saving.value = 'revoke-clients';
   try {
     await api(`/api/telegram/${mailboxId}/revoke-clients`, { method: 'POST', body: {} });
+    if (!current()) return;
     confirmRevokeClients.value = false;
     bindCode.value = null;
     bindings.value = [];
@@ -301,7 +335,16 @@ async function revokeKey(key) {
 function toggleScope(scope) {
   keyForm.scopes = keyForm.scopes.includes(scope) ? keyForm.scopes.filter((item) => item !== scope) : [...keyForm.scopes, scope];
 }
-watch(activeMailboxId, async () => { confirmRevokeClients.value = false; bindCode.value = null; memberToRemove.value = null; syncMailboxForm(); if (activeTab.value === 'mailbox' || activeTab.value === 'telegram') await loadMailboxData(); });
+watch(() => activeMailbox.value?.id, async () => {
+  confirmDelete.value = false;
+  confirmRevokeClients.value = false;
+  bindCode.value = null;
+  memberToRemove.value = null;
+  memberForm.email = '';
+  memberForm.permission = 'read';
+  syncMailboxForm();
+  if (activeTab.value === 'mailbox' || activeTab.value === 'telegram') await loadMailboxData();
+});
 watch(activeTab, async (tab) => {
   if (tab === 'mailbox' || tab === 'telegram') await loadMailboxData();
   if (tab === 'developer') await loadKeys();
@@ -386,7 +429,7 @@ onMounted(refreshAll);
                   </div>
                 </fieldset>
                 <div class="mailbox-profile-actions">
-                  <label class="check-line"><input v-model="mailboxForm.disabled" type="checkbox"><span>停用邮箱（停止收信与登录）</span></label>
+                  <label class="check-line"><input v-model="mailboxForm.disabled" type="checkbox"><span>停用邮箱（暂停收信和登录，重新启用后原 Telegram 绑定仍有效）</span></label>
                   <div class="btn-row"><button class="btn primary" type="submit" :disabled="saving === 'mailbox'"><Save :size="15" />{{ saving === 'mailbox' ? '正在保存…' : '保存设置' }}</button><button class="btn danger" type="button" @click="confirmDelete = true"><Trash2 :size="15" />删除邮箱</button></div>
                 </div>
               </form>
@@ -509,7 +552,7 @@ onMounted(refreshAll);
     </div>
   </ConsoleFrame>
 
-    <ConfirmDialog v-if="confirmDelete" title="删除这个邮箱？" message="邮箱会被停用并移出工作台，现有登录会话立即失效。邮件数据保留在数据库中，管理员可在备份恢复时找回。" confirm-text="删除邮箱" danger :busy="saving === 'delete'" @close="confirmDelete = false" @confirm="removeMailbox" />
+    <ConfirmDialog v-if="confirmDelete" title="删除这个邮箱？" message="邮箱将移出工作台，专用会话、邮箱 API Key、Telegram 绑定和绑定码将被撤销。已有邮件仍保留并占用入站存储。" confirm-text="删除邮箱" danger :busy="saving === 'delete'" @close="confirmDelete = false" @confirm="removeMailbox" />
     <ConfirmDialog v-if="memberToRemove" title="移除协作成员？" :message="`${memberToRemove.display_name || memberToRemove.email} 将立即失去这个邮箱的访问权限。`" confirm-text="移除成员" danger :busy="saving === 'member-remove'" @close="memberToRemove = null" @confirm="removeMember" />
     <ConfirmDialog v-if="confirmRevokeClients" title="撤销全部邮箱专用客户端授权？" message="将撤销该邮箱的专用登录会话、专用 API Key、Telegram 绑定及未使用的绑定码。不影响账户登录、成员关系和全局管理员通知。" confirm-text="撤销授权" danger :busy="saving === 'revoke-clients'" @close="confirmRevokeClients = false" @confirm="revokeClients" />
     <ConfirmDialog v-if="keyToRevoke" title="撤销这把 API 密钥？" :message="`「${keyToRevoke.name}」将立即失效，撤销后无法恢复。`" confirm-text="撤销密钥" danger :busy="saving === 'revoke-key'" @close="keyToRevoke = null" @confirm="revokeKey(keyToRevoke)" />

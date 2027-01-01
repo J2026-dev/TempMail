@@ -22,7 +22,9 @@ const run = (tool, args) => execFileSync(join(bin, tool), args, {
 
 async function verify(pool) {
   process.env.DOTENV_CONFIG_PATH = '/dev/null';
-  process.env.DATABASE_URL = `postgresql://fixture@localhost/fixture?host=${encodeURIComponent(root)}`;
+  process.env.DATABASE_URL = `postgresql://fixture@localhost/application_fixture?host=${encodeURIComponent(root)}`;
+  process.env.MASTER_KEY = Buffer.alloc(32, 1).toString('base64');
+  process.env.NODE_ENV = 'test';
   const { acquireRestoreGate, initializeRestoreGuard, fenceBusinessTransaction } = await import('../src/restore-guard.js');
   const { restoreTransactionArgs, RESTORE_REVOKE_SQL, revokeRestoredCredentials } = await import('../src/backup/service.js');
   const gate = options => acquireRestoreGate({ pool, ...options });
@@ -376,6 +378,303 @@ async function verifyGuestDefaults(pool) {
   assert.deepEqual(await snapshot(), before);
 }
 
+// This is called only from check-restore-postgres after creating the isolated
+// cluster. It takes no external fixture or credentials and never sends mail.
+async function verifyApplication(root) {
+  const { pool, migrate } = await import('../src/db.js');
+  const { gates } = await import('../src/restore-guard.js');
+  assert.equal(pool.options.connectionString, `postgresql://fixture@localhost/application_fixture?host=${encodeURIComponent(root)}`);
+  try {
+    const db = pool.query.bind(pool);
+    const one = async (sql, args) => (await db(sql, args)).rows[0];
+    assert.deepEqual(await one('SELECT current_database() AS db, inet_server_addr() AS ip'), { db: 'application_fixture', ip: null });
+    await migrate();
+    await migrate();
+    const { encryptSecret } = await import('../src/security.js');
+    const { TelegramService } = await import('../src/telegram.js');
+    const { default: admin } = await import('../src/routes/admin.js');
+    const { default: mailboxes } = await import('../src/routes/mailboxes.js');
+    const bot = new TelegramService();
+    bot.token = '123:fixture-only';
+    bot.api = () => { throw new Error('Unexpected external Telegram request'); };
+    bot.send = async (_id, text) => text;
+    const chat = '1234';
+    const { id: owner } = await one("INSERT INTO users(email,password_hash,role) VALUES('owner@example.test','fixture','admin') RETURNING id");
+    const { id: member } = await one("INSERT INTO users(email,password_hash) VALUES('member@example.test','fixture') RETURNING id");
+    const { id: domain } = await one("INSERT INTO domains(name) VALUES('example.test') RETURNING id");
+    const { id: box, address } = await one(`INSERT INTO mailboxes(address,local_part,domain_id,owner_user_id,can_send,password_hash)
+      VALUES('box@example.test','box',$1,$2,true,'fixture') RETURNING id,address`, [domain, owner]);
+    const { id: message } = await one(`INSERT INTO messages(mailbox_id,subject,text_body) VALUES($1,'Fixture','Body') RETURNING id`, [box]);
+    const call = (router, method, url, body = {}) => new Promise((resolve, reject) => {
+      router.handle({ method, url, body, session: { role: 'admin', userId: owner } }, {
+        status(code) { assert.equal(code, 200); return this; }, json(response) { resolve(response.data); }
+      }, error => reject(error || new Error('No matching fixture route')));
+    });
+    const setting = (key, value) => db(`INSERT INTO settings(key,value) VALUES($1,$2::jsonb)
+      ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=clock_timestamp()`, [key, JSON.stringify(value)]);
+    await setting('telegram_enabled', true);
+    await setting('telegram_token_enc', encryptSecret(bot.token));
+    await setting('ai_enabled', true);
+    await setting('telegram_auto_summarize_long_mail', true);
+    await setting('ai_model', 'fixture-model');
+    const link = () => db(`INSERT INTO telegram_links(telegram_user_id,mailbox_id,notify_enabled,created_by)
+      VALUES($1,$2,false,$3)`, [chat, box, owner]);
+    const snapshot = () => bot.manualAiSnapshot(chat, chat, box, message, bot.token);
+    await link();
+    const first = await snapshot();
+    assert.equal(first.message.id, message);
+    assert.ok(first.grant.link);
+    assert.equal(await bot.manualAiSnapshotCurrent(first), true);
+    await db('DELETE FROM telegram_links WHERE mailbox_id=$1', [box]);
+    assert.equal(await snapshot(), null);
+    await link();
+    assert.equal(await bot.manualAiSnapshotCurrent(first), false);
+    await db('UPDATE telegram_links SET notify_enabled=true WHERE mailbox_id=$1', [box]);
+    const auto = await bot.currentNotificationTargets(box);
+    const manual = await snapshot();
+    assert.equal(await bot.autoSummaryAuthorized(box, auto), true);
+    await setting('ai_model', 'changed');
+    assert.equal(await bot.autoSummaryAuthorized(box, auto), false);
+    assert.equal(await bot.manualAiSnapshotCurrent(manual), false);
+    const before = await bot.pollingConfig();
+    await setting('telegram_enabled', false);
+    assert.equal(await snapshot(), null);
+    await setting('telegram_enabled', true);
+    assert.notEqual((await bot.pollingConfig()).revision, before.revision);
+    await db('DELETE FROM telegram_links WHERE mailbox_id=$1', [box]);
+    await setting('telegram_global_chat_id', chat);
+    const global = await snapshot();
+    assert.ok(global.grant.global);
+    await setting('telegram_global_chat_id', '');
+    assert.equal(await bot.manualAiSnapshotCurrent(global), false);
+    console.log('Migrated /ai, auto-summary and Bot revision checks passed');
+
+    const restore = () => bot.handleRestore(chat, chat, 'fixture', address);
+    const trash = () => db('INSERT INTO telegram_link_trash(mailbox_id,address,telegram_user_id,created_by) VALUES($1,$2,$3,$4)', [box, address, chat, member]);
+    await trash();
+    await assert.rejects(restore(), /没有找到可恢复/);
+    await db("INSERT INTO mailbox_members(mailbox_id,user_id,permission) VALUES($1,$2,'manage')", [box, member]);
+    await db("UPDATE users SET status='disabled' WHERE id=$1", [member]);
+    await assert.rejects(restore(), /没有找到可恢复/);
+    await db("UPDATE users SET status='active' WHERE id=$1", [member]);
+    // Pause at the real upsert with the grant still locked. Prove a second
+    // backend is waiting on this transaction, not just scheduled later.
+    for (const action of ['demote-member', 'remove-member', 'disable', 'demote-admin', 'delete']) {
+      if (action !== 'demote-member') await trash();
+      if (action === 'demote-admin') await db("UPDATE users SET status='active',role='admin' WHERE id=$1", [member]);
+      if (action === 'delete' || action === 'remove-member' || action === 'disable') {
+        await db(`INSERT INTO mailbox_members(mailbox_id,user_id,permission) VALUES($1,$2,'manage')
+          ON CONFLICT(mailbox_id,user_id) DO UPDATE SET permission='manage'`, [box, member]);
+      }
+      const locked = Promise.withResolvers(), resume = Promise.withResolvers();
+      bot.linkMailbox = async (...args) => {
+        locked.resolve(args[3].processID);
+        await resume.promise;
+        return TelegramService.prototype.linkMailbox.call(bot, ...args);
+      };
+      const restoring = restore();
+      const pid = await Promise.race([locked.promise, restoring.then(() => assert.fail('Expected link restoration'))]);
+      const revoke = action.endsWith('-member')
+        ? call(mailboxes, action === 'remove-member' ? 'DELETE' : 'PATCH', `/${box}/members/${member}`, { permission: 'read' })
+        : call(admin, action === 'delete' ? 'DELETE' : 'PATCH', `/users/${member}`, action === 'disable' ? { status: 'disabled' } : { role: 'user' });
+      const deadline = Date.now() + 5000;
+      try {
+        while (!(await one('SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) LIMIT 1', [pid]))) {
+          assert.ok(Date.now() < deadline, `No lock wait for ${action}`);
+          await Promise.race([new Promise(r => setTimeout(r, 15)), revoke.then(() => assert.fail(`Revocation ran before restore: ${action}`))]);
+        }
+      } finally { resume.resolve(); }
+      await Promise.all([restoring, revoke]);
+      assert.equal(await one('SELECT 1 FROM telegram_links WHERE mailbox_id=$1', [box]), undefined, action);
+      assert.equal(await one('SELECT 1 FROM telegram_link_trash WHERE mailbox_id=$1', [box]), undefined, action);
+      await assert.rejects(restore(), /没有找到可恢复/);
+    }
+    console.log('Concurrent Telegram restoration and five revocation paths passed');
+    await verifyInboundStorage({ db, one, migrate, box, address, domain, message, call, admin });
+    await verifyDelivery({ db, one, box, address, call, admin });
+    await verifyApplicationRestore({ root, db, one, box });
+  } finally { await Promise.all([pool.end(), gates.end()]); }
+}
+
+async function verifyApplicationRestore({ root, db, one, box }) {
+  const { gzipSync } = await import('node:zlib');
+  const { createHash } = await import('node:crypto');
+  const { config } = await import('../src/config.js');
+  const { backupManifestSignature } = await import('../src/security.js');
+  const { createBackup, restoreLocalBackup, canonicalJson } = await import('../src/backup/service.js');
+  const previous = { databaseUrl: config.databaseUrl, backupDir: config.backupDir };
+  const oldPath = process.env.PATH;
+  // Pools are already pinned to this socket. Pin libpq subprocesses to the
+  // same socket via the URL hostname, never localhost or inherited PG* vars.
+  config.databaseUrl = `postgresql://fixture@${encodeURIComponent(root)}/application_fixture`;
+  config.backupDir = join(root, 'backups');
+  process.env.PATH = `${bin}:${oldPath}`;
+  try {
+    assert.equal(decodeURIComponent(new URL(config.databaseUrl).hostname), root);
+    const password = 'only-for-disposable-fixtures';
+    const label = async () => (await one('SELECT label FROM mailboxes WHERE id=$1', [box])).label;
+    await db("UPDATE mailboxes SET label='v2 fixture' WHERE id=$1", [box]);
+    await db(`INSERT INTO telegram_bind_codes(code,mailbox_id,expires_at) VALUES ('fixture',$1,now()+interval '1 hour')`, [box]);
+    const saved = await createBackup({ encryptionPassword: password });
+    await db("UPDATE mailboxes SET label='changed' WHERE id=$1", [box]);
+    const restored = await restoreLocalBackup(saved.filename, password);
+    assert.equal(restored.format, 'v2');
+    assert.equal(await label(), 'v2 fixture');
+    assert.equal(await one('SELECT 1 FROM telegram_bind_codes'), undefined);
+    assert.equal((await one("SELECT message_count FROM inbound_storage WHERE scope='site'")).message_count, '1');
+    // Signed, synthetic legacy SQL exercises the V1 decoder and psql path.
+    const filename = 'tempmail-20260101T000000Z.tmbackup';
+    const payload = gzipSync(`-- PostgreSQL database dump
+CREATE TABLE public.legacy_fixture (id integer PRIMARY KEY);
+INSERT INTO public.legacy_fixture VALUES (1);
+UPDATE public.mailboxes SET label='v1 fixture';
+`);
+    const manifest = { format: 'tempmail-backup-v1', filename, size: payload.length,
+      sha256: createHash('sha256').update(payload).digest('hex') };
+    writeFileSync(join(config.backupDir, filename), payload, { flag: 'wx' });
+    writeFileSync(join(config.backupDir, `${filename}.json`), JSON.stringify({ ...manifest,
+      signature: backupManifestSignature(canonicalJson(manifest)) }), { flag: 'wx' });
+    assert.equal((await restoreLocalBackup(filename, password)).legacy, true);
+    assert.equal(await label(), 'v1 fixture');
+    assert.deepEqual(await one('SELECT id FROM public.legacy_fixture'), { id: 1 });
+    assert.equal((await one('SELECT pending FROM tempmail_runtime.restore_guard WHERE id=1')).pending, false);
+    console.log('Signed V1 fixture and encrypted V2 migrated-schema backup/restore passed');
+  } finally {
+    Object.assign(config, previous);
+    process.env.PATH = oldPath;
+  }
+}
+
+async function verifyInboundStorage({ db, one, migrate, box, address, domain, message, call, admin }) {
+  const { storeReceivedArchive } = await import('../src/mail/parser.js');
+  const { deleteInbound } = await import('../src/mail/inbound-storage.js');
+  const usage = (scope = 'site') => one(`SELECT message_count::int AS count, size_bytes::int AS bytes
+    FROM inbound_storage WHERE scope=$1`, [scope]);
+  const { id: other } = await one(`INSERT INTO mailboxes(address,local_part,domain_id,password_hash)
+    VALUES('other@example.test','other',$1,'fixture') RETURNING id`, [domain]);
+  const store = (id, mailboxId = box, bytes = 10) => storeReceivedArchive(Buffer.alloc(bytes), {
+    messageId: id, text: 'fixture', attachments: [{ filename: 'a', content: Buffer.alloc(3) }]
+  }, { id: mailboxId, address: mailboxId === box ? address : 'other@example.test' }, { mailFrom: 'sender@example.test' });
+  const full = { code: 'inbound_storage_full', responseCode: 452 };
+  const env = ['INBOUND_MAILBOX_MB', 'INBOUND_SITE_MB', 'INBOUND_MAILBOX_MESSAGES', 'INBOUND_SITE_MESSAGES'];
+  const previous = env.map(key => process.env[key]);
+  try {
+    // Simulate an upgrade (or restore of an older schema) with legacy raw MIME.
+    await db("UPDATE messages SET raw='legacy',folder='trash' WHERE id=$1", [message]);
+    await db(`INSERT INTO attachments(message_id,filename,size_bytes,data) VALUES($1,'sample',3,$2)`, [message, Buffer.alloc(3)]);
+    await db("DELETE FROM schema_migrations WHERE version='009_inbound_storage'");
+    await migrate();
+    await migrate();
+    assert.deepEqual(await usage(), { count: 1, bytes: 9 });
+    assert.deepEqual(await usage(box), await usage());
+    process.env.INBOUND_MAILBOX_MESSAGES = '2';
+    process.env.INBOUND_SITE_MESSAGES = '3';
+    process.env.INBOUND_MAILBOX_MB = '1';
+    process.env.INBOUND_SITE_MB = '2';
+    await assert.rejects(store('oversize', box, 1024 * 1024 - 11), full);
+    const results = await Promise.allSettled([store('a'), store('b')]);
+    const winner = results.findIndex(item => item.status === 'fulfilled');
+    assert.ok(winner >= 0);
+    assert.equal(results[1 - winner].reason.code, full.code);
+    assert.equal(await store(['a', 'b'][winner]), null, 'Duplicate accepted at capacity');
+    assert.deepEqual(await usage(), { count: 2, bytes: 22 });
+    const another = await store('other', other);
+    assert.deepEqual(await usage(), { count: 3, bytes: 35 });
+    const overview = await call(admin, 'GET', '/overview');
+    assert.equal(overview.inboundLimits.count, 3);
+    assert.equal(Number(overview.stats.inbound_bytes), 35);
+    assert.equal(overview.stats.messages, 3);
+    await assert.rejects(store('site-full', other), full);
+    assert.equal((await deleteInbound([another.id], { mailboxId: box })).rowCount, 0);
+    assert.deepEqual(await usage(), { count: 3, bytes: 35 });
+    const result = await call(admin, 'POST', '/messages/bulk', { ids: [message, another.id], action: 'delete' });
+    assert.deepEqual(result.ids, [message]);
+    assert.deepEqual(await usage(box), { count: 1, bytes: 13 });
+    assert.deepEqual(await usage(), { count: 2, bytes: 26 });
+    process.env.INBOUND_SITE_MB = '1';
+    await assert.rejects(store('byte-full', other, 1024 * 1024 - 28), full);
+    await deleteInbound([another.id, another.id], { mailboxId: other });
+    await deleteInbound([results[winner].value.id], { mailboxId: box });
+    assert.deepEqual(await usage(), { count: 0, bytes: 0 });
+    assert.equal((await one('SELECT count(*)::int AS n FROM attachments')).n, 0);
+    // Different mailboxes compete for the last global slot. A losing insert
+    // must not leave mail, attachment rows or a charge behind.
+    process.env.INBOUND_SITE_MESSAGES = '1';
+    const last = await Promise.allSettled([store('last-a'), store('last-b', other)]);
+    assert.equal(last.filter(item => item.status === 'fulfilled').length, 1);
+    assert.equal(last.find(item => item.status === 'rejected').reason.code, full.code);
+    assert.deepEqual(await usage(), { count: 1, bytes: 13 });
+    assert.equal((await one('SELECT count(*)::int AS n FROM messages')).n, 1);
+    assert.equal((await one('SELECT count(*)::int AS n FROM attachments')).n, 1);
+    console.log('Inbound storage backfill, concurrent limits, duplicate handling and scoped refunds passed');
+  } finally {
+    env.forEach((key, index) => {
+      if (previous[index] === undefined) delete process.env[key];
+      else process.env[key] = previous[index];
+    });
+  }
+}
+
+async function verifyDelivery({ db, one, box, address, call, admin }) {
+  const { mock } = await import('node:test');
+  const { default: dns } = await import('node:dns/promises');
+  const { default: nodemailer } = await import('nodemailer');
+  const { runOutboundOnce } = await import('../src/mail/queue.js');
+  const { RESTORE_REVOKE_SQL } = await import('../src/backup/service.js');
+  const { id: sent } = await one(`INSERT INTO sent_messages(mailbox_id,from_address,to_addresses,subject,text_body)
+    VALUES($1,$2,'["fixture@example.net"]','Fixture','Body') RETURNING id`, [box, address]);
+  const { id: queue } = await one('INSERT INTO outbound_queue(sent_message_id) VALUES($1) RETURNING id', [sent]);
+  const state = () => one(`SELECT q.status AS job,s.status AS mail FROM outbound_queue q JOIN sent_messages s ON s.id=q.sent_message_id WHERE q.id=$1`, [queue]);
+  const review = { job: 'uncertain', mail: 'uncertain' };
+  await db('ALTER TABLE outbound_delivered_recipients ADD CONSTRAINT reject_checkpoint CHECK (false) NOT VALID');
+  let deliveries = 0;
+  let beforeAck;
+  mock.method(dns, 'resolveMx', async () => [{ exchange: 'example.net', priority: 1 }]);
+  mock.method(dns, 'lookup', async () => [{ address: '93.184.216.34', family: 4 }]);
+  mock.method(nodemailer, 'createTransport', options => ({ async sendMail() {
+    if (options.streamTransport) return { message: Buffer.from('fixture') };
+    deliveries++;
+    await beforeAck?.();
+    return { accepted: ['fixture@example.net'] };
+  } }));
+  try {
+    await runOutboundOnce();
+    await runOutboundOnce();
+    assert.equal(deliveries, 1);
+    assert.deepEqual(await state(), review);
+    const resolve = outcome => call(admin, 'POST', `/queue/${queue}/resolve`, { outcome });
+    await assert.rejects(call(admin, 'POST', `/queue/${queue}/retry`), { status: 409 });
+    await resolve('retry');
+    assert.deepEqual(await state(), { job: 'queued', mail: 'queued' });
+    await assert.rejects(resolve('sent'), { status: 409 });
+    const stale = async () => {
+      await db("UPDATE outbound_queue SET status='sending',locked_at=now()-interval '20 minutes' WHERE id=$1", [queue]);
+      await runOutboundOnce();
+      assert.equal(deliveries, 1);
+      assert.deepEqual(await state(), review);
+    };
+    for (const outcome of ['sent', 'failed']) {
+      await stale();
+      await resolve(outcome);
+      assert.deepEqual(await state(), { job: outcome, mail: outcome });
+    }
+    await stale();
+    await db(RESTORE_REVOKE_SQL);
+    assert.deepEqual(await state(), { job: 'failed', mail: 'failed' });
+    // Simulate a delayed acknowledgement after another worker has retired
+    // the claim and an administrator has already resolved it.
+    await db("UPDATE outbound_queue SET status='queued',next_attempt_at=now() WHERE id=$1", [queue]);
+    beforeAck = async () => {
+      await db("UPDATE outbound_queue SET status='uncertain',locked_at=NULL WHERE id=$1", [queue]);
+      await resolve('sent');
+    };
+    await runOutboundOnce();
+    assert.equal(deliveries, 2);
+    assert.deepEqual(await state(), { job: 'sent', mail: 'sent' });
+    console.log('SMTP checkpoint failure, stale claims, admin resolution and restore cancellation passed');
+  } finally { mock.restoreAll(); }
+}
+
 let started = false;
 try {
   const operationalRestoreSql = readOperationalRestoreSql();
@@ -385,9 +684,11 @@ try {
   started = true;
   const admin = sql => run('psql', ['-X', '-w', '-U', 'bootstrap', '-d', 'postgres', '-Atc', sql]).trim();
   assert.equal(admin('SHOW data_directory'), data);
+  assert.equal(admin('SHOW unix_socket_directories'), root);
   assert.equal(admin('SHOW listen_addresses'), '');
   admin('CREATE ROLE fixture LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE');
   admin('CREATE DATABASE fixture OWNER fixture');
+  admin('CREATE DATABASE application_fixture OWNER fixture');
   const fixturePool = database => new pg.Pool({ host: root, port: 5432, database, user: 'fixture', ssl: false,
     connectionTimeoutMillis: 5000, statement_timeout: 10000, allowExitOnIdle: true });
   const pool = fixturePool('fixture');
@@ -409,6 +710,7 @@ try {
   }
   finally { await outbound.end(); }
   console.log('Outbound and guest policy disposable PostgreSQL checks passed');
+  await verifyApplication(root);
 } finally {
   if (started || existsSync(join(data, 'postmaster.pid'))) run('pg_ctl', ['-D', data, '-m', 'fast', '-w', '-t', '25', 'stop']);
   rmSync(root, { recursive: true, force: true });

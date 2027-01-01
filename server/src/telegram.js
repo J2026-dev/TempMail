@@ -1,5 +1,6 @@
 import { withLiveAccess, currentRestoreGeneration } from './restore-guard.js';
 import { query, transaction } from './db.js';
+import { lockTelegramIssuance, revokeMailboxClients } from './mailbox-credentials.js';
 import { decryptSecret, escapeHtml, randomToken, hashAddressPassword, sha256 } from './security.js';
 import { getSetting, setSetting } from './settings.js';
 import { creationSettings, mailboxCreationPolicy } from './mailbox-creation.js';
@@ -304,9 +305,18 @@ function verifiedBotRevision(settings, token) {
 }
 
 const AI_REVISION_KEYS = ['ai_enabled', 'ai_base_url', 'ai_model', 'ai_api_key_enc', 'ai_system_prompt'];
+const AUTO_SUMMARY_REVISION_KEYS = [...AI_REVISION_KEYS, 'telegram_auto_summarize_long_mail'];
+
+function settingsRevision(settings, keys) {
+  return sha256(JSON.stringify(keys.map(key => settings?.[key] || null)));
+}
 
 function aiSettingsRevision(settings) {
-  return sha256(JSON.stringify(AI_REVISION_KEYS.map(key => settings?.[key] || null)));
+  return settingsRevision(settings, AI_REVISION_KEYS);
+}
+
+function autoSummaryRevision(settings) {
+  return settingsRevision(settings, AUTO_SUMMARY_REVISION_KEYS);
 }
 
 export class TelegramService {
@@ -327,9 +337,14 @@ export class TelegramService {
     this.waitingImageForwards = [];
   }
 
-  async tokenFromDb() {
-    if (!(await getSetting('telegram_enabled', false))) return '';
-    return decryptSecret(await getSetting('telegram_token_enc', ''));
+  async pollingConfig() {
+    const { rows: [row] } = await query(
+      `SELECT jsonb_object_agg(key,jsonb_build_array(value,updated_at::text)) AS settings
+         FROM settings WHERE key IN ('telegram_enabled','telegram_token_enc')`
+    );
+    const settings = row?.settings;
+    const token = settings?.telegram_enabled?.[0] === true ? decryptSecret(settings.telegram_token_enc?.[0] || '') : '';
+    return { token, revision: verifiedBotRevision(settings, token) };
   }
 
   async api(method, payload = {}, token = this.token) {
@@ -433,7 +448,8 @@ export class TelegramService {
                  FROM telegram_links l WHERE l.mailbox_id=m.id AND l.verified_binding AND l.notify_enabled=true) AS links,
               (SELECT jsonb_object_agg(key, jsonb_build_array(value, updated_at::text)) FROM settings
                 WHERE key IN ('telegram_enabled', 'telegram_token_enc', 'telegram_global_chat_id',
-                              'telegram_forward_remote_images', 'telegram_auto_summarize_long_mail', 'ai_enabled')) AS settings
+                              'telegram_forward_remote_images', 'telegram_auto_summarize_long_mail',
+                               'ai_enabled', 'ai_base_url', 'ai_model', 'ai_api_key_enc', 'ai_system_prompt')) AS settings
          FROM mailboxes m JOIN domains d ON d.id=m.domain_id
         WHERE m.id=$1 AND NOT m.disabled AND m.deleted_at IS NULL AND d.status='active'
           AND (m.expires_at IS NULL OR m.expires_at>now())`, [mailboxId]
@@ -450,13 +466,13 @@ export class TelegramService {
       const chatId = String(globalChat);
       targets.set(chatId, { ...targets.get(chatId), chatId, global: globalUpdatedAt });
     }
-    return { token, botRevision, aiRevision: aiSettingsRevision(settings), targets, remote: settings.telegram_forward_remote_images?.[0] === true,
+    return { token, botRevision, summaryRevision: autoSummaryRevision(settings), targets, remote: settings.telegram_forward_remote_images?.[0] === true,
       summarize: settings.telegram_auto_summarize_long_mail?.[0] === true && settings.ai_enabled?.[0] === true };
   }
 
   async autoSummaryAuthorized(mailboxId, initial) {
     const current = await this.currentNotificationTargets(mailboxId);
-    if (!current || current.botRevision !== initial.botRevision || current.aiRevision !== initial.aiRevision) return false;
+    if (!current || current.botRevision !== initial.botRevision || current.summaryRevision !== initial.summaryRevision || !current.summarize) return false;
     return [...initial.targets.values()].some(target => matchingNotificationTarget(current, initial.botRevision, target));
   }
 
@@ -512,14 +528,19 @@ export class TelegramService {
     let text = await prepareTelegramMailNotification(mail, { summarize });
     const currentAfterPrepare = await this.currentNotificationTargets(item.mailboxId);
     if (!currentAfterPrepare || currentAfterPrepare.botRevision !== initial.botRevision) return;
-    if (usedAiSummary && currentAfterPrepare.aiRevision !== initial.aiRevision) {
+    if (usedAiSummary && (currentAfterPrepare.summaryRevision !== initial.summaryRevision || !currentAfterPrepare.summarize)) {
       text = formatTelegramMailNotification(mail, cleanTelegramForwardText(mailBodyForTelegram(mail))).text;
+      usedAiSummary = false;
     }
     const sent = [];
     for (const target of initial.targets.values()) {
       try {
         const current = await this.currentNotificationTargets(item.mailboxId);
         if (current?.botRevision !== initial.botRevision) break;
+        if (usedAiSummary && (current.summaryRevision !== initial.summaryRevision || !current.summarize)) {
+          text = formatTelegramMailNotification(mail, cleanTelegramForwardText(mailBodyForTelegram(mail))).text;
+          usedAiSummary = false;
+        }
         const matched = matchingNotificationTarget(current, initial.botRevision, target);
         if (!matched) continue;
         const result = await this.sendNotificationText(current.token, matched.chatId, text);
@@ -595,7 +616,7 @@ export class TelegramService {
     return this.commandAttempts.allow(key, limit, windowMs, now);
   }
 
-  async handleUpdate(update) {
+  async handleUpdate(update, botRevision = null) {
     const message = update.message || update.edited_message;
     if (!message?.text || !message.chat?.id) return;
     const chatId = String(message.chat.id);
@@ -654,7 +675,7 @@ export class TelegramService {
       this.activeManualSummaries++;
       // The polling lease ends as soon as this update returns. Give detached
       // work its own lease and reject it if a restore ran before admission.
-      void withLiveAccess(() => this.handleAi(chatId, userId, args, replyText, { token, announce: true }), { expectedGeneration })
+      void withLiveAccess(() => this.handleAi(chatId, userId, args, replyText, { token, botRevision, announce: true }), { expectedGeneration })
         .catch(() => console.warn('[telegram] 手动摘要任务未完成'))
         .finally(() => { this.activeManualSummaries--; });
       return;
@@ -675,12 +696,17 @@ export class TelegramService {
     if (String(chatId) !== String(userId)) return this.send(chatId, '为保护绑定码，请在 Bot 私聊中绑定。');
     if (!this.allowCommand(`bind:${userId}`, 8, 10 * 60_000)) return this.send(chatId, '绑定尝试过于频繁，请稍后再试。');
     const mailbox = await transaction(async (client) => {
+      await lockTelegramIssuance(client);
+      const normalized = code.trim().toUpperCase();
+      const { rows: [locked] } = await client.query(
+        'SELECT id FROM mailboxes WHERE id=(SELECT mailbox_id FROM telegram_bind_codes WHERE code=$1) FOR UPDATE', [normalized]);
+      if (!locked) return null;
       const { rows } = await client.query(
         `SELECT c.code,c.mailbox_id,c.created_by,m.address
            FROM telegram_bind_codes c
            JOIN mailboxes m ON m.id=c.mailbox_id
            JOIN domains d ON d.id=m.domain_id
-          WHERE c.code=$1 AND c.used_at IS NULL AND c.expires_at>now()
+          WHERE c.code=$1 AND m.id=$2 AND c.used_at IS NULL AND c.expires_at>now()
             AND (c.created_by IS NULL OR EXISTS (
               SELECT 1 FROM users u LEFT JOIN mailbox_members mm ON mm.user_id=u.id AND mm.mailbox_id=m.id
                WHERE u.id=c.created_by AND u.status='active'
@@ -688,8 +714,8 @@ export class TelegramService {
             ))
             AND m.deleted_at IS NULL AND m.disabled=false
             AND (m.expires_at IS NULL OR m.expires_at>now()) AND d.status='active'
-          FOR UPDATE OF m,c`,
-        [code.trim().toUpperCase()]
+          FOR UPDATE OF c`,
+        [normalized, locked.id]
       );
       if (!rows[0]) return null;
       await this.linkMailbox(userId, username, rows[0].mailbox_id, client, rows[0].created_by);
@@ -939,7 +965,7 @@ export class TelegramService {
     return { mailbox: { id: message.mailbox_id, address: message.address }, message };
   }
 
-  async handleAi(chatId, userId, args, replyText = '', { token = this.token, announce = false } = {}) {
+  async handleAi(chatId, userId, args, replyText = '', { token = this.token, botRevision = null, announce = false } = {}) {
     const tokens = String(args || '').trim().split(/\s+/).filter(Boolean);
     const directReference = tokens[0]?.match(/^(?:mail|id):([a-f0-9]{8,36})$/i)?.[1]?.toLowerCase() || '';
     const reference = directReference || this.replyMailReference(replyText);
@@ -973,7 +999,7 @@ export class TelegramService {
     }
 
     const initial = await this.manualAiSnapshot(chatId, userId, mailbox.id, messageId, token);
-    if (!initial) return;
+    if (!initial || (botRevision && botRevision !== initial.botRevision)) return;
     const message = initial.message;
     if (announce && !await this.sendManualAiText(initial, '正在处理摘要请求，请稍候。')) return;
 
@@ -1032,6 +1058,7 @@ export class TelegramService {
     // straight into LIKE would let "%" or "_" match unintended rows.
     const idKey = /^[0-9a-f]{8}$/i.test(key) ? key : null;
     const result = await transaction(async (client) => {
+      await lockTelegramIssuance(client);
       const mailboxMatch = await client.query(
         `SELECT m.id,m.address,m.domain_id,d.status AS domain_status
            FROM mailboxes m JOIN domains d ON d.id=m.domain_id
@@ -1039,7 +1066,7 @@ export class TelegramService {
             AND m.created_by_type='telegram' AND m.created_by_id=$1 AND m.owner_user_id IS NULL
             AND m.deleted_at IS NOT NULL AND m.deleted_at > now() - interval '30 days'
             AND (lower(m.address)=lower($2) OR ($3::text IS NOT NULL AND (m.id::text=$3 OR left(m.id::text,8)=$3)))
-          ORDER BY m.deleted_at DESC LIMIT 1`,
+          ORDER BY m.deleted_at DESC LIMIT 1 FOR UPDATE OF m`,
         [userId, key, idKey]
       );
       if (mailboxMatch.rows[0]) {
@@ -1058,16 +1085,29 @@ export class TelegramService {
         await this.linkMailbox(userId, username, mailbox.id, client);
         return restored.rows[0];
       }
-      const linkMatch = await client.query(
-        `SELECT t.id,t.mailbox_id,t.created_by,t.address,m.deleted_at,m.disabled,m.expires_at,d.status AS domain_status
-           FROM telegram_link_trash t JOIN mailboxes m ON m.id=t.mailbox_id
-           LEFT JOIN domains d ON d.id=m.domain_id
+      // Lock only the mailbox first. After any wait, re-read the exact grant
+      // and its issuer in a fresh READ COMMITTED snapshot before restoring it.
+      const { rows: [candidate] } = await client.query(
+        `SELECT t.id,m.id AS mailbox_id FROM telegram_link_trash t JOIN mailboxes m ON m.id=t.mailbox_id
           WHERE t.telegram_user_id=$1 AND t.verified_binding AND t.restored_at IS NULL AND t.restore_until > now()
-            AND (lower(t.address)=lower($2) OR ($3::text IS NOT NULL AND (t.id::text=$3 OR left(t.id::text,8)=$3)))
-          ORDER BY t.deleted_at DESC LIMIT 1 FOR UPDATE OF m,t`,
+            AND (lower(t.address)=lower($2) OR ($3::text IS NOT NULL AND left(t.id::text,8)=$3))
+          ORDER BY t.deleted_at DESC LIMIT 1 FOR UPDATE OF m`,
         [userId, key, idKey]
       );
-      const item = linkMatch.rows[0];
+      if (!candidate) throw new Error('没有找到可恢复的邮箱或失效绑定');
+      const { rows: [item] } = await client.query(
+        `SELECT t.id,t.mailbox_id,t.created_by,t.address,m.deleted_at,m.disabled,m.expires_at,d.status AS domain_status
+           FROM telegram_link_trash t JOIN mailboxes m ON m.id=t.mailbox_id
+           JOIN domains d ON d.id=m.domain_id
+          WHERE t.id=$1 AND t.mailbox_id=$2 AND t.telegram_user_id=$3 AND t.verified_binding
+            AND t.restored_at IS NULL AND t.restore_until > clock_timestamp()
+            AND (t.created_by IS NULL OR EXISTS (
+              SELECT 1 FROM users u LEFT JOIN mailbox_members mm ON mm.user_id=u.id AND mm.mailbox_id=m.id
+               WHERE u.id=t.created_by AND u.status='active'
+                 AND (u.role='admin' OR m.owner_user_id=u.id OR mm.permission='manage')
+            )) FOR UPDATE OF t`,
+        [candidate.id, candidate.mailbox_id, userId]
+      );
       if (!item) throw new Error('没有找到可恢复的邮箱或失效绑定');
       if (!item.mailbox_id || item.deleted_at || item.disabled || (item.expires_at && new Date(item.expires_at) <= new Date()) || item.domain_status !== 'active') {
         throw new Error('该绑定对应的邮箱仍然失效，请先在网页或管理后台恢复邮箱');
@@ -1097,20 +1137,19 @@ export class TelegramService {
       );
       if (!rows[0]) throw new Error('邮箱状态已变化，请稍后重试');
       await client.query('UPDATE domains SET catch_all_mailbox_id=NULL,updated_at=now() WHERE catch_all_mailbox_id=$1', [mailbox.id]);
-      await client.query('DELETE FROM sessions WHERE mailbox_id=$1', [mailbox.id]);
-      await client.query('UPDATE api_keys SET revoked_at=now() WHERE mailbox_id=$1 AND revoked_at IS NULL', [mailbox.id]);
-      await client.query('DELETE FROM telegram_links WHERE telegram_user_id=$1 AND mailbox_id=$2', [userId, mailbox.id]);
+      await revokeMailboxClients(client, mailbox.id);
     });
     return this.send(chatId, `邮箱已移入回收站：<code>${escapeHtml(mailbox.address)}</code>\n30 天内可发送 /restore ${escapeHtml(mailbox.address)} 恢复。`);
   }
 
   async handleCleanInvalidAddress(chatId, userId) {
     const cleaned = await transaction(async (client) => {
+      await lockTelegramIssuance(client);
       const { rows } = await client.query(
         `SELECT l.id,l.created_by,l.telegram_username,l.mailbox_id,m.address,m.deleted_at,m.disabled,m.expires_at,d.status AS domain_status
            FROM telegram_links l JOIN mailboxes m ON m.id=l.mailbox_id JOIN domains d ON d.id=m.domain_id
           WHERE l.telegram_user_id=$1 AND l.verified_binding
-          ORDER BY l.updated_at DESC FOR UPDATE OF m,l`,
+          ORDER BY m.id FOR UPDATE OF m,l`,
         [userId]
       );
       const invalid = rows.filter((row) => row.deleted_at || row.disabled || (row.expires_at && new Date(row.expires_at) <= new Date()) || row.domain_status !== 'active');
@@ -1242,7 +1281,7 @@ export class TelegramService {
     if (this.busy) return;
     this.busy = true;
     try {
-      const token = await this.tokenFromDb();
+      const { token, revision } = await this.pollingConfig();
       if (token !== this.token) {
         this.token = token;
         this.offset = 0;
@@ -1251,19 +1290,28 @@ export class TelegramService {
         this.commandsSynced = false;
         this.nextMenuSync = 0;
       }
-      if (!token) return;
+      if (!token || !revision) return;
       if (!this.commandsSynced && Date.now() >= this.nextMenuSync) {
         this.nextMenuSync = Date.now() + 120_000;
         void this.syncCommandMenu(token);
       }
       const updates = await this.api('getUpdates', { offset: this.offset, timeout: 20, allowed_updates: ['message', 'edited_message'] });
       this.pollingState = 'receiving';
+      let stale = false;
       for (const update of updates) {
         // Claim before executing side effects. A crash may drop this update,
         // but does not replay a completed send/delete on the next boot.
         const claimed = await this.claimUpdate(token, update.update_id);
         this.offset = update.update_id + 1;
-        if (claimed) await this.handleUpdate(update).catch((error) => console.warn('[telegram] 命令失败', error.message));
+        // Consume stale updates too: a later re-enable of this same bot must
+        // not replay a batch received under a revoked configuration.
+        if (!claimed || stale) continue;
+        if ((await this.pollingConfig()).revision !== revision) {
+          this.pollingState = 'waiting';
+          stale = true;
+          continue;
+        }
+        await this.handleUpdate(update, revision).catch((error) => console.warn('[telegram] 命令失败', error.message));
       }
     } catch (error) {
       const state = ['webhook_active', 'polling_conflict', 'token_invalid'].includes(error.code) ? error.code : 'unavailable';

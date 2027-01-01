@@ -113,6 +113,27 @@ export function splitAcceptedRecipients(pending, accepted) {
   return { accepted: pending.filter((email) => addresses.has(email)), remaining: pending.filter((email) => !addresses.has(email)) };
 }
 
+export class OutboundCheckpointUncertainError extends Error {
+  constructor(recipients, cause) {
+    super('收件方已接受邮件，但投递检查点写入失败', { cause });
+    this.name = 'OutboundCheckpointUncertainError';
+    this.code = 'outbound_checkpoint_uncertain';
+    this.acceptedRecipients = [...new Set(recipients || [])];
+  }
+}
+
+async function persistAcceptedRecipients(callback, recipients) {
+  if (!callback || !recipients.length) return;
+  try {
+    await callback(recipients);
+  } catch (error) {
+    // SMTP has already accepted these recipients. Retrying the whole queue
+    // entry would be an unsafe duplicate, so surface an explicit manual-review
+    // state instead of converting the checkpoint failure into a retry.
+    throw new OutboundCheckpointUncertainError(recipients, error);
+  }
+}
+
 async function notifyDomain(callback, domain, value) {
   if (!callback) return;
   try {
@@ -153,9 +174,10 @@ export async function deliverMessage({
   const failures = [];
   if (localRecipients.length && !skipDomains.has('__local__')) {
     try {
-      await deliverLocal(sent, localRecipients, raw, onRecipientsDelivered);
+      await deliverLocal(sent, localRecipients, raw, (accepted) => persistAcceptedRecipients(onRecipientsDelivered, accepted));
       await notifyDomain(onDomainDelivered, '__local__', { local: true, recipients: localRecipients });
     } catch (error) {
+      if (error.code === 'outbound_checkpoint_uncertain') throw error;
       await notifyDomain(onDomainFailed, '__local__', error);
       failures.push(`本地投递: ${error.message}`);
     }
@@ -202,7 +224,7 @@ export async function deliverMessage({
         pending = remaining;
         if (accepted.length) {
           // Do not fall through to another MX if saving the checkpoint fails.
-          await onRecipientsDelivered?.(accepted);
+          await persistAcceptedRecipients(onRecipientsDelivered, accepted);
           delivered.push({ host: target.host, address: target.address, recipients: accepted, response: info.response, messageId: info.messageId });
         }
         if (!pending.length) {
@@ -213,6 +235,7 @@ export async function deliverMessage({
       }
       if (pending.length) throw new Error(`${recipientDomain}: ${lastError?.message || '没有可用的 MX'}`);
     } catch (error) {
+      if (error.code === 'outbound_checkpoint_uncertain') throw error;
       await notifyDomain(onDomainFailed, recipientDomain, error);
       failures.push(error.message);
     }

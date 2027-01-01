@@ -65,6 +65,7 @@ test('D1 export imports only addresses and history; gzip MIME and both sendbox J
     async query(sql, args) {
       operations.push(sql);
       if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql) || sql.includes('FOR UPDATE')) return {};
+      if (sql.includes('inbound_storage')) return { rows: [] };
       if (sql.includes('INSERT INTO messages')) {
         const key = `${args[1]}:${args[2]}`;
         if (inbox.has(key)) return { rows: [] };

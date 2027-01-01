@@ -122,7 +122,7 @@ const emptyCopy = computed(() => {
 });
 
 function statusLabel(status) {
-  return ({ queued: '排队中', sending: '投递中', sent: '已发出', failed: '失败', retry: '等待重试', draft: '草稿' })[status] || status || '未知';
+  return ({ queued: '排队中', sending: '投递中', sent: '已发出', failed: '失败', uncertain: '待管理员核对', retry: '等待重试', draft: '草稿' })[status] || status || '未知';
 }
 function listTime(value) {
   if (!value) return '';
@@ -702,7 +702,7 @@ onBeforeUnmount(() => {
               <button class="btn primary sm" type="button" @click="openReply"><Reply :size="17" />回复</button>
               <button class="btn sm" type="button" @click="openForward"><Forward :size="17" />转发</button>
             </template>
-            <button v-else-if="canSend && selectedKind === 'sent' && selected.status !== 'draft'" class="btn sm" type="button" :disabled="busy === 'resend'" @click="resend"><RefreshCw :size="15" />再次发送</button>
+            <button v-else-if="canSend && selectedKind === 'sent' && !['draft', 'uncertain'].includes(selected.status)" class="btn sm" type="button" :disabled="busy === 'resend'" @click="resend"><RefreshCw :size="15" />再次发送</button>
           </div>
           <button class="icon-button more-toggle" type="button" aria-label="更多邮件操作" :aria-expanded="moreOpen" aria-controls="reader-actions" @click="moreOpen = !moreOpen"><Ellipsis :size="21" /></button>
           <button v-if="moreOpen" class="more-dismiss" tabindex="-1" type="button" aria-label="收起邮件操作" @click="moreOpen = false"></button>

@@ -1,6 +1,7 @@
 import { effectiveMessageBytes, SMTP_HARD_BYTES, assertMimeSize } from './limits.js';
 import { withLiveAccess } from '../restore-guard.js';
 import fs from 'node:fs';
+import { createPrivateKey, X509Certificate } from 'node:crypto';
 import { SMTPServer } from 'smtp-server';
 import { config } from '../config.js';
 import { deliverReceivedMail, resolveMailbox } from './parser.js';
@@ -23,20 +24,77 @@ export function readStream(stream, limit = MAX_BYTES) {
     if (stream.destroyed || stream.readableEnded) return reject(new Error('SMTP 接收连接已关闭'));
     const chunks = [];
     let size = 0;
-    stream.on('data', (chunk) => {
+    let settled = false;
+    let deadline;
+    let progressTimer;
+    let lastSize = 0;
+    const failTimeout = () => {
+      if (settled) return;
+      const error = Object.assign(new Error('SMTP DATA 接收超时'), { responseCode: 421 });
+      settled = true;
+      cleanup();
+      stream.destroy();
+      reject(error);
+    };
+    const armIdleTimeout = (milliseconds) => {
+      clearTimeout(deadline);
+      deadline = setTimeout(failTimeout, milliseconds);
+      deadline.unref?.();
+    };
+    const cleanup = () => {
+      clearTimeout(deadline);
+      clearInterval(progressTimer);
+      stream.off('data', onData);
+      stream.off('end', onEnd);
+      stream.off('error', onError);
+      stream.off('close', onClose);
+    };
+    const onData = (chunk) => {
+      if (settled) return;
       size += chunk.length;
       if (size <= limit) chunks.push(chunk);
       else chunks.length = 0;
-    });
-    stream.on('end', () => size > limit || stream.sizeExceeded
-      ? reject(Object.assign(new Error('邮件超过接收大小限制'), { responseCode: 552 }))
-      : resolve(Buffer.concat(chunks, size)));
-    stream.on('error', reject);
-    stream.on('close', () => { if (!stream.readableEnded) reject(new Error('SMTP 接收连接已关闭')); });
+      // A peer may not hold a DATA slot indefinitely by dribbling bytes. The
+      // overall SMTP deadline remains enforced by the caller as well.
+      armIdleTimeout(15_000);
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      size > limit || stream.sizeExceeded
+        ? reject(Object.assign(new Error('邮件超过接收大小限制'), { responseCode: 552 }))
+        : resolve(Buffer.concat(chunks, size));
+    };
+    const onError = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('SMTP 接收连接已关闭'));
+    };
+    stream.on('data', onData);
+    stream.once('end', onEnd);
+    stream.once('error', onError);
+    stream.once('close', onClose);
+    armIdleTimeout(30_000);
+    // Also bound non-idle, very slow transfers. Finished short messages never
+    // reach the first checkpoint and normal transfers keep the 120s deadline.
+    progressTimer = setInterval(() => {
+      if (size - lastSize < 16 * 1024) return failTimeout();
+      lastSize = size;
+    }, 30_000);
+    progressTimer.unref?.();
   });
 }
 
 export function createSmtpServer({ access = withLiveAccess } = {}) {
+  let staleCertificate = false;
   const options = {
     name: config.smtpHostname || (config.mailDomain ? `mail.${config.mailDomain}` : config.defaultDomain) || 'tempmail.local',
     banner: config.smtpBanner,
@@ -50,6 +108,7 @@ export function createSmtpServer({ access = withLiveAccess } = {}) {
     hideSTARTTLS: true,
     minVersion: 'TLSv1.2',
     onConnect(session, callback) {
+      if (staleCertificate) return callback(Object.assign(new Error('SMTP TLS 证书正在更新'), { responseCode: 421 }));
       const ip = connectionIp(session);
       const count = ipConnections.get(ip) || 0;
       if (count >= MAX_CLIENTS_PER_IP) {
@@ -76,7 +135,8 @@ export function createSmtpServer({ access = withLiveAccess } = {}) {
     onData(stream, session, callback) {
       const ip = connectionIp(session);
       const active = dataPerIp.get(ip) || 0;
-      if (activeMessages >= MAX_ACTIVE_MESSAGES || active >= 2) {
+      if (activeMessages >= MAX_ACTIVE_MESSAGES || active >= 2
+          || (active > 0 && activeMessages === MAX_ACTIVE_MESSAGES - 1)) {
         stream.resume();
         return callback(Object.assign(new Error('SMTP 接收繁忙，请稍后重试'), { responseCode: 451 }));
       }
@@ -110,7 +170,11 @@ export function createSmtpServer({ access = withLiveAccess } = {}) {
           callback();
         })
         .catch((error) => {
-          stream.resume();
+          if (error.responseCode === 421) {
+            for (const connection of server.connections) {
+              if (connection.id === session.id) connection.close();
+            }
+          } else stream.resume();
           clearTimeout(deadline);
           console.error('[smtp] 接收失败', error.message);
           callback(Object.assign(error, { responseCode: error.responseCode || 451 }));
@@ -124,13 +188,25 @@ export function createSmtpServer({ access = withLiveAccess } = {}) {
     },
     onError(error) { console.error('[smtp]', error.message); }
   };
-  if (config.smtpTlsKeyPath && config.smtpTlsCertPath && fs.existsSync(config.smtpTlsKeyPath) && fs.existsSync(config.smtpTlsCertPath)) {
-    options.key = fs.readFileSync(config.smtpTlsKeyPath);
-    options.cert = fs.readFileSync(config.smtpTlsCertPath);
-    options.hideSTARTTLS = false;
-  } else {
-    options.disabledCommands.push('STARTTLS');
+  if (config.smtpTlsKeyPath && config.smtpTlsCertPath
+      && (fs.existsSync(config.smtpTlsKeyPath) || fs.existsSync(config.smtpTlsCertPath))) {
+    // A hostname change can precede ACME issuance. Do not serve the old pair
+    // or silently downgrade connections while the TLS watcher waits for it.
+    try {
+      const key = fs.readFileSync(config.smtpTlsKeyPath);
+      const cert = fs.readFileSync(config.smtpTlsCertPath);
+      const leaf = new X509Certificate(cert);
+      if (!leaf.checkPrivateKey(createPrivateKey(key)) || (config.smtpHostname && !leaf.checkHost(config.smtpHostname))
+          || Date.now() < Date.parse(leaf.validFrom) || Date.now() >= Date.parse(leaf.validTo)) {
+        throw new Error('Invalid SMTP certificate');
+      }
+      Object.assign(options, { key, cert, hideSTARTTLS: false });
+    } catch {
+      staleCertificate = true;
+      console.warn('[smtp] TLS 证书与当前主机或密钥不匹配，等待同步');
+    }
   }
+  if (options.hideSTARTTLS) options.disabledCommands.push('STARTTLS');
   const server = new SMTPServer(options);
   return server;
 }

@@ -2,7 +2,7 @@ import express from 'express';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { query, transaction } from '../db.js';
-import { asyncRoute, sendData, ApiError, boundRequestBody } from '../http.js';
+import { asyncRoute, sendData, ApiError, createUploadBudget } from '../http.js';
 import { getSetting } from '../settings.js';
 import { agentAuth, requireScope } from '../middleware/agent-auth.js';
 import { reserveOutbound } from '../mail/enqueue.js';
@@ -28,15 +28,9 @@ export function decodeBase64Attachment(value) {
   return data;
 }
 const sendJson = express.json({ limit: Math.ceil(maxAttachmentBytes * 4 / 3) + 2 * 1024 * 1024, inflate: false });
-let activeAgentSends = 0;
+const agentSends = createUploadBudget(4);
 function limitAgentSends(req, res, next) {
-  if (activeAgentSends >= 4) return next(new ApiError(429, 'Agent 发信请求过多，请稍后重试', 'upload_busy'));
-  activeAgentSends++;
-  boundRequestBody(req, res);
-  let released = false;
-  const release = () => { if (!released) { released = true; activeAgentSends--; } };
-  res.once('finish', release);
-  res.once('close', release);
+  agentSends.acquire(req, res, req.apiKey.userId || req.apiKey.id);
   next();
 }
 router.use(agentAuth);

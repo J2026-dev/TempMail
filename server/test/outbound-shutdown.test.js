@@ -18,6 +18,8 @@ test('outbound shutdown drains delivery checkpoints and claims no additional mai
   let claims = 0;
   const query = async (sql, values = []) => {
     operations.push({ sql, values });
+    if (sql.includes('RETURNING locked_at::text')) return { rows: [{ stamp: 'fixture-claim' }] };
+    if (sql.startsWith('SELECT 1 FROM outbound_queue')) return { rows: [{}] };
     if (sql.includes('outbound_queue_paused')) return { rows: [{ value: false }] };
     if (sql.includes('SELECT q.* FROM outbound_queue')) {
       claims++;

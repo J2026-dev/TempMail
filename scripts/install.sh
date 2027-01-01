@@ -380,8 +380,13 @@ ADMIN_IP_ALLOWLIST=
 SESSION_TTL_HOURS=168
 MAX_UPLOAD_MB=30
 MAX_RESTORE_MB=2048
+BACKUP_PROCESS_TIMEOUT_MS=3600000
 MAX_MIGRATION_MB=256
 SMTP_MAX_MESSAGE_MB=25
+INBOUND_MAILBOX_MB=1024
+INBOUND_MAILBOX_MESSAGES=50000
+INBOUND_SITE_MB=10240
+INBOUND_SITE_MESSAGES=500000
 SMTP_TLS_KEY_PATH=/run/tempmail-tls/tls.key
 SMTP_TLS_CERT_PATH=/run/tempmail-tls/tls.crt
 LOG_LEVEL=info
@@ -459,8 +464,7 @@ ENV
 
   if [[ "$cert_state" == "HTTPS 已验证" ]]; then
     for attempt in $(seq 1 24); do
-      if docker exec tempmail-app test -s /run/tempmail-tls/tls.crt \
-        && docker exec tempmail-app test -s /run/tempmail-tls/tls.key; then
+      if docker exec tempmail-tls-sync /bin/sh /opt/tempmail/tls-sync.sh --check "$SMTP_HOSTNAME"; then
         docker restart tempmail-app >/dev/null
         wait_healthy || exit $?
         if timeout 15 openssl s_client -starttls smtp -connect "127.0.0.1:25" \

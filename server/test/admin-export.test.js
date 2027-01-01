@@ -70,6 +70,7 @@ test('download and creation routes enforce authorization, CSRF, limits and scope
     calls.push({ sql, args });
     if (sql === 'BEGIN' || sql === 'ROLLBACK') { pendingUser = ''; return {}; }
     if (sql === 'COMMIT') { if (pendingUser) users.add(pendingUser); pendingUser = ''; return {}; }
+    if (sql === 'SELECT pg_advisory_xact_lock_shared(74198, 71202)') return {};
     if (sql.includes('SELECT id FROM mailboxes WHERE id=$1 FOR UPDATE')) return { rows: [{ id: boxId }] };
     if (sql.includes('FROM sessions s LEFT JOIN users')) return { rows: [{ id: accountId, user_id: accountId, role: 'admin', status: 'active' }] };
     if (sql.includes('LEFT JOIN mailbox_members')) return { rows: [{ id: boxId, domain_status: 'active', owner_user_id: accountId }] };
@@ -162,6 +163,9 @@ test('download and creation routes enforce authorization, CSRF, limits and scope
   assert.equal((await request(bindPath, { role: 'admin', body: {}, csrf: false })).status, 403);
   const bindResponse = await request(bindPath, { role: 'admin', body: {} });
   assert.equal(bindResponse.status, 200);
+  const issuance = calls.findIndex(({ sql }) => sql.includes('pg_advisory_xact_lock_shared'));
+  assert.ok(issuance >= 0);
+  assert.equal(calls[issuance + 1].sql, 'SELECT id FROM mailboxes WHERE id=$1 FOR UPDATE');
   assert.equal(bindResponse.headers.get('cache-control'), 'no-store');
   const { data: binding } = await bindResponse.json();
   assert.equal(binding.expiresIn, 600);

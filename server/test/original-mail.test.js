@@ -16,6 +16,7 @@ test('SMTP storage and EML export preserve 8-bit MIME including NUL; legacy text
     release() {},
     async query(sql, args) {
       if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql)) return {};
+      if (sql.includes('inbound_storage')) return { rows: [] };
       assert.match(sql, /INSERT INTO messages \(.*\braw_bytes\b/);
       assert.ok(Buffer.isBuffer(args[12]));
       assert.deepEqual(args[12], raw);

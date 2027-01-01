@@ -59,6 +59,9 @@ jobs:
           printf 'example.com\ninbox.example.net\n\n\nowner@example.net\ntest-only-password\n' \
             | script --quiet --return --command 'bash scripts/test-install.sh --interactive' /dev/null
 
+      - name: Test SMTP certificate synchronization
+        run: bash scripts/test-tls-sync.sh
+
       - name: Test update worker
         run: bash scripts/test-update.sh
 

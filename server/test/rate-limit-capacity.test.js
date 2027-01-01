@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { pool } from '../src/db.js';
+import { createIdentityLimiter } from '../src/rate-limit.js';
 import { clearRateLimitBuckets, rateLimit, rateLimitBucketCount } from '../src/http.js';
 import authRoutes from '../src/routes/auth.js';
 import { TelegramService } from '../src/telegram.js';
 
 const ACTION_RESERVE = 250;
-const BUSY_ACTION_CAPACITY = 7_250;
+const BUSY_ACTION_CAPACITY = 10_000 - 10 * ACTION_RESERVE;
 const address = (group, index = 0) => `2001:db8:${group}::${index.toString(16)}`;
 
 test.beforeEach(() => clearRateLimitBuckets());
@@ -69,7 +70,7 @@ test('shared capacity preserves active counts and leaves each other action its r
   assert.equal(run(busy, address(1, 1)), undefined);
 
   for (const action of [
-    'default', 'auth.login', 'auth.login.identity', 'auth.register',
+    'default', 'auth.login', 'auth.register',
     'mailboxes.claim.ip', 'mailboxes.claim.user', 'mailbox.invite',
     'mail.draft', 'mail-image', 'site.unlock', 'site.lock'
   ]) {
@@ -117,6 +118,32 @@ test('full reserved and shared pools admit new keys as their earliest slots expi
   assertRateLimited(run(long, address(1)));
   assertRateLimited(run(short, address(3)));
   assert.equal(rateLimitBucketCount(), BUSY_ACTION_CAPACITY + ACTION_RESERVE);
+});
+
+test('login identities have independent bounded counters and cannot fill the shared pool', t => {
+  const advance = useClock(t);
+  const identity = rateLimit({ action: 'auth.login.identity', windowMs: 100, limit: 30 });
+  const existing = address(4);
+  for (let i = 0; i < 30; i++) assert.equal(run(identity, existing), undefined);
+  admitKeys(identity, 5, 12_000);
+  assertRateLimited(run(identity, existing));
+  assert.equal(run(identity, address(6)), undefined);
+  assert.equal(rateLimitBucketCount(), 0);
+  assert.equal(run(rateLimit({ action: 'auth.login' }), address(6)), undefined);
+  advance(100);
+  assert.equal(run(identity, existing), undefined);
+});
+
+test('promotion from identity overflow preserves attempts and expiry even with one hash collision', () => {
+  const limiter = createIdentityLimiter(1);
+  const allow = (digest, now) => limiter.allow(digest, 3, 100, now);
+  assert.equal(allow('00000000', 0), true);
+  assert.equal(allow('11112222', 50), true);
+  assert.equal(allow('11112222', 55), true);
+  assert.equal(allow('11113333', 60), true);
+  assert.equal(allow('11112222', 100), true);
+  assert.equal(allow('11112222', 149), false);
+  assert.equal(allow('11112222', 150), true);
 });
 
 test('login charges the source before resolving the identity and still validates malformed input', async t => {

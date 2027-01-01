@@ -60,10 +60,9 @@ wait_healthy() {
 }
 
 wait_smtp_tls() {
-  local attempt
+  local host="$1" attempt
   for attempt in $(seq 1 40); do
-    if docker exec tempmail-app test -s /run/tempmail-tls/tls.crt \
-      && docker exec tempmail-app test -s /run/tempmail-tls/tls.key; then
+    if docker exec tempmail-tls-sync /bin/sh /opt/tempmail/tls-sync.sh --check "$host"; then
       return 0
     fi
     sleep 3
@@ -122,7 +121,7 @@ configure_domain() {
   set_env SMTP_HOSTNAME "$smtp"
 
   "${COMPOSE[@]}" up -d --no-deps --force-recreate tempmail-caddy tempmail-tls-sync
-  if wait_smtp_tls; then
+  if wait_smtp_tls "$smtp"; then
     log "SMTP TLS 证书已同步"
   else
     warn "尚未取得 $smtp 的证书；确认 DNS 生效后运行：$0 https"
@@ -632,4 +631,4 @@ main() {
   esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi

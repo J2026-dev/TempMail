@@ -19,6 +19,7 @@ function database(t, { duplicate = false, failBatch = 0 } = {}) {
       if (sql === 'BEGIN') { pending = []; return {}; }
       if (sql === 'COMMIT') { committed = pending; return {}; }
       if (sql === 'ROLLBACK') { pending = []; return {}; }
+      if (sql.includes('inbound_storage')) return { rows: [] };
       if (sql.startsWith('INSERT INTO messages')) {
         if (duplicate) return { rows: [] };
         pending.push({ kind: 'message', id: args[0], raw: args[12] });

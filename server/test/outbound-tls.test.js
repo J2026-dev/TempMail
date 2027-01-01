@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import dns from 'node:dns/promises';
 import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createSmtpServer } from '../src/mail/smtp.js';
 import nodemailer from 'nodemailer';
 import { SMTPServer } from 'smtp-server';
 import { pool } from '../src/db.js';
@@ -110,16 +114,48 @@ test('loopback: a server without STARTTLS gets no envelope and no delivery check
   assert.deepEqual(failed, ['example.org']);
 });
 
-test('loopback: requires both a trusted chain and the matching MX hostname', { timeout: 15000 }, async t => {
-  // Ephemeral key and certificate are only held in memory, and never logged.
+function fixtureCertificate() {
+  // Ephemeral fixture only; never log the key or certificate.
   const result = spawnSync('openssl', ['req', '-newkey', 'rsa:2048', '-x509', '-nodes', '-days', '1',
     '-subj', `/CN=${mx}`, '-addext', `subjectAltName=DNS:${mx}`, '-keyout', '-', '-out', '-'], { encoding: 'utf8', windowsHide: true });
-  if (result.error?.code === 'ENOENT') return t.skip('OpenSSL not installed');
+  if (result.error?.code === 'ENOENT') return null;
   assert.equal(result.status, 0, 'test certificate generation failed');
   const key = result.stdout.match(/-----BEGIN PRIVATE KEY-----[\s\S]+?-----END PRIVATE KEY-----/)?.[0];
   const cert = result.stdout.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/)?.[0];
   assert.ok(key && cert, 'missing test certificate');
-  const { sessions, hosts, trustFixture } = await loopback(t, { key, cert });
+  return { key, cert };
+}
+
+test('inbound SMTP pauses on an old certificate until the matching host is configured', async t => {
+  const pair = fixtureCertificate();
+  if (!pair) return t.skip('OpenSSL not installed');
+  const root = await mkdtemp(join(tmpdir(), 'tempmail-smtp-certificate-'));
+  const previous = { smtpTlsKeyPath: config.smtpTlsKeyPath, smtpTlsCertPath: config.smtpTlsCertPath, smtpHostname: config.smtpHostname };
+  t.after(async () => {
+    Object.assign(config, previous);
+    await rm(root, { recursive: true, force: true });
+  });
+  config.smtpTlsKeyPath = join(root, 'tls.key');
+  config.smtpTlsCertPath = join(root, 'tls.crt');
+  await writeFile(config.smtpTlsKeyPath, pair.key, { mode: 0o600 });
+  const partial = createSmtpServer({ access: () => assert.fail('A half-published pair must not enable plaintext') });
+  assert.equal((await new Promise(resolve => partial.onConnect({ remoteAddress: '192.0.2.1' }, resolve))).responseCode, 421);
+  await writeFile(config.smtpTlsCertPath, pair.cert, { mode: 0o600 });
+  config.smtpHostname = 'other.example.org';
+  const old = createSmtpServer({ access: () => assert.fail('Stale TLS must not enter the mail handler') });
+  assert.equal(old.options.hideSTARTTLS, true);
+  const result = await new Promise(resolve => old.onConnect({ remoteAddress: '192.0.2.1' }, resolve));
+  assert.equal(result.responseCode, 421);
+  config.smtpHostname = mx;
+  const current = createSmtpServer();
+  assert.equal(current.options.hideSTARTTLS, false);
+  assert.equal(current.options.disabledCommands.includes('STARTTLS'), false);
+});
+
+test('loopback: requires both a trusted chain and the matching MX hostname', { timeout: 15000 }, async t => {
+  const pair = fixtureCertificate();
+  if (!pair) return t.skip('OpenSSL not installed');
+  const { sessions, hosts, trustFixture } = await loopback(t, pair);
   await assert.rejects(deliverMessage({ sent }));
   assert.deepEqual(sessions, []);
   trustFixture();

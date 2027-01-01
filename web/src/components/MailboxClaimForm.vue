@@ -37,7 +37,7 @@ async function claim() {
 
 <template>
   <form class="claim-mailbox-form" @submit.prevent="claim">
-    <p class="muted small">输入尚未绑定账户的邮箱地址及邮箱密码。绑定不会改变邮箱有效期或已有邮件。</p>
+    <p class="muted small">输入尚未绑定账户的邮箱地址及邮箱密码。绑定不会更换邮箱密码或撤销已有授权。如需独占，请在绑定后重置邮箱密码。</p>
     <div class="claim-mailbox-fields">
       <label class="field">
         <span>邮箱地址</span>

@@ -29,6 +29,10 @@ const MAX_MANIFEST_BYTES = 64 * 1024;
 // One budget per remote workflow, not one fresh allowance per file/request.
 const WEBDAV_OPERATION_MS = 300_000;
 const WEBDAV_CLEANUP_MS = 15_000;
+export const BACKUP_PROCESS_TIMEOUT_MS = Math.max(
+  60_000,
+  Math.min(Number.parseInt(process.env.BACKUP_PROCESS_TIMEOUT_MS, 10) || 60 * 60_000, 3 * 60 * 60_000)
+);
 export const MAX_RESTORE_BYTES = Math.max(1, Math.min(16384, Number.parseInt(process.env.MAX_RESTORE_MB, 10) || 2048)) * 1024 * 1024;
 const BACKUP_NAME = /^tempmail-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z(?:-[a-f0-9]{16})?\.tmbackup$/;
 let schedulerTimer;
@@ -67,18 +71,54 @@ export function safeBackupName(filename) {
   return name;
 }
 
-function spawnProcess(command, args, env) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 60 * 60 * 1000, killSignal: 'SIGKILL' });
-    child.stdout.resume(); // psql emits command status for each statement; never block on stdout.
-    let stderr = '';
-    child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString();
-      if (stderr.length > 12000) stderr = stderr.slice(-12000);
-    });
-    child.on('error', reject);
-    child.on('close', (code) => code === 0 ? resolve() : reject(new Error(`${command} 退出码 ${code}: ${stderr.trim()}`)));
+function killChild(child) {
+  if (!child || child.killed) return;
+  if (process.platform !== 'win32' && child.pid) {
+    try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+  }
+  try { child.kill('SIGKILL'); } catch {}
+}
+
+function launchProcess(command, args, env, stdio = ['ignore', 'pipe', 'pipe']) {
+  const child = spawn(command, args, {
+    env, stdio, detached: process.platform !== 'win32'
   });
+  let timedOut = false;
+  let settled = false;
+  let stderr = '';
+  child.stderr?.on('data', (chunk) => {
+    stderr += chunk.toString();
+    if (stderr.length > 12000) stderr = stderr.slice(-12000);
+  });
+  const timer = setTimeout(() => {
+    if (settled) return;
+    timedOut = true;
+    killChild(child);
+  }, BACKUP_PROCESS_TIMEOUT_MS);
+  timer.unref?.();
+  const done = new Promise((resolve, reject) => {
+    child.once('error', (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once('close', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (timedOut) return reject(new Error(`${command} 执行超过 ${BACKUP_PROCESS_TIMEOUT_MS}ms，已终止`));
+      if (code === 0) return resolve();
+      reject(new Error(`${command} 退出码 ${code ?? signal}: ${stderr.trim()}`));
+    });
+  });
+  return { child, done };
+}
+
+async function spawnProcess(command, args, env) {
+  const processHandle = launchProcess(command, args, env);
+  processHandle.child.stdout?.resume(); // psql emits command status for each statement; never block on stdout.
+  await processHandle.done;
 }
 
 export const PG_DUMP_STDIO = Object.freeze(['ignore', 'pipe', 'pipe']);
@@ -140,32 +180,19 @@ const PG_LEGACY_RESTORE_ARGS = Object.freeze([
 ]);
 
 async function dumpToArchive(target) {
-  const child = spawn('pg_dump', PG_DUMP_ARGS, {
-    env: databaseEnv(), stdio: PG_DUMP_STDIO
-  });
+  const processHandle = launchProcess('pg_dump', PG_DUMP_ARGS, databaseEnv(), PG_DUMP_STDIO);
+  const { child, done: childDone } = processHandle;
   const output = fs.createWriteStream(target, { mode: 0o600, flags: 'wx' });
-  let stderr = '';
-  child.stderr.on('data', (chunk) => {
-    stderr += chunk.toString();
-    if (stderr.length > 12000) stderr = stderr.slice(-12000);
-  });
-  const childDone = new Promise((resolve, reject) => {
-    let settled = false;
-    child.once('error', (error) => {
-      if (settled) return;
-      settled = true;
-      reject(error);
-    });
-    child.once('close', (code, signal) => {
-      if (settled) return;
-      settled = true;
-      if (code === 0) resolve();
-      else reject(new Error(`pg_dump 退出码 ${code ?? signal}: ${stderr.trim()}`));
-    });
-  });
-  const results = await Promise.allSettled([pipeline(child.stdout, output), childDone]);
-  const failure = results.find((result) => result.status === 'rejected');
-  if (failure) throw failure.reason;
+  const transfer = pipeline(child.stdout, output);
+  try {
+    await Promise.all([transfer, childDone]);
+  } catch (error) {
+    // A failed destination must stop pg_dump immediately, not at its deadline.
+    killChild(child);
+    output.destroy();
+    await Promise.allSettled([transfer, childDone]);
+    throw error;
+  }
 }
 
 // This SQL runs in the SAME psql transaction as the restored schema/data.
@@ -181,10 +208,10 @@ BEGIN
   IF to_regclass('public.telegram_links') IS NOT NULL THEN DELETE FROM public.telegram_links; END IF;
   IF to_regclass('public.telegram_link_trash') IS NOT NULL THEN DELETE FROM public.telegram_link_trash; END IF;
   IF to_regclass('public.outbound_queue') IS NOT NULL THEN
-    UPDATE public.outbound_queue SET status='failed',locked_at=NULL,last_error='Restore: pending delivery cancelled' WHERE status IN ('queued','retry','sending');
+    UPDATE public.outbound_queue SET status='failed',locked_at=NULL,last_error='Restore: pending delivery cancelled' WHERE status IN ('queued','retry','sending','uncertain');
   END IF;
   IF to_regclass('public.sent_messages') IS NOT NULL THEN
-    UPDATE public.sent_messages SET status='failed',error='Restore: pending delivery cancelled' WHERE status IN ('queued','sending');
+    UPDATE public.sent_messages SET status='failed',error='Restore: pending delivery cancelled' WHERE status IN ('queued','sending','uncertain');
   END IF;
   IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='mailboxes' AND column_name='deleted_by_type') THEN
     UPDATE public.mailboxes SET deleted_by_id='' WHERE deleted_by_type='telegram';
@@ -512,20 +539,12 @@ async function validateRestoreSqlFile(filename) {
 }
 
 async function validateCustomDumpFile(filename) {
-  const child = spawn('pg_restore', [...PG_VALIDATE_ARGS, filename], {
-    env: databaseEnv(), stdio: ['ignore', 'pipe', 'pipe']
-  });
-  let stderr = '';
-  let childError = null;
-  child.once('error', (error) => { childError = error; });
-  child.stderr.on('data', (chunk) => {
-    stderr += chunk.toString();
-    if (stderr.length > 12000) stderr = stderr.slice(-12000);
-  });
-  const closed = new Promise((resolve) => {
-    child.once('close', (code, signal) => resolve({ code, signal }));
-  });
+  const processHandle = launchProcess('pg_restore', [...PG_VALIDATE_ARGS, filename], databaseEnv());
+  const { child, done } = processHandle;
   const reader = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  // Observe spawn/timeout failures while the iterator is still reading. The
+  // await below propagates the original error after the reader closes.
+  done.catch(() => reader.close());
   const state = newSqlScanState({ customDump: true });
   let header = '';
   let expandedBytes = 0;
@@ -538,15 +557,13 @@ async function validateCustomDumpFile(filename) {
       if (reason) throw new Error(`备份安全校验失败：${reason}`);
     }
   } catch (error) {
-    child.kill('SIGKILL');
-    await closed;
+    killChild(child);
+    await done.catch(() => {});
     throw error;
   } finally {
     reader.close();
   }
-  const { code, signal } = await closed;
-  if (childError) throw childError;
-  if (code !== 0) throw new Error(`pg_restore 校验退出码 ${code ?? signal}: ${stderr.trim()}`);
+  await done;
   if (state.inCopyData) throw new Error('备份安全校验失败：COPY 数据块未正确结束');
   if (state.blockCommentDepth > 0) throw new Error('备份安全校验失败：SQL 注释未闭合');
   if (state.singleQuote || state.doubleQuote || state.dollarTag) {
@@ -560,33 +577,21 @@ async function validateCustomDumpFile(filename) {
 }
 
 async function writeCustomDumpRestoreList(dumpFile, restoreListFile) {
-  const child = spawn('pg_restore', ['--list', dumpFile], {
-    env: databaseEnv(), stdio: ['ignore', 'pipe', 'pipe']
-  });
+  const processHandle = launchProcess('pg_restore', ['--list', dumpFile], databaseEnv());
+  const { child, done } = processHandle;
   let stdout = '';
-  let stderr = '';
-  let childError = null;
   let oversized = false;
-  child.stderr.on('data', (chunk) => {
-    stderr += chunk.toString();
-    if (stderr.length > 12000) stderr = stderr.slice(-12000);
-  });
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk) => {
     if (stdout.length + chunk.length > MAX_SQL_STATEMENT_CHARS * 2) {
       oversized = true;
-      child.kill('SIGKILL');
+      killChild(child);
       return;
     }
     if (!oversized) stdout += chunk;
   });
-  child.once('error', (error) => { childError = error; });
-  const { code, signal } = await new Promise((resolve) => {
-    child.once('close', (exitCode, exitSignal) => resolve({ code: exitCode, signal: exitSignal }));
-  });
-  if (childError) throw childError;
+  await done.catch((error) => { if (!oversized) throw error; });
   if (oversized) throw new Error('备份的 pg_restore 清单过大');
-  if (code !== 0) throw new Error(`pg_restore 清单生成退出码 ${code ?? signal}: ${stderr.trim()}`);
   const { list, removed } = sanitizeCustomDumpRestoreList(stdout);
   await fsPromises.writeFile(restoreListFile, list, { mode: 0o600, flag: 'wx' });
   return removed;
@@ -1414,8 +1419,8 @@ export async function revokeRestoredCredentials(client) {
   await client.query('DELETE FROM telegram_bind_codes');
   await client.query('DELETE FROM telegram_links');
   await client.query('DELETE FROM telegram_link_trash');
-  await client.query("UPDATE outbound_queue SET status='failed',locked_at=NULL,last_error='Restore: pending delivery cancelled' WHERE status IN ('queued','retry','sending')");
-  await client.query("UPDATE sent_messages SET status='failed',error='Restore: pending delivery cancelled' WHERE status IN ('queued','sending')");
+  await client.query("UPDATE outbound_queue SET status='failed',locked_at=NULL,last_error='Restore: pending delivery cancelled' WHERE status IN ('queued','retry','sending','uncertain')");
+  await client.query("UPDATE sent_messages SET status='failed',error='Restore: pending delivery cancelled' WHERE status IN ('queued','sending','uncertain')");
   await client.query("UPDATE mailboxes SET deleted_by_id='' WHERE deleted_by_type='telegram'");
 }
 

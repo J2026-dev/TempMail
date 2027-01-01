@@ -39,6 +39,9 @@ function fixture(t) {
     if (sql.includes('FROM telegram_links')) {
       assert.deepEqual(args, [item.mailboxId]);
       assert.match(sql, /FROM settings/);
+      for (const key of ['ai_enabled', 'ai_model', 'ai_base_url', 'ai_api_key_enc', 'ai_system_prompt', 'telegram_auto_summarize_long_mail']) {
+        assert.ok(sql.includes("'" + key + "'"), 'Missing notification setting ' + key);
+      }
       assert.match(sql, /FROM mailboxes m JOIN domains/);
       assert.match(sql, /l\.id, l\.updated_at::text/);
       return { rows: [structuredClone({ links: state.links, settings: state.settings })] };
@@ -101,9 +104,9 @@ function rotateBot(state, { bot, token = newToken } = {}) {
 }
 
 function enableAi(state) {
-  state.settings.ai_enabled = [true, revision];
   state.aiSettings = Object.entries({ ai_enabled: true, ai_base_url: 'https://ai.example/v1',
-    ai_model: 'fixture-model', ai_api_key_enc: encryptSecret('fixture-key') }).map(([key, value]) => ({ key, value }));
+    ai_model: 'fixture-model', ai_api_key_enc: encryptSecret('fixture-key'), ai_system_prompt: 'fixture prompt' }).map(([key, value]) => ({ key, value }));
+  for (const { key, value } of state.aiSettings) state.settings[key] = [value, revision];
 }
 
 test('Telegram drops a replaced binding during AI summary wait without dropping other original chats', { timeout: 2000 }, async t => {
@@ -143,6 +146,31 @@ test('Telegram falls back to a preview when auto-summary settings rotate during 
   assert.doesNotMatch(calls[0].payload.text, /AI 摘要/);
   assert.match(calls[0].payload.text, /邮件较长，此处仅显示开头/);
 });
+
+for (const field of ['ai_enabled', 'ai_base_url', 'ai_model', 'ai_api_key_enc', 'ai_system_prompt', 'telegram_auto_summarize_long_mail']) {
+  test('Telegram auto-summary falls back when ' + field + ' rotates during AI', { timeout: 2000 }, async t => {
+    const { bot, state, calls } = fixture(t);
+    state.settings.telegram_auto_summarize_long_mail = [true, revision];
+    enableAi(state);
+    state.mail.text_body = 'Synthetic mail text. '.repeat(300);
+    const pending = heldResponse(t, 'request', 'ai.example', Buffer.from(JSON.stringify({
+      choices: [{ message: { content: 'Fixture summary' } }]
+    })));
+    const notification = bot.notifyNewMessage(item);
+    const reply = await Promise.race([pending, notification.then(() => assert.fail('Notification finished before the AI wait'))]);
+    const nextValue = field === 'ai_enabled' || field === 'telegram_auto_summarize_long_mail'
+      ? false
+      : field === 'ai_api_key_enc' ? encryptSecret('rotated-key')
+        : field === 'ai_base_url' ? 'https://rotated.example/v2'
+          : field === 'ai_model' ? 'rotated-model' : 'rotated prompt';
+    state.settings[field] = [nextValue, changedRevision];
+    reply();
+    await notification;
+    assert.equal(calls.length, 1);
+    assert.doesNotMatch(calls[0].payload.text, /AI 摘要/);
+    assert.match(calls[0].payload.text, /邮件较长，此处仅显示开头/);
+  });
+}
 
 for (const refreshed of [false, true]) {
   test(`Telegram rejects old mail text after Bot rotation with ${refreshed ? 'refreshed' : 'stale'} polling state`, async t => {

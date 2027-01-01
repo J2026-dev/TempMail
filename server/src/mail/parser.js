@@ -1,4 +1,5 @@
 import { assertMimeSize } from './limits.js';
+import { canStoreInbound, chargeInbound } from './inbound-storage.js';
 import crypto from 'node:crypto';
 import { simpleParser } from 'mailparser';
 import { query, transaction } from '../db.js';
@@ -254,6 +255,19 @@ function prepareReceivedMail(parsed, envelope, fallbackMessageId = '') {
     headerObj, spam, toAddresses, ccAddresses: addressList(parsed.cc), attachments: parsed.attachments, date: parsed.date };
 }
 
+function retainedAttachments(attachments) {
+  const retained = [];
+  let bytes = 0;
+  for (const attachment of attachments || []) {
+    if (retained.length >= 300) break;
+    if (!attachment.content || attachment.content.length > MAX_STORED_ATTACHMENT_BYTES) continue;
+    if (bytes + attachment.content.length > 30 * 1024 * 1024) continue;
+    retained.push(attachment);
+    bytes += attachment.content.length;
+  }
+  return { retained, bytes };
+}
+
 async function insertReceivedAttachments(client, messageId, attachments) {
   let values = [];
   let rows = [];
@@ -265,14 +279,7 @@ async function insertReceivedAttachments(client, messageId, attachments) {
     rows = [];
     bytes = 0;
   };
-  let stored = 0;
-  let remainingBytes = 30 * 1024 * 1024;
-  for (const attachment of attachments || []) {
-    if (stored >= 300) break;
-    if (!attachment.content || attachment.content.length > MAX_STORED_ATTACHMENT_BYTES) continue;
-    if (attachment.content.length > remainingBytes) continue;
-    remainingBytes -= attachment.content.length;
-    stored++;
+  for (const attachment of attachments) {
     const filename = (pgText(attachment.filename) || 'attachment.bin').slice(0, 255);
     const contentType = pgText(attachment.contentType) || 'application/octet-stream';
     const contentId = pgText(attachment.cid) || null;
@@ -299,7 +306,10 @@ async function insertReceivedMail(rawBuffer, mail, mailbox, address, archive = n
     const { rows } = await query('SELECT sender FROM sender_whitelist WHERE mailbox_id=$1 AND sender=ANY($2::text[]) LIMIT 1', [mailbox.id, [from, domain]]);
     if (rows.length) verdict = { ...verdict, folder: 'inbox', authSummary: { ...verdict.authSummary, whitelist: rows[0].sender } };
   }
-  const inserted = await transaction(async (client) => {
+  const { retained, bytes } = retainedAttachments(mail.attachments);
+  const storageBytes = rawBuffer.length + bytes;
+  const warnings = await transaction(async (client) => {
+    if (!await canStoreInbound(client, mailbox.id, mail.messageId, storageBytes)) return false;
     const result = await client.query(
       `INSERT INTO messages (id, mailbox_id, message_id, thread_id, from_address, from_name, to_addresses, cc_addresses, subject, preview, text_body, html_body, raw_bytes, headers, verification_code, magic_link, folder, is_unread, size_bytes, received_at, spam_score, security_tags, auth_summary)
        VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11,$12,$13,$14::jsonb,$15,$16,$17,$18,$19,$20,$21,$22::jsonb,$23::jsonb)
@@ -307,10 +317,12 @@ async function insertReceivedMail(rawBuffer, mail, mailbox, address, archive = n
       [id, mailbox.id, mail.messageId, mail.threadId, from, mail.fromName, JSON.stringify(mail.toAddresses), JSON.stringify(mail.ccAddresses), mail.subject, mail.preview, mail.text, mail.html, rawBuffer, JSON.stringify({ ...mail.headerObj, deliveredTo: address, mailHtmlLayoutVersion: MAIL_HTML_LAYOUT_VERSION, ...archive?.headers }), mail.code, mail.magicLink, verdict.folder, archive?.isUnread ?? true, rawBuffer.length, archive?.receivedAt || mail.date || new Date(), verdict.spamScore, JSON.stringify(verdict.securityTags), JSON.stringify(pgJsonValue(verdict.authSummary))]
     );
     if (!result.rows.length) return false;
-    await insertReceivedAttachments(client, id, mail.attachments);
-    return true;
+    await insertReceivedAttachments(client, id, retained);
+    return chargeInbound(client, mailbox.id, storageBytes);
   });
-  return inserted ? { id, mailboxId: mailbox.id, address: mailbox.address, subject: mail.subject, fromAddress: from, preview: mail.preview, code: mail.code, magicLink: mail.magicLink, folder: verdict.folder } : null;
+  if (!warnings) return null;
+  for (const warning of warnings) console.warn('[inbound] 收件存储达到 90%', warning);
+  return { id, mailboxId: mailbox.id, address: mailbox.address, subject: mail.subject, fromAddress: from, preview: mail.preview, code: mail.code, magicLink: mail.magicLink, folder: verdict.folder };
 }
 
 // The admin importer supplies the exact destination mailbox. Historical mail must

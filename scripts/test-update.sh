@@ -55,6 +55,30 @@ printf 'upgraded\n' > "$TEMPMAIL_DIR/update-test-result"
 printf 'new\n' > "$TEMPMAIL_DIR/version-marker"
 EOF
 
+# The real snapshot path uses a Docker stub that fails after writing a partial
+# dump. No completed (or temporary) snapshot may leak into rollback selection.
+(
+  root="$TEST_DIR/root-dump-failure"
+  make_root "$root"
+  mkdir -p "$TEST_DIR/fail-bin"
+  cat > "$TEST_DIR/fail-bin/docker" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  inspect) if [[ "$3" == '{{.Image}}' ]]; then echo fixture; else echo healthy; fi ;;
+  tag) [[ "$3" == tempmail-rollback:rollback-* ]] ;;
+  exec) [[ "$*" == *pg_dump* ]] || exit 99; echo partial; exit 42 ;;
+  *) exit 99 ;;
+esac
+EOF
+  chmod +x "$TEST_DIR/fail-bin/docker"
+  if PATH="$TEST_DIR/fail-bin:$PATH" TEMPMAIL_DIR="$root" TEMPMAIL_SOURCE_DIR="$SOURCE_DIR" TEMPMAIL_UPDATE_TEST_MODE=0 \
+      bash "$REPO_DIR/scripts/update.sh" > "$TEST_DIR/dump-output" 2>&1; then exit 1; fi
+  grep -q '更新前数据库快照失败' "$TEST_DIR/dump-output"
+  [[ -z "$(find "$root/.updates" -mindepth 1 -print -quit)" ]]
+  grep -qx old "$root/version-marker"
+  printf 'Failed dump leaves no snapshot passed\n'
+)
+
 ADMIN_FORCE_RESET=1 TEMPMAIL_DIR="$ROOT_DIR" TEMPMAIL_SOURCE_DIR="$SOURCE_DIR" TEMPMAIL_UPDATE_TEST_MODE=1 \
   bash "$REPO_DIR/scripts/update.sh"
 grep -qx 'upgraded' "$ROOT_DIR/update-test-result"
@@ -74,6 +98,12 @@ if TEMPMAIL_DIR="$ROOT_DIR" TEMPMAIL_UPDATE_TEST_MODE=1 bash "$REPO_DIR/scripts/
   exit 1
 fi
 grep -qx 'new' "$ROOT_DIR/version-marker"
+# Previously interrupted updates must not shadow a completed snapshot.
+mkdir -p "$ROOT_DIR/.updates/rollback-99999999T000000Z-1"
+printf incomplete > "$ROOT_DIR/.updates/rollback-99999999T000000Z-1/source.tar.gz"
+truncated="$ROOT_DIR/.updates/rollback-99999999T000000Z-2"
+cp -a "$snapshot" "$truncated"
+head -n 1 "$snapshot/SHA256SUMS" > "$truncated/SHA256SUMS"
 # 手动回滚：恢复源码与配置，保留失败现场。
 TEMPMAIL_DIR="$ROOT_DIR" TEMPMAIL_UPDATE_TEST_MODE=1 \
   bash "$REPO_DIR/scripts/update.sh" rollback latest --yes

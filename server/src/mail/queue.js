@@ -8,6 +8,17 @@ let activeRun;
 let stopping = false;
 let timer;
 
+async function markUncertain(client, job, reason) {
+  await client.query(
+    "UPDATE outbound_queue SET status='uncertain',last_error=$2,locked_at=NULL,updated_at=now() WHERE id=$1 AND status='sending'",
+    [job.id, reason]
+  );
+  await client.query(
+    "UPDATE sent_messages SET status='uncertain',error=$2,updated_at=now() WHERE id=$1",
+    [job.sent_message_id, reason]
+  );
+}
+
 async function claimOne() {
   return transaction(async (client) => {
     // Serialize the short claim with the admin pause, not with SMTP delivery.
@@ -21,13 +32,34 @@ async function claimOne() {
         FOR UPDATE SKIP LOCKED LIMIT 1`
     );
     if (!rows[0]) return null;
-    await client.query(
+    // If the DB was unavailable even for markUncertain, or the worker died
+    // after DATA, the durable claim is all we have. Never replay it blindly.
+    if (rows[0].status === 'sending') {
+      await markUncertain(client, rows[0], '投递中断，无法确认是否已送达，请管理员核对。');
+      return { reviewOnly: true };
+    }
+    const { rows: [claim] } = await client.query(
       `UPDATE outbound_queue
           SET status='sending', attempts=attempts+1, locked_at=now(), updated_at=now()
-        WHERE id=$1`,
+        WHERE id=$1 RETURNING locked_at::text AS stamp`,
       [rows[0].id]
     );
-    return { ...rows[0], attempts: rows[0].attempts + 1 };
+    await client.query("UPDATE sent_messages SET status='sending',error=NULL,updated_at=now() WHERE id=$1", [rows[0].sent_message_id]);
+    return { ...rows[0], attempts: rows[0].attempts + 1, stamp: claim.stamp };
+  });
+}
+
+// A delayed worker cannot overwrite an expired claim, a manual decision or a
+// subsequent delivery. Keep PostgreSQL timestamp precision across the round trip.
+function finishClaim(job, update) {
+  return transaction(async client => {
+    const { rows } = await client.query(
+      "SELECT 1 FROM outbound_queue WHERE id=$1 AND status='sending' AND locked_at=$2 FOR UPDATE",
+      [job.id, job.stamp]
+    );
+    if (!rows.length) return false;
+    await update(client);
+    return true;
   });
 }
 
@@ -76,6 +108,7 @@ async function markFailed(queueId, recipientDomain, error) {
 async function processOne() {
   const job = await claimOne();
   if (!job) return false;
+  if (job.reviewOnly) return true;
   try {
     const { rows } = await query(
       `SELECT sm.*, m.label AS mailbox_label, m.address AS mailbox_address,
@@ -96,7 +129,6 @@ async function processOne() {
       'SELECT filename, content_type, content_id, data FROM attachments WHERE sent_message_id=$1',
       [sent.id]
     );
-    await query("UPDATE sent_messages SET status='sending',error=NULL,updated_at=now() WHERE id=$1", [sent.id]);
     await deliverMessage({
       sent: { ...sent, mailbox_label: sent.mailbox_label, domain: undefined },
       domain: sent.dkim_private_key_enc
@@ -109,7 +141,7 @@ async function processOne() {
       onDomainDelivered: (domain) => markDelivered(job.id, domain),
       onDomainFailed: (domain, error) => markFailed(job.id, domain, error)
     });
-    await transaction(async (client) => {
+    const completed = await finishClaim(job, async (client) => {
       await client.query(
         "UPDATE outbound_queue SET status='sent',last_error=NULL,locked_at=NULL,updated_at=now() WHERE id=$1",
         [job.id]
@@ -119,13 +151,19 @@ async function processOne() {
         [sent.id]
       );
     });
-    eventBus.emit('outbound:sent', {
+    if (completed) eventBus.emit('outbound:sent', {
       mailboxId: sent.mailbox_id, to: sent.to_addresses, subject: sent.subject, messageId: sent.message_id
     });
   } catch (error) {
+    if (error.code === 'outbound_checkpoint_uncertain') {
+      const reason = '收件方已接受邮件，但投递检查点写入失败；已暂停自动重试，请管理员核对。';
+      const paused = await finishClaim(job, client => markUncertain(client, job, reason));
+      if (paused) console.error('[outbound] 需要人工核对投递结果', job.id);
+      return true;
+    }
     const final = job.attempts >= job.max_attempts || ['message_too_large', 'attachments_too_large'].includes(error.code);
     const delaySeconds = Math.min(3600, Math.pow(2, job.attempts) * 60);
-    await transaction(async (client) => {
+    const completed = await finishClaim(job, async (client) => {
       await client.query(
         `UPDATE outbound_queue SET status=$2,last_error=$3,locked_at=NULL,
                 next_attempt_at=now()+($4 || ' seconds')::interval,updated_at=now()
@@ -137,6 +175,7 @@ async function processOne() {
         [job.sent_message_id, final ? 'failed' : 'queued', String(error.message).slice(0, 2000)]
       );
     });
+    if (!completed) return true;
     if (final) {
       const { rows: failedInfo } = await query(
         'SELECT mailbox_id,to_addresses,subject FROM sent_messages WHERE id=$1',

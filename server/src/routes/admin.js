@@ -1,4 +1,4 @@
-import { revokeMailboxClients } from '../mailbox-credentials.js';
+import { lockUserAdministration, revokeMailboxClients } from '../mailbox-credentials.js';
 import express from 'express';
 import multer from 'multer';
 import fs from 'node:fs/promises';
@@ -16,6 +16,7 @@ import { applyPrivateSiteChange, preparePrivateSiteChange } from '../private-sit
 import { normalizeDomain, normalizeMailboxLocalPart, generateDkim, encryptedDkim, dnsRecords, isUsableCatchAllMailbox } from '../domains.js';
 import { encryptSecret, decryptSecret, hashUserPassword, hashAddressPassword, randomToken } from '../security.js';
 import { audit } from '../audit.js';
+import { deleteInbound, inboundLimits } from '../mail/inbound-storage.js';
 import { assertMailboxCanSend, getDefaultMailboxPermissions } from '../mailbox-permissions.js';
 import { requireSameCredentialOrigin } from '../credential-origin.js';
 import { listAiModels, testAiConnection, validateAiBaseUrl } from '../ai.js';
@@ -84,15 +85,17 @@ router.get('/overview', asyncRoute(async (req, res) => {
       (SELECT count(*)::int FROM users WHERE status='active') AS active_users,
       (SELECT count(*)::int FROM mailboxes WHERE deleted_at IS NULL) AS mailboxes,
       (SELECT count(*)::int FROM messages) AS messages,
+      (SELECT size_bytes FROM inbound_storage WHERE scope='site') AS inbound_bytes,
       (SELECT count(*)::int FROM messages WHERE is_unread=true) AS unread_messages,
       (SELECT count(*)::int FROM sent_messages) AS sent_messages,
       (SELECT count(*)::int FROM outbound_queue WHERE status IN ('queued','retry','sending')) AS queued_outbound,
+      (SELECT count(*)::int FROM outbound_queue WHERE status='uncertain') AS uncertain_outbound,
       (SELECT count(*)::int FROM domains WHERE status='active') AS active_domains,
       (SELECT coalesce(sum(size_bytes),0)::bigint FROM attachments) AS attachment_bytes,
       (SELECT CASE WHEN status='failed' THEN 1 ELSE 0 END FROM backup_jobs ORDER BY created_at DESC LIMIT 1) AS failed_backups
   `);
   const recent = await query('SELECT id,action,target_type,target_id,created_at FROM audit_logs ORDER BY created_at DESC LIMIT 8');
-  sendData(res, { stats: rows[0], recentAudit: recent.rows, version: config.version });
+  sendData(res, { stats: rows[0], inboundLimits: inboundLimits(true), recentAudit: recent.rows, version: config.version });
 }));
 
 const dateOnly = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine((value) => {
@@ -242,10 +245,7 @@ router.post('/messages/bulk', asyncRoute(async (req, res) => {
       [ids]
     ));
   } else {
-    ({ rows } = await query(
-      "DELETE FROM messages WHERE id=ANY($1::uuid[]) AND folder='trash' RETURNING id",
-      [ids]
-    ));
+    ({ rows } = await deleteInbound(ids, { adminTrashOnly: true }));
   }
   const actionName = { trash: 'bulk_trash', restore: 'bulk_restore', delete: 'bulk_delete' }[input.action];
   await audit(req, `admin.message.${actionName}`, {
@@ -258,12 +258,6 @@ router.post('/messages/bulk', asyncRoute(async (req, res) => {
 async function activeAdminCount(db = query) {
   const { rows } = await db("SELECT count(*)::int AS count FROM users WHERE role='admin' AND status='active'");
   return rows[0].count;
-}
-
-// Serialize deletion, demotion and disabling so concurrent requests cannot
-// both remove an administrator based on the same pre-change count.
-async function lockUserAdministration(client) {
-  await client.query('SELECT pg_advisory_xact_lock(74198, 71202)');
 }
 
 async function requireRemainingAdmin(client, user) {
@@ -816,8 +810,7 @@ router.delete('/mailboxes/:id', asyncRoute(async (req, res) => {
     );
     if (!rows[0]) throw new ApiError(404, '邮箱不存在', 'not_found');
     await client.query('UPDATE domains SET catch_all_mailbox_id=NULL,updated_at=now() WHERE catch_all_mailbox_id=$1', [req.params.id]);
-    await client.query('DELETE FROM sessions WHERE mailbox_id=$1', [req.params.id]);
-    await client.query('UPDATE api_keys SET revoked_at=now() WHERE mailbox_id=$1 AND revoked_at IS NULL', [req.params.id]);
+    await revokeMailboxClients(client, req.params.id);
     return rows[0];
   });
   await audit(req, 'admin.mailbox.delete', { targetType: 'mailbox', targetId: req.params.id, metadata: { address: deleted.address } });
@@ -832,7 +825,7 @@ router.get('/queue', asyncRoute(async (req, res) => {
   params.push(input.limit, (input.page - 1) * input.limit);
   const { rows } = await query(
     `SELECT q.id,q.status,q.attempts,q.max_attempts,q.next_attempt_at,q.last_error,q.created_at,q.updated_at,
-      sm.id AS sent_message_id,sm.from_address,sm.to_addresses,sm.subject,sm.sent_at,
+      sm.id AS sent_message_id,sm.from_address,sm.to_addresses,sm.subject,sm.sent_at,sm.message_id,
       (SELECT count(*)::int FROM outbound_queue q JOIN sent_messages sm ON sm.id=q.sent_message_id WHERE ${where}) AS total
      FROM outbound_queue q JOIN sent_messages sm ON sm.id=q.sent_message_id
      WHERE ${where} ORDER BY q.created_at DESC, q.id DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
@@ -888,6 +881,34 @@ router.post('/queue/:id/cancel', asyncRoute(async (req, res) => {
   });
   await audit(req, 'admin.queue.cancel', { targetType: 'outbound_queue', targetId: req.params.id });
   sendData(res, { cancelled: true });
+}));
+
+router.post('/queue/:id/resolve', asyncRoute(async (req, res) => {
+  const id = z.uuid().parse(req.params.id);
+  const { outcome } = z.object({ outcome: z.enum(['sent', 'failed', 'retry']) }).strict().parse(req.body);
+  const resolved = await transaction(async client => {
+    const { rows: [job] } = await client.query(
+      `SELECT q.sent_message_id,sm.mailbox_id FROM outbound_queue q
+         JOIN sent_messages sm ON sm.id=q.sent_message_id
+        WHERE q.id=$1 AND q.status='uncertain' FOR UPDATE OF q`, [id]
+    );
+    if (!job) throw new ApiError(409, '该任务不是待人工核对状态', 'queue_not_uncertain');
+    if (outcome === 'retry') await assertMailboxCanSend(job.mailbox_id, client.query.bind(client));
+    const status = outcome === 'retry' ? 'queued' : outcome;
+    const error = outcome === 'failed' ? '管理员核对后标记为失败' : null;
+    await client.query(
+      `UPDATE outbound_queue SET status=$2, last_error=$3, locked_at=NULL, updated_at=now(),
+         attempts=CASE WHEN $2='queued' THEN 0 ELSE attempts END,
+         next_attempt_at=CASE WHEN $2='queued' THEN now() ELSE next_attempt_at END WHERE id=$1`,
+      [id, status, error]);
+    await client.query(
+      `UPDATE sent_messages SET status=$2, error=$3, updated_at=now(),
+         sent_at=CASE WHEN $2='sent' THEN COALESCE(sent_at,now()) ELSE sent_at END WHERE id=$1`,
+      [job.sent_message_id, status, error]);
+    await audit(req, 'admin.queue.resolve', { targetType: 'outbound_queue', targetId: id, metadata: { outcome } }, client);
+    return job;
+  });
+  sendData(res, { resolved: true, outcome, sentMessageId: resolved.sent_message_id });
 }));
 
 router.get('/audit', asyncRoute(async (req, res) => {

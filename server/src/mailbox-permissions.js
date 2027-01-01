@@ -65,8 +65,8 @@ export async function resolveAuthorizedSender(mailbox, value, db = query) {
   if (!rows[0]) throw new ApiError(403, '发件地址不属于当前邮箱或其域名不可用', 'invalid_sender');
   return String(rows[0].address).toLowerCase();
 }
-export async function assertMailboxCanSend(mailboxId) {
-  const { rows } = await query(
+export async function assertMailboxCanSend(mailboxId, db = query) {
+  const { rows } = await db(
     `SELECT m.id,m.address,m.deleted_at,m.disabled,m.expires_at,m.can_send,d.status AS domain_status
        FROM mailboxes m JOIN domains d ON d.id=m.domain_id
       WHERE m.id=$1 AND m.deleted_at IS NULL

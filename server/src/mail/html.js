@@ -244,11 +244,32 @@ function readableLink(attributes, innerHtml, includeLinks) {
   try {
     if (SAFE_LINK_PROTOCOLS.has(new URL(href, 'https://tempmail.invalid').protocol)) safeHref = href;
   } catch {}
-  const label = htmlAttribute(String(innerHtml || '').replace(/<[^>]*>/g, ' '));
+  const label = htmlAttribute(String(innerHtml || '').replace(/<[^<>]*>/g, ' '));
   if (!safeHref || !includeLinks) return label;
   const bareHref = safeHref.replace(/^mailto:/i, '');
   if (!label || label === bareHref || label === safeHref) return label || bareHref;
   return `${label} (${safeHref})`;
+}
+
+// Match individual tags, never search the entire suffix for a closing tag.
+// HTML anchors cannot nest. A second opener leaves the previous label as
+// ordinary text, without repeatedly copying or sanitizing nested content.
+function readableAnchors(source, includeLinks) {
+  const parts = [];
+  let cursor = 0;
+  let attributes = null;
+  for (const tag of source.matchAll(/<a\b([^<>]*)>|<\/a\s*>/gi)) {
+    const content = source.slice(cursor, tag.index);
+    if (tag[1] === undefined && attributes !== null) {
+      parts.push(readableLink(attributes, content, includeLinks));
+    } else {
+      parts.push(content);
+    }
+    attributes = tag[1] ?? null;
+    cursor = tag.index + tag[0].length;
+  }
+  parts.push(source.slice(cursor));
+  return parts.join('');
 }
 
 /**
@@ -258,12 +279,11 @@ function readableLink(attributes, innerHtml, includeLinks) {
  */
 export function htmlToText(value, { includeLinks = true, includeImages = true } = {}) {
   if (!value) return '';
-  const withReadableBlocks = String(value)
-    .replace(/<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi, (_, attributes, innerHtml) => readableLink(attributes, innerHtml, includeLinks))
-    .replace(/<img\b([^>]*?)\/?\s*>/gi, (_, attributes) => {
+  const withReadableBlocks = readableAnchors(String(value), includeLinks)
+    .replace(/<img\b([^<>]*)>/gi, (_, attributes) => {
       if (!includeImages) return ' ';
       const alt = htmlAttributeValue(attributes, 'alt');
-      return alt ? ` [图片：${alt}] ` : ' [图片] ';
+      return alt ? ' [图片：' + alt + '] ' : ' [图片] ';
     })
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(?:td|th)>/gi, ' · ')

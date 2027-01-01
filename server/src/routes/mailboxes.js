@@ -1,4 +1,4 @@
-import { revokeMailboxClients } from '../mailbox-credentials.js';
+import { lockMailbox, revokeMailboxClients } from '../mailbox-credentials.js';
 import express from 'express';
 import { z } from 'zod';
 import { query, transaction } from '../db.js';
@@ -150,8 +150,7 @@ router.delete('/:id', asyncRoute(async (req, res) => {
     );
     if (!rows[0]) throw new ApiError(404, '邮箱不存在', 'not_found');
     await client.query('UPDATE domains SET catch_all_mailbox_id=NULL,updated_at=now() WHERE catch_all_mailbox_id=$1', [req.params.id]);
-    await client.query('DELETE FROM sessions WHERE mailbox_id=$1', [req.params.id]);
-    await client.query('UPDATE api_keys SET revoked_at=now() WHERE mailbox_id=$1 AND revoked_at IS NULL', [req.params.id]);
+    await revokeMailboxClients(client, req.params.id);
   });
   await audit(req, 'mailbox.delete', { targetType: 'mailbox', targetId: req.params.id });
   sendData(res, { deleted: true });
@@ -189,7 +188,6 @@ router.get('/:id/members', asyncRoute(async (req, res) => {
 }));
 
 async function revokeMemberLinks(client, mailboxId, userId) {
-  // Lock/delete outstanding codes before links: a concurrent bind locks its code first.
   const params = [mailboxId, userId];
   await client.query('DELETE FROM telegram_bind_codes WHERE mailbox_id=$1 AND created_by=$2 AND used_at IS NULL', params);
   await client.query('DELETE FROM telegram_links WHERE mailbox_id=$1 AND created_by=$2', params);
@@ -245,6 +243,7 @@ router.patch('/:id/members/:userId', asyncRoute(async (req, res) => {
   if (!memberId.success) throw new ApiError(400, '成员 ID 格式无效', 'invalid_member_id');
   const input = z.object({ permission: z.enum(['read', 'write', 'manage']) }).parse(req.body || {});
   const { rows } = await transaction(async (client) => {
+    await lockMailbox(client, req.params.id);
     const result = await client.query(
       'UPDATE mailbox_members SET permission=$1 WHERE mailbox_id=$2 AND user_id=$3 RETURNING user_id,permission',
       [input.permission, req.params.id, memberId.data]
@@ -265,6 +264,7 @@ router.delete('/:id/members/:userId', asyncRoute(async (req, res) => {
   const memberId = z.string().uuid().safeParse(req.params.userId);
   if (!memberId.success) throw new ApiError(400, '成员 ID 格式无效', 'invalid_member_id');
   await transaction(async (client) => {
+    await lockMailbox(client, req.params.id);
     const { rows } = await client.query(
       'DELETE FROM mailbox_members WHERE mailbox_id=$1 AND user_id=$2 RETURNING user_id',
       [req.params.id, memberId.data]

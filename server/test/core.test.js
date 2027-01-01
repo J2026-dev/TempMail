@@ -440,3 +440,12 @@ test('attachment request size limits are enforced before upload parsing', () => 
     return true;
   });
 });
+
+test('legacy mail text conversion preserves labels without rescanning unclosed anchors', () => {
+  const legacy = '<a>x'.repeat(62500);
+  assert.equal(htmlToText(legacy), 'x'.repeat(62500));
+  const html = '<a href="https://example.test/view"><b>View</b></a><img alt="Logo" src="cid:1">';
+  assert.equal(htmlToText(html), 'View (https://example.test/view) [图片：Logo]');
+  assert.equal(htmlToText(html, { includeLinks: false, includeImages: false }), 'View');
+  assert.equal(htmlToText('<a>one<a href="mailto:a@example.test">two</a></a>'), 'onetwo (mailto:a@example.test)');
+});

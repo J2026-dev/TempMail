@@ -1,6 +1,6 @@
 import { randomToken, sha256, safeEqualText } from './security.js';
 import { config } from './config.js';
-import { createFixedWindowLimiter } from './rate-limit.js';
+import { createFixedWindowLimiter, createIdentityLimiter } from './rate-limit.js';
 
 export class ApiError extends Error {
   constructor(status, message, code = 'request_error', details) {
@@ -24,11 +24,13 @@ export function clientIp(req) {
   return String(req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
 }
 
+const identitySalt = randomToken(32);
+const identities = createIdentityLimiter();
 const buckets = createFixedWindowLimiter(10_000, {
   reserve: 250,
   groups: [
     'default',
-    'auth.login', 'auth.login.identity', 'auth.register', 'auth.temp',
+    'auth.login', 'auth.register', 'auth.temp',
     'mailboxes.claim.ip', 'mailboxes.claim.user', 'mailbox.invite',
     'mail.draft', 'mail-image', 'site.unlock', 'site.lock'
   ]
@@ -37,8 +39,10 @@ const buckets = createFixedWindowLimiter(10_000, {
 export function rateLimit({ action = 'default', windowMs = 60000, limit = 30, key = (req) => clientIp(req) } = {}) {
   return (req, res, next) => {
     const now = Date.now();
-    const id = sha256(`${req.method}:${action}:${key(req)}`);
-    if (!buckets.allow(id, limit, windowMs, now, action)) {
+    const identity = action === 'auth.login.identity';
+    const id = sha256(`${identity ? identitySalt : ''}${req.method}:${action}:${key(req)}`);
+    const allowed = identity ? identities.allow(id, limit, windowMs, now) : buckets.allow(id, limit, windowMs, now, action);
+    if (!allowed) {
       return next(new ApiError(429, '请求过于频繁，请稍后再试', 'rate_limited'));
     }
     next();
@@ -46,6 +50,7 @@ export function rateLimit({ action = 'default', windowMs = 60000, limit = 30, ke
 }
 
 export function clearRateLimitBuckets() {
+  identities.clear();
   buckets.clear();
 }
 
@@ -85,6 +90,35 @@ export function csrfGuard(req, res, next) {
 
 export function asyncHandler(handler) {
   return asyncRoute(handler);
+}
+
+// Keep the web and Agent body budgets separate. A single account (even
+// across several API keys) must not reserve every available request slot.
+export function createUploadBudget(capacity) {
+  let total = 0;
+  const active = new Map();
+  const perPrincipal = Math.min(2, Math.ceil(capacity / 2));
+  return {
+    count: () => total,
+    acquire(req, res, principal) {
+      const used = active.get(principal) || 0;
+      if (total >= capacity || used >= perPrincipal) throw new ApiError(429, '上传任务过多，请稍后再试', 'upload_busy');
+      if (res.destroyed || res.writableEnded) throw new ApiError(400, '请求已断开', 'request_aborted');
+      active.set(principal, used + 1);
+      total++;
+      const release = () => {
+        res.off('finish', release);
+        res.off('close', release);
+        total--;
+        const remaining = active.get(principal) - 1;
+        if (remaining) active.set(principal, remaining);
+        else active.delete(principal);
+      };
+      res.once('finish', release);
+      res.once('close', release);
+      boundRequestBody(req, res);
+    }
+  };
 }
 
 export function boundRequestBody(req, res, timeoutMs = 120_000) {

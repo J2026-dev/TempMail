@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { Transform } from 'node:stream';
 import { z } from 'zod';
 import { query, transaction } from '../db.js';
-import { asyncRoute, sendData, ApiError, boundRequestBody, rateLimit } from '../http.js';
+import { asyncRoute, sendData, ApiError, createUploadBudget, rateLimit } from '../http.js';
 import { canAccessMailbox } from '../auth.js';
 import { getSetting } from '../settings.js';
 import { reserveOutbound } from '../mail/enqueue.js';
@@ -15,6 +15,7 @@ import { assertMailboxCanSend, resolveAuthorizedSender } from '../mailbox-permis
 import { renderMailHtml, sanitizeOutboundHtml, sendInlineImage } from '../mail/html.js';
 import { remoteImagePath } from '../mail/remote-images.js';
 import { extractStoredVerificationCode, previewOriginal, recoverMailHtml } from '../mail/parser.js';
+import { deleteInbound } from '../mail/inbound-storage.js';
 import { receivedDetailFields } from '../mail/original.js';
 import { emlFilename, loadEml, sendMailDownload, withMailExport } from '../mail/export.js';
 import { composeForward, legacyForwardNote, legacyReplyNote, snapshotForward, snapshotReply } from '../mail/forward.js';
@@ -37,7 +38,7 @@ const requestedConcurrentUploads = Math.max(1, Math.min(Number(process.env.MAX_C
 // Bound aggregate in-memory multipart payloads to roughly 120 MiB, including
 // configurations which lower the per-message limit.
 const MAX_CONCURRENT_UPLOADS = Math.min(requestedConcurrentUploads, Math.max(1, Math.floor(120 / config.maxUploadMb)));
-let activeUploads = 0;
+const uploads = createUploadBudget(MAX_CONCURRENT_UPLOADS);
 export function limitUploadStream(req, parser, maxBytes = MAX_UPLOAD_REQUEST_BYTES) {
   let bytes = 0;
   const limiter = new Transform({ transform(chunk, encoding, callback) {
@@ -79,22 +80,7 @@ export function assertUploadRequestSize(contentLength) {
   }
 }
 
-export function activeUploadCount() {
-  return activeUploads;
-}
-
-function acquireUploadSlot() {
-  if (activeUploads >= MAX_CONCURRENT_UPLOADS) {
-    throw new ApiError(429, '附件上传任务过多，请稍后再试', 'upload_busy');
-  }
-  activeUploads += 1;
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    activeUploads = Math.max(0, activeUploads - 1);
-  };
-}
+export const activeUploadCount = uploads.count;
 
 const requireAttachmentUpload = ({ sending = false } = {}) => asyncRoute(async (req, res, next) => {
   assertUploadRequestSize(req.get('content-length'));
@@ -104,10 +90,7 @@ const requireAttachmentUpload = ({ sending = false } = {}) => asyncRoute(async (
     if (!(await getSetting('outbound_enabled', true))) throw new ApiError(403, '发信功能已关闭', 'outbound_disabled');
     await assertMailboxCanSend(mailbox.id);
   }
-  const release = acquireUploadSlot();
-  boundRequestBody(req, res);
-  res.once('finish', release);
-  res.once('close', release);
+  uploads.acquire(req, res, req.session?.userId || mailbox.owner_user_id || mailbox.id);
   next();
 });
 router.get('/:mailboxId/messages', asyncRoute(async (req, res) => {
@@ -225,7 +208,7 @@ router.patch('/:mailboxId/messages/:messageId', asyncRoute(async (req, res) => {
 }));
 router.delete('/:mailboxId/messages/:messageId', asyncRoute(async (req, res) => {
   const mailbox = await mailboxForRequest(req, 'write');
-  if (req.query.permanent === 'true') await query('DELETE FROM messages WHERE id=$1 AND mailbox_id=$2', [req.params.messageId, mailbox.id]);
+  if (req.query.permanent === 'true') await deleteInbound([req.params.messageId], { mailboxId: mailbox.id });
   else await query("UPDATE messages SET folder='trash' WHERE id=$1 AND mailbox_id=$2", [req.params.messageId, mailbox.id]);
   sendData(res, { deleted: true });
 }));
@@ -233,7 +216,7 @@ router.delete('/:mailboxId/messages/:messageId', asyncRoute(async (req, res) => 
 router.post('/:mailboxId/messages/bulk', asyncRoute(async (req, res) => {
   const mailbox = await mailboxForRequest(req, 'write');
   const input = z.object({ ids: z.array(z.string().uuid()).min(1).max(200), action: z.enum(['read', 'unread', 'trash', 'delete', 'spam']) }).parse(req.body || {});
-  if (input.action === 'delete') await query('DELETE FROM messages WHERE mailbox_id=$1 AND id=ANY($2::uuid[])', [mailbox.id, input.ids]);
+  if (input.action === 'delete') await deleteInbound(input.ids, { mailboxId: mailbox.id });
   else if (input.action === 'trash') await query("UPDATE messages SET folder='trash' WHERE mailbox_id=$1 AND id=ANY($2::uuid[])", [mailbox.id, input.ids]);
   else if (input.action === 'spam') await query("UPDATE messages SET folder='spam' WHERE mailbox_id=$1 AND id=ANY($2::uuid[])", [mailbox.id, input.ids]);
   else await query('UPDATE messages SET is_unread=$3 WHERE mailbox_id=$1 AND id=ANY($2::uuid[])', [mailbox.id, input.ids, input.action === 'unread']);
@@ -532,6 +515,7 @@ router.post('/:mailboxId/sent/:sentId/resend', asyncRoute(async (req, res) => {
   await assertMailboxCanSend(mailbox.id);
   const source = (await query("SELECT * FROM sent_messages WHERE id=$1 AND mailbox_id=$2 AND status<>'draft'", [req.params.sentId, mailbox.id])).rows[0];
   if (!source) throw new ApiError(404, '发件记录不存在', 'not_found');
+  if (source.status === 'uncertain') throw new ApiError(409, '投递结果待管理员核对，请勿重复发送', 'delivery_uncertain');
   await resolveAuthorizedSender(mailbox, source.from_address);
   const recipients = [...(source.to_addresses || []), ...(source.cc_addresses || []), ...(source.bcc_addresses || [])];
   if (!recipients.length) throw new ApiError(400, '原邮件没有有效收件人', 'invalid_recipient');

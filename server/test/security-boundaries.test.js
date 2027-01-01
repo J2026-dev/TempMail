@@ -63,6 +63,8 @@ test('a queue job with a revoked sender is stopped before reading attachments or
   const calls = [];
   const query = async (sql, args) => {
     calls.push({ sql, args });
+    if (sql.includes('RETURNING locked_at::text')) return { rows: [{ stamp: 'fixture-claim' }] };
+    if (sql.startsWith('SELECT 1 FROM outbound_queue')) return { rows: [{}] };
     if (sql.includes('outbound_queue_paused')) return { rows: [{ value: false }] };
     if (sql.includes('SELECT q.*')) return { rows: claims++ ? [] : [{ id: 'job', sent_message_id: 'msg', attempts: 0, max_attempts: 3 }] };
     if (sql.includes('SELECT sm.*')) return { rows: [{ id: 'msg', mailbox_id: 'box', mailbox_address: 'box@example.test',
@@ -113,6 +115,7 @@ test('archive keeps raw MIME while bounding extracted attachments and normalizin
   let stored = 0;
   const raw = Buffer.from('fixture');
   const query = async (sql, args) => {
+    if (sql.includes('inbound_storage')) return { rows: [] };
     if (sql.includes('INSERT INTO messages')) { assert.equal(args[12], raw); return { rows: [{ id: 'msg' }] }; }
     if (sql.includes('INSERT INTO attachments')) stored += args.length / 6;
     return {};

@@ -205,14 +205,14 @@ const statCards = computed(() => {
 });
 
 function statusLabel(value) {
-  return ({ active: '启用', disabled: '停用', pending: '待配置', queued: '排队中', sending: '投递中', sent: '已发送', failed: '失败', retry: '等待重试', completed: '完成', running: '运行中', analyzed: '已分析', admin: '管理员', user: '用户', local: '本地', webdav: 'WebDAV' })[value] || value || '—';
+  return ({ active: '启用', disabled: '停用', pending: '待配置', queued: '排队中', sending: '投递中', sent: '已发送', failed: '失败', uncertain: '待核对', retry: '等待重试', completed: '完成', running: '运行中', analyzed: '已分析', admin: '管理员', user: '用户', local: '本地', webdav: 'WebDAV' })[value] || value || '—';
 }
 function migrationSourceLabel(value) {
   return ({ sqlite: 'SQLite 数据库', sql: 'SQL 导出', 'cloudflare-d1-sql': 'Cloudflare 网页导出（D1 SQL）', json: 'JSON 导出' })[value] || value || '—';
 }
 function statusClass(value) {
   if (['active', 'sent', 'completed', 'admin'].includes(value)) return 'green';
-  if (['failed', 'disabled'].includes(value)) return 'red';
+  if (['failed', 'disabled', 'uncertain'].includes(value)) return 'red';
   if (['queued', 'sending', 'retry', 'pending', 'running', 'analyzed'].includes(value)) return 'amber';
   return '';
 }
@@ -1046,7 +1046,7 @@ function confirmDeleteDomain(domain) {
   });
 }
 function confirmDeleteMailbox(mailbox) {
-  askConfirm('删除邮箱', `确定删除 ${mailbox.address}？邮箱会被软删除并立即停止访问。`, async () => {
+  askConfirm('删除邮箱', `确定删除 ${mailbox.address}？邮箱会被软删除，已有专用会话、邮箱 API Key 和 Telegram 授权会被撤销。`, async () => {
     await api(`/api/admin/mailboxes/${mailbox.id}`, { method: 'DELETE' }); toast('邮箱已移入 30 天回收站'); await loadMailboxes();
   });
 }
@@ -1096,6 +1096,15 @@ async function saveQueuePause() {
     queueSaving.value = false;
     reportRead(loadQueue);
   }
+}
+function resolveQueue(item, outcome) {
+  const label = { sent: '标记已发送', failed: '标记失败', retry: '重新投递' }[outcome];
+  const warning = outcome === 'retry' ? '没有检查点的地址将被重新投递，可能造成重复收件。' : '这会结束整封邮件的任务，未投递的地址也不会自动补发。';
+  askConfirm(label + '？', '请核对所有收件人的投递记录。' + (item.message_id ? 'Message-ID：' + item.message_id : '队列编号：' + item.id) + '。' + warning, async () => {
+    await api(`/api/admin/queue/${item.id}/resolve`, { method: 'POST', body: { outcome } });
+    toast('已处理待核对任务');
+    await loadQueue();
+  }, label);
 }
 async function retryQueue(item) {
   try { await api(`/api/admin/queue/${item.id}/retry`, { method: 'POST', body: {} }); toast('任务已重新排队'); await loadQueue(); }
@@ -1252,6 +1261,9 @@ onMounted(loadCurrent);
             <div class="panel-head"><h2>运行关注</h2><Activity :size="19" /></div>
             <p class="attention-hint">查看域名、待投递邮件和最近备份任务。</p>
             <button class="attention-row" type="button" @click="go('domains')"><span><Globe2 :size="18" />启用的邮件域名</span><strong>{{ overview?.stats?.active_domains ?? '—' }} 个</strong></button>
+            <button v-if="overview?.inboundLimits" class="attention-row" type="button" @click="go('messages')"><span><Inbox :size="18" />入站存储</span><strong :class="{ 'attention-warning': overview.stats.inbound_bytes >= overview.inboundLimits.bytes * 0.9 }">{{ bytes(overview.stats.inbound_bytes) }} / {{ bytes(overview.inboundLimits.bytes) }}</strong></button>
+            <button v-if="overview?.inboundLimits" class="attention-row" type="button" @click="go('messages')"><span><Mail :size="18" />入站封数</span><strong :class="{ 'attention-warning': overview.stats.messages >= overview.inboundLimits.count * 0.9 }">{{ overview.stats.messages }} / {{ overview.inboundLimits.count }}</strong></button>
+            <button v-if="overview?.stats?.uncertain_outbound" class="attention-row" type="button" @click="go('queue')"><span><CircleAlert :size="18" />投递结果待核对</span><strong>{{ overview.stats.uncertain_outbound }} 封</strong></button>
             <button class="attention-row" type="button" @click="go('queue')"><span><Send :size="18" />待投递邮件</span><strong>{{ overview?.stats?.queued_outbound ?? '—' }} 封</strong></button>
             <button class="attention-row" type="button" @click="go('backup')"><span><DatabaseBackup :size="18" />最近备份任务</span><strong :class="{ 'attention-warning': overview?.stats?.failed_backups }">{{ !overview ? '—' : overview.stats?.failed_backups == null ? '尚无记录' : overview.stats.failed_backups ? '执行失败' : '未报告失败' }}</strong></button>
           </section>
@@ -1503,9 +1515,9 @@ onMounted(loadCurrent);
           :confirm-text="queuePauseTarget ? '确认暂停' : '确认恢复'" @close="queuePauseTarget = null" @confirm="saveQueuePause" />
         <div class="card table-card">
           <div class="panel-head admin-panel-head">
-            <div><h2>投递任务</h2><p>系统通过本机 25 端口直投收件方 MX。失败任务会按退避策略自动重试。</p></div>
+            <div><h2>投递任务</h2><p>系统通过本机 25 端口直投收件方 MX。临时失败会自动重试；投递结果不明时暂停，需人工核对。</p></div>
             <form class="inline-form" @submit.prevent="searchQueue">
-              <ThemedSelect v-model="queueStatus" class="select" aria-label="发件状态"><option value="">全部状态</option><option value="queued">排队中</option><option value="sending">投递中</option><option value="retry">等待重试</option><option value="sent">已发送</option><option value="failed">失败</option></ThemedSelect>
+              <ThemedSelect v-model="queueStatus" class="select" aria-label="发件状态"><option value="">全部状态</option><option value="queued">排队中</option><option value="sending">投递中</option><option value="retry">等待重试</option><option value="uncertain">待核对</option><option value="sent">已发送</option><option value="failed">失败</option></ThemedSelect>
               <button class="btn primary" type="submit">筛选</button>
             </form>
           </div>
@@ -1517,9 +1529,14 @@ onMounted(loadCurrent);
                 <td data-label="收发地址"><div class="stack-tight"><strong>{{ item.from_address }}</strong><small class="muted">→ {{ recipientsLabel(item.to_addresses) }}</small></div></td>
                 <td data-label="主题" class="subject-cell">{{ item.subject || '(无主题)' }}</td>
                 <td data-label="尝试" class="attempts">{{ item.attempts }} / {{ item.max_attempts }}</td>
-                <td data-label="下次尝试" class="muted">{{ item.next_attempt_at ? formatDate(item.next_attempt_at) : '—' }}</td>
+                <td data-label="下次尝试" class="muted">{{ ['retry','queued'].includes(item.status) && item.next_attempt_at ? formatDate(item.next_attempt_at) : '—' }}</td>
                 <td data-label="最后错误" :class="item.last_error ? 'error-cell' : 'muted'">{{ item.last_error || '—' }}</td>
                 <td data-label="操作" class="action-cell"><div class="actions">
+                  <template v-if="item.status === 'uncertain'">
+                    <button class="btn sm" type="button" @click="resolveQueue(item, 'sent')">标记已发送</button>
+                    <button class="btn sm" type="button" @click="resolveQueue(item, 'failed')">标记失败</button>
+                    <button class="btn sm ghost-danger" type="button" @click="resolveQueue(item, 'retry')">重新投递</button>
+                  </template>
                   <button v-if="['failed','retry'].includes(item.status)" class="btn sm" type="button" @click="retryQueue(item)"><RotateCcw :size="13" />重试</button>
                   <button v-if="['queued','retry'].includes(item.status)" class="btn sm ghost-danger" type="button" @click="cancelQueue(item)"><X :size="13" />取消</button>
                 </div></td>
@@ -2024,7 +2041,7 @@ onMounted(loadCurrent);
         <div class="user-modal-head"><span class="monogram">{{ (selectedUser.display_name || selectedUser.email || 'U').slice(0, 1).toUpperCase() }}</span><div><strong>{{ selectedUser.email }}</strong><small>{{ selectedUser.id }}</small></div></div>
         <label class="field"><span>显示名称</span><input v-model.trim="userDraft.displayName" class="input" maxlength="80"></label>
         <div class="form-grid"><label class="field"><span>角色</span><ThemedSelect v-model="userDraft.role" class="select"><option value="user">用户</option><option value="admin">管理员</option></ThemedSelect></label><label class="field"><span>状态</span><ThemedSelect v-model="userDraft.status" class="select"><option value="active">启用</option><option value="disabled">停用</option></ThemedSelect></label></div>
-        <label class="field"><span>重置密码</span><input v-model="userDraft.password" class="input" type="password" minlength="10" autocomplete="new-password" placeholder="留空则不修改，至少 10 位"><small>修改密码或停用账户后，该用户全部现有会话会立即失效。</small></label>
+        <label class="field"><span>重置密码</span><input v-model="userDraft.password" class="input" type="password" minlength="10" autocomplete="new-password" placeholder="留空则不修改，至少 10 位"><small>修改账户密码或停用账户会撤销账户会话和 API Key。邮箱密码及邮箱专用会话独立管理；如需阻止访问，请同时停用对应邮箱。</small></label>
       </div>
       <template #footer><button class="btn ghost" type="button" @click="selectedUser = null">取消</button><button class="btn primary" type="button" :disabled="busy === 'user'" @click="saveUser"><LoaderCircle v-if="busy === 'user'" class="spin" :size="15" />保存用户</button></template>
     </BaseModal>

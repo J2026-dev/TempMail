@@ -28,7 +28,7 @@ test('a new polling instance skips an update already claimed by the same bot', a
     const bot = new TelegramService();
     bot.token = token;
     bot.commandsSynced = true;
-    bot.tokenFromDb = async () => token;
+    bot.pollingConfig = async () => ({ token: token, revision: 'fixture' });
     bot.api = async () => [startUpdate()];
     bot.handleUpdate = async () => { executed++; };
     await bot.poll();
@@ -42,9 +42,11 @@ test('bind and start consume private one-time codes by their actual primary key'
   let available = true;
   t.mock.method(pool, 'connect', async () => ({ release() {}, query: async (sql, values) => {
     if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql)) return {};
+    if (sql.includes('pg_advisory_xact_lock_shared')) return {};
+    if (sql.startsWith('SELECT id FROM mailboxes')) return { rows: [{ id: 'sample' }] };
     if (sql.includes('FROM telegram_bind_codes')) {
       assert.doesNotMatch(sql, /c\.id/);
-      assert.deepEqual(values, [code]);
+      assert.deepEqual(values, [code, 'sample']);
       return { rows: available ? [{ code, mailbox_id: 'sample', address: 'inbox@example.net' }] : [] };
     }
     if (sql.startsWith('INSERT INTO telegram_links')) return {};
@@ -76,7 +78,7 @@ test('Telegram refuses commands in groups before reading mailbox data', async t 
 test('Telegram executes commands even when menu sync is pending or fails', async () => {
   const bot = new TelegramService();
   bot.token = '123:test-only';
-  bot.tokenFromDb = async () => bot.token;
+  bot.pollingConfig = async () => ({ token: bot.token, revision: 'fixture' });
   bot.botName = 'TempMailTestBot';
   bot.claimUpdate = async () => true;
   let finishMenu;
@@ -111,10 +113,36 @@ test('Telegram executes commands even when menu sync is pending or fails', async
   assert.deepEqual(offsets, [0, 101]);
 });
 
+for (const change of ['disabled', 'rotated', 're-enabled']) {
+  test(`Telegram consumes but does not execute a stale batch when the bot is ${change}`, async () => {
+    const bot = new TelegramService();
+    bot.token = '123:fixture';
+    bot.commandsSynced = true;
+    let settings = { token: bot.token, revision: 'before' };
+    const claims = [];
+    const handled = [];
+    bot.pollingConfig = async () => settings;
+    bot.api = async () => [100, 101, 102].map(update_id => ({ ...startUpdate(), update_id }));
+    bot.claimUpdate = async (token, id) => {
+      assert.equal(token, '123:fixture');
+      claims.push(id);
+      if (id === 101) settings = change === 'disabled' ? { token: '', revision: '' }
+        : { token: change === 'rotated' ? '123:new' : bot.token, revision: 'after' };
+      return true;
+    };
+    bot.handleUpdate = async (update, revision) => { handled.push([update.update_id, revision]); };
+    await bot.poll();
+    assert.deepEqual(claims, [100, 101, 102]);
+    assert.deepEqual(handled, [[100, 'before']]);
+    assert.equal(bot.offset, 103);
+    assert.equal(bot.pollingState, 'waiting');
+  });
+}
+
 test('Telegram resets the update offset when the Bot Token changes', async () => {
   const bot = new TelegramService();
   bot.token = '123:old';
-  bot.tokenFromDb = async () => '456:new';
+  bot.pollingConfig = async () => ({ token: '456:new', revision: 'fixture' });
   bot.offset = 500;
   bot.botName = 'OldBot';
   bot.commandsSynced = true;
@@ -142,7 +170,7 @@ test('Telegram ignores commands explicitly addressed to another bot', async () =
 test('Telegram diagnoses webhook and competing poller conflicts independently', async (t) => {
   const bot = new TelegramService();
   bot.token = '123:test-only';
-  bot.tokenFromDb = async () => bot.token;
+  bot.pollingConfig = async () => ({ token: bot.token, revision: 'fixture' });
   bot.commandsSynced = true;
   let status = 409;
   let description = "Conflict: can't use getUpdates method while webhook is active";
